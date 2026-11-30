@@ -1,4 +1,4 @@
 [submodule "vendor/slatedb"]
 	path = vendor/slatedb
 	url = https://github.com/cairnflowdev/slatedb.git
-	branch = cairnflow-0.18
+	branch = cairnflow-0.18-public
