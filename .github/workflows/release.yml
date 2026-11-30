@@ -53,9 +53,11 @@ jobs:
         run: |
           npm ci --no-audit --no-fund
           npm run build
+      # In 0.9.3 the `cargo-about` binary is behind the `cli` feature, which is not a
+      # default one: without it the install compiles the crate and installs no binary.
       - name: THIRD_PARTY_LICENSES
         run: |
-          cargo install cargo-about --locked --version 0.9.3
+          cargo install cargo-about --locked --version 0.9.3 --features cli
           scripts/third-party-licenses.sh dist-licenses/THIRD_PARTY_LICENSES
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

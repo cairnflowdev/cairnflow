@@ -20,7 +20,8 @@ OUT="${1:-$ROOT/target/THIRD_PARTY_LICENSES}"
 cd "$ROOT"
 
 command -v cargo-about >/dev/null 2>&1 || {
-  echo "cargo-about not found — brew install cargo-about, or cargo install cargo-about --locked" >&2
+  # The binary is behind cargo-about's `cli` feature, which is not a default one.
+  echo "cargo-about not found — brew install cargo-about, or cargo install cargo-about --locked --features cli" >&2
   exit 1
 }
 [ -d ui/node_modules ] || {
