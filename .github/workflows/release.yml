@@ -1,20 +1,22 @@
 # Release build: binaries for Linux (static musl, x86_64 and aarch64) and macOS
 # (aarch64), a multi-arch container image on ghcr.io, and a draft GitHub Release.
-# Triggered by a `v*` tag; `workflow_dispatch` builds and uploads artifacts only,
-# without a Release or an image push — use it for a dry run before tagging.
+# Triggered by a `v*` tag. `workflow_dispatch` is the dry run: the same `ui` and
+# `build` jobs, and an `image` job that builds the image, runs the quickstart
+# against it (`scripts/release-smoke.sh --image`) and builds the other platform
+# the way a tag does — and pushes nothing: no Release, no image (RELEASING.md,
+# step 0). Run it from a ref whose name has no `/`: the archive names and the
+# image tag are built from the ref name, and a Docker tag cannot contain a slash.
 #
-# Not run yet on GitHub: do one workflow_dispatch dry run in a private copy of
-# the repository before the first tag. Known risks:
-#   * aws-lc-sys / zstd-sys / lz4-sys build with `musl-gcc` (cc-rs picks it for
-#     *-linux-musl); if not found set `CC_<target>=musl-gcc`.
-#   * aarch64 Linux builds natively on `ubuntu-24.04-arm` (free for public repos).
 # Binaries are built on GitHub runners only: a local build would embed local
-# paths (registry, home directory) in panic messages.
+# paths (registry, home directory) in panic messages. The three binary builds
+# passed their first dry run on 2026-11-30, the `-sys` crates included.
 # Third-party actions are pinned by commit SHA (tag in the trailing comment).
 #
-# The `image` job runs in the `release` environment: give that environment
-# required reviewers in the repository settings, so that pushing a `v*` tag alone
-# cannot publish a container image (RELEASING.md).
+# On a tag the `image` job runs in the `release` environment: give that
+# environment required reviewers in the repository settings, so that pushing a
+# `v*` tag alone cannot publish a container image (RELEASING.md). A dry run does
+# not use that environment — its deployment branch policy admits `v*` tags only —
+# and has nothing to push.
 
 name: release
 
@@ -153,7 +155,10 @@ jobs:
   image:
     needs: ui
     runs-on: ubuntu-24.04
-    environment: release
+    # The `release` environment is the approval gate of a tag: a `v*` tag alone
+    # cannot publish an image. A dry run does not use it (its deployment branch
+    # policy admits `v*` tags only) and pushes nothing.
+    environment: ${{ github.event_name == 'push' && 'release' || '' }}
     timeout-minutes: 120
     permissions:
       contents: read
@@ -174,12 +179,42 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+
+      # A tag: the multi-arch image, pushed after the environment's approval.
+      - name: build and push the image
+        if: github.event_name == 'push'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: linux/amd64,linux/arm64
-          push: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          push: true
           tags: ghcr.io/cairnflowdev/cairnflow:${{ github.ref_name }}
+
+      # A dry run: first the image for this runner's platform, loaded into the
+      # daemon, with the quickstart run against it — so that the arm64 build
+      # under QEMU, which can take long, cannot hide that result; then arm64,
+      # built the way a tag builds it.
+      - name: build the image for this platform (dry run)
+        if: github.event_name == 'workflow_dispatch'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: cairnflow:dry-run
+      - name: image smoke test (dry run)
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          (cd sdk/typescript && npm ci --no-audit --no-fund)
+          scripts/release-smoke.sh --image cairnflow:dry-run
+      - name: build the arm64 image (dry run)
+        if: github.event_name == 'workflow_dispatch'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/arm64
+          push: false
 
   publish:
     if: startsWith(github.ref, 'refs/tags/v')

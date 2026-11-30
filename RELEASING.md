@@ -18,8 +18,11 @@ How a Cairnflow release is cut. Only maintainers release.
 ## Steps
 
 0. **Dry run**, once before the first tag and after every change to the workflow: `gh workflow run
-   release.yml` builds the binaries and the image and uploads them as workflow artifacts, without
-   a Release and without a push to ghcr.io. Check one archive with step 7's smoke test.
+   release.yml` (from a branch whose name has no `/`, or from `main`) builds the binaries and
+   uploads them as workflow artifacts, builds the image and runs the quickstart against it with
+   step 7's smoke test — without a Release and without a push to ghcr.io. A dry run goes through
+   no approval: only a tag's `image` job runs in the `release` environment. Check one archive with
+   the same smoke test.
 1. **Freeze**: no merges to `main` except the release commit.
 2. **Ready** passes on the release commit: `scripts/check.sh` (full profile), and the nightly rows
    (failpoints, ambiguous-op faults, simulation with 64 seeds, end-to-end on S3) are green on it.
