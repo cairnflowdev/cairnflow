@@ -188,6 +188,7 @@ SMOKE_HOST="$SDK_HOST" SMOKE_PORT="$SDK_PORT" SMOKE_CHARGES="$WORK/charges.log" 
   node "$WORK/app/service.mjs" >"$WORK/sdk.log" 2>&1 &
 SDK_PID=$!
 PIDS="$PIDS $SDK_PID"
+disown "$SDK_PID" 2>/dev/null || true # no "Killed" line from the cleanup
 for ((i = 0; i < 120; i++)); do
   [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "http://127.0.0.1:$SDK_PORT/")" != 000 ] && break
   kill -0 "$SDK_PID" 2>/dev/null || fail "the SDK service exited at startup"
@@ -251,6 +252,7 @@ start_node() {
   CAIRNFLOW_ADMIN_KEY="$KEY" "$BIN_DIR/cairnflow" --data-dir "$WORK/data" --port 0 >"$1" 2>&1 &
   NODE_PID=$!
   PIDS="$PIDS $NODE_PID"
+  disown "$NODE_PID" 2>/dev/null || true # no "Killed" line when it is killed
   NODE_URL=""
   for ((i = 0; i < 240; i++)); do
     NODE_URL="$(grep 'cairnflow listening on' "$1" 2>/dev/null | grep -o -E 'http://[0-9.]+:[0-9]+' | head -n 1 || true)"
