@@ -5,10 +5,10 @@ file lists the releases.
 
 ## Unreleased
 
-First public release in preparation. See
-[`release-notes/unreleased/`](release-notes/unreleased/).
+Nothing yet. A change goes into [`release-notes/unreleased/`](release-notes/unreleased/)
+and is merged into the next version's notes when it is released.
 
-- Breaking (TypeScript and Python SDKs): an endpoint without identity keys keeps no replay
-  cache and declares wire v5 unless segment origins are set; artifact downloads are checked
-  against their ref. See
-  [`release-notes/unreleased/sdk-unverified-endpoints.md`](release-notes/unreleased/sdk-unverified-endpoints.md).
+## 0.1.0-beta.0 — 2026-12-01
+
+The first public release. Notes:
+[`release-notes/v0.1.0-beta.0.md`](release-notes/v0.1.0-beta.0.md).

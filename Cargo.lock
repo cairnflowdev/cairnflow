@@ -527,7 +527,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-engine"
-version = "0.1.0"
+version = "0.1.0-beta.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -547,11 +547,11 @@ dependencies = [
 
 [[package]]
 name = "cairn-lifecycle"
-version = "0.1.0"
+version = "0.1.0-beta.0"
 
 [[package]]
 name = "cairn-model"
-version = "0.1.0"
+version = "0.1.0-beta.0"
 dependencies = [
  "cairn-lifecycle",
  "cairn-split",
@@ -560,7 +560,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-protocol"
-version = "0.1.0"
+version = "0.1.0-beta.0"
 dependencies = [
  "bytes",
  "proptest",
@@ -571,7 +571,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-query"
-version = "0.1.0"
+version = "0.1.0-beta.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -595,7 +595,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-runtime"
-version = "0.1.0"
+version = "0.1.0-beta.0"
 dependencies = [
  "bytes",
  "cairn-protocol",
@@ -609,7 +609,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-schedule"
-version = "0.1.0"
+version = "0.1.0-beta.0"
 dependencies = [
  "chrono",
  "croner",
@@ -618,7 +618,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-server"
-version = "0.1.0"
+version = "0.1.0-beta.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -672,11 +672,11 @@ dependencies = [
 
 [[package]]
 name = "cairn-split"
-version = "0.1.0"
+version = "0.1.0-beta.0"
 
 [[package]]
 name = "cairn-store"
-version = "0.1.0"
+version = "0.1.0-beta.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -703,7 +703,7 @@ dependencies = [
 
 [[package]]
 name = "cairn-ui"
-version = "0.1.0"
+version = "0.1.0-beta.0"
 dependencies = [
  "axum",
  "mime_guess",

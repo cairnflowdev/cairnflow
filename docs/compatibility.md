@@ -11,6 +11,8 @@ Releases are tagged `vX.Y.Z` (semver). Before 1.0:
 - `0.Y.0` (minor) may change APIs, flags and defaults; every such change has a
   migration note in the release notes.
 - `0.Y.Z` (patch) fixes bugs only and never changes data or the wire.
+- `vX.Y.Z-beta.N` is a beta of that version: it may change up to the release of
+  `X.Y.Z`, and the rules above apply from that release on.
 
 ## Data on the bucket
 

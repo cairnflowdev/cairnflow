@@ -4,7 +4,7 @@ exclude = ["vendor"]
 members = ["crates/cairn-engine", "crates/cairn-query", "crates/cairn-lifecycle", "crates/cairn-model", "crates/cairn-protocol", "crates/cairn-runtime", "crates/cairn-schedule", "crates/cairn-server", "crates/cairn-split", "crates/cairn-store", "crates/cairn-ui"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.0-beta.0"
 edition = "2021"
 license = "BUSL-1.1"
 repository = "https://github.com/cairnflowdev/cairnflow"
