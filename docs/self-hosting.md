@@ -6,7 +6,7 @@ its reader and writer.
 
 **Status:** usable for development and testing. Per-tenant API keys with roles and an HMAC-signed
 internal port (section 8), isolated tenants; no TLS yet. The data format is **frozen** at `DATA_FORMAT` 10
-(D27): later releases open your bucket (section 7). The first ten minutes with the SDK:
+(D27): later releases open your bucket (section 7). The first two minutes with the SDK:
 [`quickstart.md`](./quickstart.md). Endpoints: [`admin-api.md`](./admin-api.md).
 
 ---
@@ -227,32 +227,49 @@ cairnflow --main-store s3://my-bucket/prod --partitions 8 \
 `Dockerfile` at the repository root: a multi-stage build, the image runs as user `cairnflow` (uid
 10001), with `cairnflow`, `cairn` and `cairn-ctl` — three binaries from the same build, hence the
 same version (`--version` prints `data=` and `knows=`, section 7). Default: one node,
-`file:///var/lib/cairnflow`, listening on `0.0.0.0:8080`.
+`file:///var/lib/cairnflow`, listening on `0.0.0.0:8080`. Releases are published as
+`ghcr.io/cairnflowdev/cairnflow:<tag>` (multi-arch, section 9); the Dockerfile builds the same
+image from a checkout:
 
 ```sh
-git submodule update --init        # the Dockerfile COPYs vendor/ — the build fails without it
-docker build -t cairnflow:local .
+IMAGE=ghcr.io/cairnflowdev/cairnflow:v0.1.0-beta.0
+docker pull $IMAGE                # a release. Or build the same image from a checkout:
+git submodule update --init       # the Dockerfile COPYs vendor/ — the build fails without it
+docker build -t cairnflow:local . # then IMAGE=cairnflow:local below
 
-# one node, data in a volume
-docker run --rm -p 8080:8080 -v cairnflow-data:/var/lib/cairnflow cairnflow:local
+# one node, data in a volume. `--no-auth` is for a quick try only (section 8); `-p 127.0.0.1:…`
+# keeps the node on the host's loopback
+docker run -d --name cairnflow -p 127.0.0.1:8080:8080 \
+  --add-host=host.docker.internal:host-gateway \
+  -v cairnflow-data:/var/lib/cairnflow $IMAGE --no-auth
 
 # one node on S3
-docker run --rm -p 8080:8080 --env-file s3.env cairnflow:local --main-store s3://bucket/prefix
+docker run --rm -p 8080:8080 --env-file s3.env $IMAGE --main-store s3://bucket/prefix
 ```
 
 - Every argument after the image name is passed straight to `cairnflow`
   (`ENTRYPOINT ["cairnflow"]`).
+- **The CLI runs inside the container**: `docker exec cairnflow cairn …` — the container's node is
+  `http://127.0.0.1:8080` from there, the CLI's default. With auth on, pass the key:
+  `docker exec -e CAIRNFLOW_TOKEN=… cairnflow cairn …` (the CLI reads `CAIRNFLOW_TOKEN`, not
+  `CAIRNFLOW_ADMIN_KEY`). A shell function keeps every command short:
+  `cairn() { docker exec cairnflow cairn "$@"; }`.
+- **An SDK deployment running on the host machine**: the container calls back into it, so it needs
+  an address the container can see, and the service must listen on more than the host's loopback
+  (`hostname: "0.0.0.0"` in the TypeScript SDK's `serve()`, `host="0.0.0.0"` in Python,
+  `"0.0.0.0:9080"` in Go — all three bind `127.0.0.1` by default). Run the container with
+  `--add-host=host.docker.internal:host-gateway` (Docker Engine 20.10 and newer; Docker Desktop
+  resolves the name by itself) and register `http://host.docker.internal:9080`. The host's IP on
+  the Docker bridge works too.
 - `cairn-ctl` (backup, restore, `verify`, migration gates — section 7) runs by overriding the entrypoint,
   with the same S3 env as the node:
-  `docker run --rm --env-file s3.env --entrypoint cairn-ctl cairnflow:local --main-store s3://bucket/prefix verify`.
+  `docker run --rm --env-file s3.env --entrypoint cairn-ctl $IMAGE --main-store s3://bucket/prefix verify`.
   It reads the bucket directly: only hand the image/credentials to people allowed to change the bucket.
-- An SDK deployment running on the host machine: the container calls back into it, so register it
-  with an address the container can see — `cairn register http://host.docker.internal:9080` (Docker
-  Desktop), or the host's IP on the bridge (Linux).
 - The image sets `CAIRNFLOW_HOST=0.0.0.0` — right for one node, **wrong for a cluster** (section 4): cluster
   nodes must pass `--host` as the container's own host name or IP.
 - Auth is on (section 8): pass `-e CAIRNFLOW_ADMIN_KEY=…`, or `--no-auth` for a quick try. The image
-  `EXPOSE`s 8080 and 8081; only publish 8080 — 8081 is the internal port between nodes.
+  `EXPOSE`s 8080 and 8081; only publish 8080 — 8081 is the internal port between nodes. `curl` is in
+  the image, for a healthcheck: `curl -f http://127.0.0.1:8080/health`.
 
 **Sample cluster:** [`deploy/docker-compose.yml`](../deploy/docker-compose.yml) — SeaweedFS, a
 container that creates the bucket, two nodes sharing `s3://cairnflow/demo`:
@@ -1115,6 +1132,11 @@ Still missing, and what it means:
 
 ## 9. Release binaries
 
-`.github/workflows/release.yml` builds static (musl) binaries for linux x86_64 and aarch64 when a
-`v*` tag is pushed, as a draft GitHub Release. **It has never run** — see the top of that file. Until
-there is a release: build from source (section 2) or use Docker (section 5).
+`.github/workflows/release.yml` runs on a `v*` tag: static (musl) binaries for Linux x86_64 and
+aarch64 and for macOS aarch64 — each archive holds the four binaries (`cairnflow`, `cairn`,
+`cairn-ctl`, `cairn-query-worker`) with the licenses and this documentation, and comes with its
+`.sha256` — a multi-arch container image `ghcr.io/cairnflowdev/cairnflow:<tag>` (section 5), and a
+draft GitHub Release a maintainer publishes by hand. The archive names carry the tag, e.g.
+`cairnflow-v0.1.0-beta.0-x86_64-unknown-linux-musl.tar.gz`; the one-liner that installs one is
+step 1 of [`quickstart.md`](./quickstart.md). **The workflow has never run** — see the top of
+that file. Until there is a release: build from source (section 2) or use Docker (section 5).

@@ -1,8 +1,8 @@
 # cairnflow (Python SDK)
 
-The Python SDK for Cairnflow. It implements [`docs/protocol-v1.md`](../../docs/protocol-v1.md)
+The Python SDK for Cairnflow. It implements [`docs/protocol-v1.md`](https://github.com/cairnflowdev/cairnflow/blob/main/docs/protocol-v1.md)
 on the side of whoever writes the code, and passes every trace of the language-neutral
-conformance suite in [`conformance/`](../../conformance) byte for byte.
+conformance suite in [`conformance/`](https://github.com/cairnflowdev/cairnflow/tree/main/conformance) byte for byte.
 
 **No runtime dependencies.** The protocol surface is small and fixed, so the codec, the state
 machine, the HTTP/1.1 server, the client and Ed25519 verification are all standard library.
@@ -14,6 +14,14 @@ Two optional extras:
 | `cairnflow[crypto]` | `cryptography` | faster request-identity verification (a pure-Python Ed25519 is built in) |
 
 Python ≥ 3.11.
+
+## Install
+
+```sh
+pip install cairnflow
+```
+
+Two minutes to a first run: [`docs/quickstart.md`](https://github.com/cairnflowdev/cairnflow/blob/main/docs/quickstart.md).
 
 ## Usage
 
@@ -50,7 +58,7 @@ cairn register http://127.0.0.1:9080
 cairn invoke OrderService submit --key order-42 --input '{"amount": 100}'
 ```
 
-A runnable copy is in [`example/order_service.py`](example/order_service.py).
+A runnable copy is in [`example/order_service.py`](https://github.com/cairnflowdev/cairnflow/blob/main/sdk/python/example/order_service.py).
 
 ### Services
 

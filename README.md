@@ -48,85 +48,106 @@ Business Source License 1.1, the SDK and protocol under permissive licenses. See
 - **Operable.** A web console, read-only SQL over invocations (`POST /query`), Prometheus metrics
   and runbooks, `cairn-ctl verify`/backup/restore/fork, and a trash that makes deletes undoable.
 
-## Quickstart (about five minutes)
+## Quickstart (about two minutes)
 
-You need: Rust (the toolchain in `rust-toolchain.toml` installs itself through `rustup`),
-`protoc`, CMake and a C++ compiler, and Node.js 22.18 or newer (or 22.6 with
-`--experimental-strip-types`).
+You need Node.js 22.18 or newer (or 22.6 with `--experimental-strip-types`) — or Python ≥ 3.11 or
+Go ≥ 1.25 — and a Cairnflow runtime. No Rust, no database. The full guide, with Python, Go and
+Docker: [`docs/quickstart.md`](docs/quickstart.md).
 
-**1. Build.**
-
-```sh
-git clone https://github.com/cairnflowdev/cairnflow.git
-cd cairnflow
-git submodule update --init      # the SlateDB fork in vendor/slatedb — the build needs it
-cargo build --release            # binaries: cairnflow (server), cairn (CLI), cairn-ctl (operator tool)
-```
-
-The web console is embedded at build time. To include it, build it first
-(`cd ui && npm ci && npm run build`), then run `cargo build --release`; otherwise `/ui/` shows a
-placeholder page.
-
-**2. Run a node on a local directory.**
+**1. Install and run a node.** Linux x86_64 below; the
+[releases page](https://github.com/cairnflowdev/cairnflow/releases) has Linux arm64 and macOS arm64.
 
 ```sh
-export CAIRNFLOW_ADMIN_KEY="cf_$(openssl rand -hex 24)"   # bootstrap key, at least 32 bytes
-export CAIRNFLOW_TOKEN="$CAIRNFLOW_ADMIN_KEY"              # the key the `cairn` CLI sends
-./target/release/cairnflow --data-dir ./cairnflow-data --port 8080
+A=cairnflow-v0.1.0-beta.0-x86_64-unknown-linux-musl
+mkdir -p ~/.local/bin                                  # or any directory on your PATH
+curl -L "https://github.com/cairnflowdev/cairnflow/releases/download/v0.1.0-beta.0/$A.tar.gz" \
+  | tar -xz -C ~/.local/bin --strip-components=1 "$A/cairnflow" "$A/cairn" "$A/cairn-ctl" "$A/cairn-query-worker"
+cairnflow --no-auth       # no key, nothing to configure: for a machine only you reach
 ```
 
-The node listens on `127.0.0.1:8080` (and `8081` for other nodes). All state — journals, timers,
-queues — lives under `./cairnflow-data`. For production you point it at a bucket instead:
+Four self-contained binaries: `cairnflow` (the runtime), `cairn` (the CLI), `cairn-ctl` (the
+operator tool) and `cairn-query-worker`. The node listens on `127.0.0.1:8080` (and `8081` for other
+nodes); all state — journals, timers, queues — lives under `./cairnflow-data`, and the web console
+is at `http://127.0.0.1:8080/ui/`. For production you point it at a bucket instead:
 `--main-store s3://my-bucket/prefix` with the usual `AWS_*` environment variables.
 
-**3. Run the example service** (in a second terminal):
+With Docker instead:
 
 ```sh
-cd sdk/typescript
-node example/order-service.ts    # listens on :9080
+docker run -d --name cairnflow -p 127.0.0.1:8080:8080 \
+  --add-host=host.docker.internal:host-gateway \
+  -v cairnflow-data:/var/lib/cairnflow \
+  ghcr.io/cairnflowdev/cairnflow:v0.1.0-beta.0 --no-auth
+cairn() { docker exec cairnflow cairn "$@"; }   # the CLI is in the container
 ```
 
-It is a virtual object whose `submit` handler reads state, sleeps durably, runs a side effect once
-and writes state back:
+**2. Write a service** (in a second terminal): a virtual object whose `submit` handler reads
+state, sleeps durably, runs a side effect once and writes state back.
+
+```sh
+mkdir order-app && cd order-app
+npm init -y && npm pkg set type=module && npm install @cairnflow/sdk
+```
 
 ```ts
+import { type Context, serve, service } from "@cairnflow/sdk";
+
 const orders = service("OrderService", {
   async submit(ctx: Context, input: { amount: number }) {
     const soFar = (await ctx.get<number>("total")) ?? 0;
-    await ctx.sleep(1_000, "wait for confirmation");                  // durable timer
-    const receipt = await ctx.run("charge", () => chargeCard(input.amount)); // recorded once
-    ctx.set("total", soFar + input.amount);
-    return { receipt, total: soFar + input.amount, order: ctx.key };
+    await ctx.sleep(1_000, "await confirmation");               // durable: wakes up in the right place after a crash
+    const receipt = await ctx.run("charge", () => chargeCard(input.amount)); // the side effect runs exactly once
+    await ctx.set("total", soFar + input.amount);
+    return { receipt, total: soFar + input.amount };
   },
-}, { type: "VIRTUAL_OBJECT" });
+}, { type: "VIRTUAL_OBJECT" });                     // state needs an object — call with a key
+
+async function chargeCard(amount: number): Promise<string> {  // a real side effect: a payment provider in real life
+  return `receipt-${amount}`;
+}
 
 serve({ services: [orders], port: 9080 });
 ```
 
-**4. Register it and call it** (in a third terminal, with `CAIRNFLOW_TOKEN` exported as above):
-
 ```sh
-./target/release/cairn register http://127.0.0.1:9080
-./target/release/cairn invoke OrderService submit --key order-42 --input '{"amount": 100}'
-./target/release/cairn status <id>        # if the call returned an id before finishing
-./target/release/cairn journal <id>       # every recorded step
+node order-service.ts    # the SDK listens on :9080 (Docker as the runtime: hostname "0.0.0.0" in serve())
 ```
 
-**5. Kill it.** Start a call without waiting for it (`/send` answers as soon as the invocation
+**3. Register it and call it** (in a third terminal):
+
+```sh
+cairn register http://127.0.0.1:9080      # with Docker: http://host.docker.internal:9080
+cairn invoke OrderService submit --key order-42 --input '{"amount": 100}'
+# completed  4c6a89854f58…
+# {"receipt":"receipt-100","total":100}
+cairn journal <id>       # every recorded step
+```
+
+**4. Kill it.** Start a call without waiting for it (`/send` answers as soon as the invocation
 is durable), kill the node during the one-second sleep, and start it again:
 
 ```sh
 curl -s -X POST 'http://127.0.0.1:8080/invoke/OrderService/submit/send?key=order-43' \
-  -H "authorization: Bearer $CAIRNFLOW_TOKEN" -H 'content-type: application/json' \
-  -d '{"amount": 7}' && pkill -9 cairnflow     # prints JSON with the invocation id
-./target/release/cairnflow --data-dir ./cairnflow-data --port 8080   # in the node's terminal
-./target/release/cairn status <id>        # completed; the charge was recorded once
+  -H 'content-type: application/json' -d '{"amount": 7}' && pkill -9 cairnflow   # prints JSON with the invocation id
+cairnflow --no-auth                       # back up, from the same directory (Docker: docker start cairnflow)
+sleep 2 && cairn status <id>              # completed; the charge ran once
 ```
 
 There is no recovery step to perform: the journal is in the store, and the process only reads it.
 
+**5. Turn auth on.** `--no-auth` is the dev switch. Without it every route except `/health`
+needs an API key:
+
+```sh
+export CAIRNFLOW_ADMIN_KEY="cf_$(openssl rand -hex 24)"   # the runtime's bootstrap key, at least 32 bytes
+export CAIRNFLOW_TOKEN="$CAIRNFLOW_ADMIN_KEY"              # the key the `cairn` CLI sends
+cairnflow                                                   # on the same directory: the same data
+```
+
 From application code, use the typed client (`import { connect } from "@cairnflow/sdk/client"`).
-More: [`docs/quickstart.md`](docs/quickstart.md), [`sdk/typescript/README.md`](sdk/typescript/README.md).
+Building from source: `git submodule update --init`, build the console first
+(`cd ui && npm ci && npm run build`), then `cargo build --release` — Rust, `protoc`, CMake and a
+C++ compiler. More: [`docs/quickstart.md`](docs/quickstart.md), [`sdk/typescript/README.md`](sdk/typescript/README.md).
 
 ## How it works, in one paragraph
 
@@ -154,7 +175,7 @@ They differ in where that record lives and what you have to operate.
 | How code runs | The engine calls your service over HTTP (push), replaying the journal | Workers poll task queues; workflow code is replayed deterministically | The server calls your service over HTTP (push), replaying the journal | A library inside your process checkpoints steps to PostgreSQL |
 | Commit latency is bounded by | One object-store PUT (tens of milliseconds on S3 Standard; lower on low-latency object stores) | Database write | Replicated log append on local disks (low milliseconds) | PostgreSQL commit |
 | Tenants | Built in (tenants, per-tenant keys, limits, audit, purge) | Namespaces | No tenant concept in the server | Not provided by the library |
-| SDKs | TypeScript | Many languages | Many languages | Several languages |
+| SDKs | TypeScript, Python, Go | Many languages | Many languages | Several languages |
 | Maturity | Beta | Mature, widely deployed | Production releases | Production releases |
 
 When cairnflow fits: you want durable agents and workflows without operating a stateful

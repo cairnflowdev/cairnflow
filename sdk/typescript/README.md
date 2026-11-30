@@ -1,6 +1,6 @@
 # @cairnflow/sdk
 
-The TypeScript SDK for Cairnflow. It implements [`docs/protocol-v1.md`](../../docs/protocol-v1.md)
+The TypeScript SDK for Cairnflow. It implements [`docs/protocol-v1.md`](https://github.com/cairnflowdev/cairnflow/blob/main/docs/protocol-v1.md)
 on the side of whoever writes the code.
 
 **No dependencies.** No protobufjs, no HTTP framework, no build step. The protocol surface is
@@ -10,6 +10,17 @@ worth the trade.
 
 Needs Node ≥ 22.6 (runs `.ts` directly via type stripping).
 
+## Install
+
+```sh
+npm install @cairnflow/sdk
+```
+
+The package ships built JavaScript, so it drops into any project. One that runs `.ts` files directly
+(no bundler, no `tsc`) must be an ES module: `"type": "module"` in its `package.json`
+(`npm init -y` alone leaves it a CommonJS module, where `import` does not run), or the `.mts`
+extension. Two minutes to a first run:
+[`docs/quickstart.md`](https://github.com/cairnflowdev/cairnflow/blob/main/docs/quickstart.md).
 
 ## Client (`@cairnflow/sdk/client`)
 
@@ -344,7 +355,7 @@ const plan = await agent.call<Plan>("Planner", "plan", task);   // same range
   `Cart/a`.
 
 The full derivation table, when a call is cross-range, and how to read the
-`cairnflow_calls_total` metric: [`docs/key-design.md`](../../docs/key-design.md).
+`cairnflow_calls_total` metric: [`docs/key-design.md`](https://github.com/cairnflowdev/cairnflow/blob/main/docs/key-design.md).
 
 ## Long work, external systems, and safe upgrades
 
@@ -482,8 +493,8 @@ event to the caller (a UI clears what it has shown on `reset`).
 
 The adapter for the **Vercel AI SDK v7** (`ai@7`) does not pull the `ai` package into the SDK — the
 types in `src/vercel.ts` are structural; `test/ai-sdk.test.ts` runs it with the real `ai` package.
-The full guide: [`docs/ai-sdk.md`](../../docs/ai-sdk.md); a runnable example:
-[`example/ai-chat/`](./example/ai-chat/).
+The full guide: [`docs/ai-sdk.md`](https://github.com/cairnflowdev/cairnflow/blob/main/docs/ai-sdk.md); a runnable example:
+[`example/ai-chat/`](https://github.com/cairnflowdev/cairnflow/tree/main/sdk/typescript/example/ai-chat).
 
 ```ts
 // handler: virtual object `Chat`, keyed by chatId
@@ -519,9 +530,9 @@ const { messages } = useChat({ id: chatId, transport, resume: true });
 
 | | |
 |---|---|
-| [`example/order-service.ts`](./example/order-service.ts) | The smallest runnable one: `ctx.get`, `ctx.sleep`, `ctx.run`, `ctx.set` on a virtual object |
-| [`example/ai-pipeline/`](./example/ai-pipeline/) | The full one: durable fan-out, a per-tenant concurrency cap, a human approval gate, a compensating saga, `ctx.attempt`. With a `demo.ts` running all seven scenes over plain HTTP |
-| [`example/ai-chat/`](./example/ai-chat/) | A chat agent with the Vercel AI SDK v7: `streamText` + durable tools, tool approval, history in the object, reconnecting after a page reload. Runs without an API key (fake model), or with OpenAI/Anthropic |
+| [`example/order-service.ts`](https://github.com/cairnflowdev/cairnflow/blob/main/sdk/typescript/example/order-service.ts) | The smallest runnable one: `ctx.get`, `ctx.sleep`, `ctx.run`, `ctx.set` on a virtual object |
+| [`example/ai-pipeline/`](https://github.com/cairnflowdev/cairnflow/tree/main/sdk/typescript/example/ai-pipeline) | The full one: durable fan-out, a per-tenant concurrency cap, a human approval gate, a compensating saga, `ctx.attempt`. With a `demo.ts` running all seven scenes over plain HTTP |
+| [`example/ai-chat/`](https://github.com/cairnflowdev/cairnflow/tree/main/sdk/typescript/example/ai-chat) | A chat agent with the Vercel AI SDK v7: `streamText` + durable tools, tool approval, history in the object, reconnecting after a page reload. Runs without an API key (fake model), or with OpenAI/Anthropic |
 
 ## Three rules for user code (protocol-v1 §8.4)
 
