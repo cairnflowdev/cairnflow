@@ -18,6 +18,9 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT="${1:-$ROOT/target/THIRD_PARTY_LICENSES}"
 cd "$ROOT"
+# The caller names the file, not its directory: the release workflow writes into a
+# directory that nothing has created yet.
+mkdir -p "$(dirname "$OUT")"
 
 command -v cargo-about >/dev/null 2>&1 || {
   # The binary is behind cargo-about's `cli` feature, which is not a default one.
