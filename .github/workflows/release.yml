@@ -1,11 +1,11 @@
 # Release build: binaries for Linux (static musl, x86_64 and aarch64) and macOS
 # (aarch64), a multi-arch container image on ghcr.io, and a draft GitHub Release.
 # Triggered by a `v*` tag. `workflow_dispatch` is the dry run: the same `ui` and
-# `build` jobs, and an `image` job that builds the image, runs the quickstart
-# against it (`scripts/release-smoke.sh --image`) and builds the other platform
-# the way a tag does — and pushes nothing: no Release, no image (RELEASING.md,
-# step 0). Run it from a ref whose name has no `/`: the archive names and the
-# image tag are built from the ref name, and a Docker tag cannot contain a slash.
+# `build` jobs, and the image built natively on both architectures — on amd64
+# with the quickstart run against it (`scripts/release-smoke.sh --image`) — and
+# nothing pushed: no Release, no image under its tag (RELEASING.md, step 0). Run
+# it from a ref whose name has no `/`: the archive names and the image tag are
+# built from the ref name, and a Docker tag cannot contain a slash.
 #
 # Binaries are built on GitHub runners only: a local build would embed local
 # paths (registry, home directory) in panic messages. The three binary builds
@@ -14,9 +14,7 @@
 #
 # On a tag the `image` job runs in the `release` environment: give that
 # environment required reviewers in the repository settings, so that pushing a
-# `v*` tag alone cannot publish a container image (RELEASING.md). A dry run does
-# not use that environment — its deployment branch policy admits `v*` tags only —
-# and has nothing to push.
+# `v*` tag alone cannot publish a container image under its tag (RELEASING.md).
 
 name: release
 
@@ -152,13 +150,16 @@ jobs:
             dist/*.tar.gz
             dist/*.sha256
 
-  image:
+  # The image is built natively on each architecture — amd64 on `ubuntu-24.04`,
+  # arm64 on `ubuntu-24.04-arm` — never through QEMU: the console build
+  # (`npm run build`, paraglide) fails under the emulator. On a tag each job
+  # pushes its image by digest, without a tag of its own, and the `image` job
+  # joins the two under the tag, after the `release` environment's approval. A
+  # dry run pushes nothing: the amd64 image is loaded into the daemon with the
+  # quickstart run against it, the arm64 image is only built.
+  image-amd64:
     needs: ui
     runs-on: ubuntu-24.04
-    # The `release` environment is the approval gate of a tag: a `v*` tag alone
-    # cannot publish an image. A dry run does not use it (its deployment branch
-    # policy admits `v*` tags only) and pushes nothing.
-    environment: ${{ github.event_name == 'push' && 'release' || '' }}
     timeout-minutes: 120
     permissions:
       contents: read
@@ -171,30 +172,40 @@ jobs:
         with:
           name: third-party-licenses
           path: dist-licenses
-      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'push'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # A tag: the multi-arch image, pushed after the environment's approval.
-      - name: build and push the image
+      # A tag: the image by digest, kept for the `image` job.
+      - name: build the image
+        id: build
         if: github.event_name == 'push'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ghcr.io/cairnflowdev/cairnflow:${{ github.ref_name }}
+          platforms: linux/amd64
+          outputs: type=image,name=ghcr.io/cairnflowdev/cairnflow,push-by-digest=true,name-canonical=true,push=true
+      - name: keep the digest
+        if: github.event_name == 'push'
+        run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.build.outputs.digest }}"
+          touch "/tmp/digests/${digest#sha256:}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'push'
+        with:
+          name: digest-amd64
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
 
-      # A dry run: first the image for this runner's platform, loaded into the
-      # daemon, with the quickstart run against it — so that the arm64 build
-      # under QEMU, which can take long, cannot hide that result; then arm64,
-      # built the way a tag builds it.
-      - name: build the image for this platform (dry run)
+      # A dry run: the image is loaded into the daemon, with the quickstart run
+      # against it — the check step 7 of RELEASING.md makes on the published image.
+      - name: build the image (dry run)
         if: github.event_name == 'workflow_dispatch'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -208,13 +219,89 @@ jobs:
         run: |
           (cd sdk/typescript && npm ci --no-audit --no-fund)
           scripts/release-smoke.sh --image cairnflow:dry-run
-      - name: build the arm64 image (dry run)
+
+  image-arm64:
+    needs: ui
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: third-party-licenses
+          path: dist-licenses
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        if: github.event_name == 'push'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: build the image
+        id: build
+        if: github.event_name == 'push'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/arm64
+          outputs: type=image,name=ghcr.io/cairnflowdev/cairnflow,push-by-digest=true,name-canonical=true,push=true
+      - name: keep the digest
+        if: github.event_name == 'push'
+        run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.build.outputs.digest }}"
+          touch "/tmp/digests/${digest#sha256:}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'push'
+        with:
+          name: digest-arm64
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+      - name: build the image (dry run)
         if: github.event_name == 'workflow_dispatch'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: linux/arm64
           push: false
+
+  # The approval gate of a tag: a `v*` tag alone cannot put an image under its
+  # tag. The two images already exist in ghcr.io by digest; nothing carries the
+  # tag until this job runs. A dry run has nothing to join, and skips it.
+  image:
+    if: github.event_name == 'push'
+    needs: [image-amd64, image-arm64]
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: /tmp/digests
+          pattern: digest-*
+          merge-multiple: true
+      - uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: join the two images under the tag
+        working-directory: /tmp/digests
+        run: |
+          docker buildx imagetools create -t ghcr.io/cairnflowdev/cairnflow:${{ github.ref_name }} \
+            $(printf 'ghcr.io/cairnflowdev/cairnflow@sha256:%s ' *)
+      - name: inspect the image
+        run: |
+          docker buildx imagetools inspect ghcr.io/cairnflowdev/cairnflow:${{ github.ref_name }}
 
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
