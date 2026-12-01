@@ -1,0 +1,43 @@
+# Smoke test of a published image: the quickstart of README.md, run against an
+# image on ghcr.io by `scripts/release-smoke.sh --image` — step 7 of RELEASING.md,
+# the "Check the draft" of an image. It runs on a GitHub runner because that one
+# has Docker; it pushes nothing and changes nothing.
+#
+#   gh workflow run image-smoke.yml -f image=ghcr.io/cairnflowdev/cairnflow:v0.1.0-beta.0
+#
+# The log in with GITHUB_TOKEN lets the job pull the image while the package is
+# still private (before its visibility is changed by hand).
+# Third-party actions are pinned by commit SHA (tag in the trailing comment).
+
+name: image-smoke
+
+on:
+  workflow_dispatch:
+    inputs:
+      image:
+        description: The image to test, ghcr.io/cairnflowdev/cairnflow:<tag>
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: image smoke test
+        env:
+          IMAGE: ${{ inputs.image }}
+        run: |
+          docker pull "$IMAGE"
+          (cd sdk/typescript && npm ci --no-audit --no-fund)
+          scripts/release-smoke.sh --image "$IMAGE"

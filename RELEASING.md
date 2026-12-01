@@ -37,10 +37,11 @@ How a Cairnflow release is cut. Only maintainers release.
    PEP 440 form, `X.Y.ZbN` — `scripts/smoke_wheel.py` checks that the two match). The install
    commands of `README.md` and `docs/quickstart.md` name the tag and the archives: update them in
    the same commit. Commit `chore: release vX.Y.Z`.
-6. **Tag** `vX.Y.Z` (signed) and push the tag. The `release` workflow builds the binaries and the
-   image, generates `THIRD_PARTY_LICENSES` (`scripts/third-party-licenses.sh`) and drafts the
-   GitHub Release. The image job waits for an approval in the `release` environment before it
-   pushes to `ghcr.io`.
+6. **Tag** `vX.Y.Z` (signed) and push the tag. The `release` workflow builds the binaries, generates
+   `THIRD_PARTY_LICENSES` (`scripts/third-party-licenses.sh`), builds the image on each
+   architecture and pushes each by digest, and drafts the GitHub Release. The job that joins the
+   two images under the tag waits for an approval in the `release` environment; until then nothing
+   on `ghcr.io` carries the tag.
 7. **Check the draft**: download one archive per platform, and pull the image; then run the
    quickstart of `README.md` against them mechanically:
 
@@ -48,6 +49,9 @@ How a Cairnflow release is cut. Only maintainers release.
    scripts/release-smoke.sh --bin-dir <extracted archive>
    scripts/release-smoke.sh --image ghcr.io/cairnflowdev/cairnflow:vX.Y.Z
    ```
+
+   Without Docker on your machine, `gh workflow run image-smoke.yml -f image=ghcr.io/cairnflowdev/cairnflow:vX.Y.Z`
+   runs the second command on a GitHub runner.
 
    It installs the npm package outside the repository, starts the runtime with auth on, registers,
    invokes, kills the node with `SIGKILL` in the middle of an invocation and checks that it
