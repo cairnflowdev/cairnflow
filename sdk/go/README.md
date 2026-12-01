@@ -12,16 +12,22 @@ Go ≥ 1.25.
 
 ## Install
 
-The module lives in this repository at `sdk/go`. No release has been tagged yet; until one is, point
-your module at a checkout:
+The module is `github.com/cairnflowdev/cairnflow/sdk/go`, a directory of this repository; it has no
+dependency outside the standard library.
 
 ```sh
-go mod edit -require=github.com/cairnflowdev/cairnflow/sdk/go@v0.0.0 \
-            -replace=github.com/cairnflowdev/cairnflow/sdk/go=../cairnflow/sdk/go
+go get github.com/cairnflowdev/cairnflow/sdk/go
 ```
 
-Once a release is tagged (a Go module in a subdirectory is tagged `sdk/go/vX.Y.Z`), drop the
-`replace` and `go get github.com/cairnflowdev/cairnflow/sdk/go@vX.Y.Z`.
+Releases are tagged `sdk/go/vX.Y.Z` (a Go module in a subdirectory is tagged by its path). The
+first one is a beta, `v0.1.0-beta.0`: while it is the only version, the line above gives it. To ask
+for a beta explicitly, name it — `go get github.com/cairnflowdev/cairnflow/sdk/go@v0.1.0-beta.0` —
+because once a non-beta release exists, a plain `go get` takes that one and not a later beta. To
+work against a checkout (unreleased changes), point your module at it:
+
+```sh
+go mod edit -replace=github.com/cairnflowdev/cairnflow/sdk/go=../cairnflow/sdk/go
+```
 
 ```go
 import (
