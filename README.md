@@ -8,6 +8,10 @@ keeps every step of it in an S3-compatible bucket. Nodes are stateless processes
 its last recorded step. There is no database to run, no consensus cluster, and no local volume to
 back up.
 
+[![Watch the 48-second Cairnflow launch film](https://cairnflow.dev/media/cairnflow-launch-poster.jpg)](https://cairnflow.dev/#film)
+
+> **[Watch the 48-second tour on cairnflow.dev →](https://cairnflow.dev/#film)** — durable replay across `kill -9`, human approvals suspended to bytes, and stateless nodes over S3.
+
 > **Status: beta.** The on-bucket format is frozen and upgrades migrate data in place, but APIs
 > may still change between minor versions. There are three SDKs: TypeScript, Python and Go. Read
 > [`docs/self-hosting-security.md`](docs/self-hosting-security.md) before exposing a cluster to
