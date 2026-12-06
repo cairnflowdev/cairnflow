@@ -79,6 +79,13 @@ opentelemetry_sdk = { version = "0.33", optional = true, features = ["rt-tokio",
 opentelemetry-otlp = { version = "0.33", optional = true, default-features = false, features = ["http-proto", "reqwest-blocking-client", "trace", "logs"] }
 tracing-opentelemetry = { version = "0.34", optional = true, default-features = false }
 
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+# Use jemalloc as the global allocator of the long-running `cairnflow` server
+# binary to reduce heap fragmentation under sustained multi-range and block-cache
+# churn. Declared only in `src/main.rs` (never `lib.rs` or `cairn-query-worker`,
+# which declares its own `CappedAlloc`).
+tikv-jemallocator = "0.6"
+
 [features]
 default = ["ui"]
 # The web console at `/ui/*`: every release binary has it, `--no-ui` turns it
