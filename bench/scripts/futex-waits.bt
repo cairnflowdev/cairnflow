@@ -1,0 +1,33 @@
+#!/usr/bin/env bpftrace
+// Copyright (c) The Cairnflow Authors
+// SPDX-License-Identifier: BUSL-1.1
+//
+// Measure futex wait times and kernel lock contention for a running `cairnflow` process.
+// Usage:
+//   sudo bpftrace bench/scripts/futex-waits.bt $(pgrep -n cairnflow)
+
+tracepoint:syscalls:sys_enter_futex /pid == $1/ {
+    @start[tid] = nsecs;
+}
+
+tracepoint:syscalls:sys_exit_futex /pid == $1 && @start[tid]/ {
+    $dur_us = (nsecs - @start[tid]) / 1000;
+    @futex_wait_us[ustack(6)] = sum($dur_us);
+    @futex_wait_count[comm] = count();
+    delete(@start[tid]);
+}
+
+tracepoint:lock:contention_begin /pid == $1/ {
+    @lock_start[tid] = nsecs;
+}
+
+tracepoint:lock:contention_end /pid == $1 && @lock_start[tid]/ {
+    $dur_us = (nsecs - @lock_start[tid]) / 1000;
+    @kernel_lock_us[kstack(6)] = sum($dur_us);
+    delete(@lock_start[tid]);
+}
+
+END {
+    clear(@start);
+    clear(@lock_start);
+}

@@ -433,6 +433,16 @@ impl Rule {
             },
         )
     }
+
+    /// Fails **two** consecutive `get` calls on a path containing `path` — needed to exercise
+    /// missing/failed SST error paths past SlateDB's single refetch fallback.
+    pub fn fail_sst_twice(path: &str) -> Rule {
+        Rule::new(
+            OpSet::GET,
+            PathMatch::Contains(path.into()),
+            Action::Fail { times: Some(2) },
+        )
+    }
 }
 
 /// Identifies a rule that was added, to remove it with [`FaultyStore::remove_rule`].
