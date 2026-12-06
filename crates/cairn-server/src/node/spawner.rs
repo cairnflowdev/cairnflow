@@ -442,6 +442,7 @@ impl RangeSpawner {
                     }
                 };
                 let open_db_ms = crate::range_stats::ms(open_started.elapsed());
+                me.warm_sst_metadata(partition, opened_db);
                 me.warm_disk_cache(partition);
                 let engine = engine
                     .with_retention(me.retention)
@@ -496,6 +497,39 @@ impl RangeSpawner {
                 })
             }))
         })
+    }
+
+    /// **Warms the in-memory `DbCache`** (hot/derived L0 data blocks + L0 and sorted-run
+    /// indexes/filters) on the background runtime right after taking leadership, even when
+    /// `--disk-cache-dir` is off. Skips when the range is in a split window.
+    fn warm_sst_metadata(&self, partition: PartitionId, db: slatedb::Db) {
+        let (stores, active, cluster) = (
+            self.stores.clone(),
+            self.active.clone(),
+            self.cluster.clone(),
+        );
+        stores.spawn_background(async move {
+            let entry = crate::split::core::entry(&cluster.table(), partition);
+            if !warm_allowed(
+                entry.in_table,
+                entry.intent.is_some(),
+                active.contains(partition) || active.is_quiesced(partition),
+            ) {
+                tracing::debug!(
+                    range = partition.0,
+                    "skipping in-memory SST warm-up: range in a split window"
+                );
+                return;
+            }
+            let n = cairn_store::warm_sst_metadata(&db, cairn_store::WARM_MEM_DEADLINE).await;
+            if n > 0 {
+                tracing::debug!(
+                    range = partition.0,
+                    ssts = n,
+                    "in-memory SST metadata warmed"
+                );
+            }
+        });
     }
 
     /// **Warm the disk cache** when taking a range: a background loop on the background

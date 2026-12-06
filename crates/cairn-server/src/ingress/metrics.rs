@@ -174,6 +174,7 @@ pub(super) async fn metrics_text(State(st): State<AppState>) -> Response {
             .as_ref()
             .and_then(|g| g.stores.disk_cache())
             .map(|c| c.snapshot()),
+        db_cache: st.gc.as_ref().map(|g| g.stores.db_cache_snapshot()),
         tenants_book_rejected: st
             .tenant_settings
             .as_ref()

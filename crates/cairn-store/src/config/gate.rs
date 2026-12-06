@@ -87,6 +87,18 @@ impl ObjectStores {
     pub async fn ensure_format(&self) -> Result<()> {
         crate::format::ensure(self.main.store(), self.main.prefix(), true).await
     }
+
+    /// Ensures the bucket carries a `cluster-id` marker and, when a separate `--wal-store`
+    /// is configured, verifies that both tiers carry the same cluster identity.
+    pub async fn ensure_cluster_id(&self) -> Result<Option<String>> {
+        crate::format::ensure_cluster_id(
+            self.main.store(),
+            self.main.prefix(),
+            self.wal.as_ref().map(StoreLocation::store),
+            true,
+        )
+        .await
+    }
 }
 
 /// Retry a gate: only [`StoreError::Io`] (a transient error of the probe) is retryable;

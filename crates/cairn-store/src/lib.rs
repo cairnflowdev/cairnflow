@@ -73,6 +73,7 @@ pub mod trash;
 pub mod units;
 pub mod value;
 mod writer;
+pub mod writer_clock;
 
 pub use {
     cluster::{
@@ -83,15 +84,19 @@ pub use {
     },
     config::{
         atomic_put_by_scheme, split_keeps_l0_headroom, verified_s3_endpoint, verified_s3_server,
-        CloseMark, CompactionWatch, FullCompaction, ObjectStores, PollIntervals, RangeCheckpoint,
-        RangePins, RangeRefs, RangeSize, StoreLocation, DEFAULT_FLUSH_INTERVAL,
-        DEFAULT_OPEN_DB_BOUND, DEFAULT_POLLS, S3_CLIENT_RETRY_TIMEOUT,
+        warm_sst_metadata, CloseMark, CompactionWatch, DbCacheSnapshot, FullCompaction,
+        ObjectStores, PollIntervals, RangeCheckpoint, RangePins, RangeRefs, RangeSize,
+        StoreLocation, DEFAULT_FLUSH_INTERVAL, DEFAULT_OPEN_DB_BOUND, DEFAULT_POLLS,
+        S3_CLIENT_RETRY_TIMEOUT, WARM_MEM_DEADLINE,
     },
     deployments::{
         check_id as check_deployment_id, CatalogDoc, DeploymentStore, LoadedCatalog,
         RETIRING_HEADER as DEPLOYMENT_RETIRING_HEADER,
     },
-    error::{Result, StoreError},
+    error::{
+        classify_slate, corrupt_reads_total, extract_object_store_error, Result, SlateClass,
+        StoreError,
+    },
     format::{
         newer_header, object_policy, path_matches, policy_of, unlisted_object, ObjectPolicy,
         ReadMode, DATA_FORMAT, LIBRARY_LAYOUTS, OBJECT_POLICIES,

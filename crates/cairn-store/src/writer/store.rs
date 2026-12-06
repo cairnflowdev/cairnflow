@@ -254,6 +254,12 @@ pub trait RangeStore: 'static {
 
     /// Closes the store. Every later call of any other operation returns an error.
     async fn close(&self) -> Result<()>;
+
+    /// Closes the store without flushing buffered writes — used when stepping down after a
+    /// store failure or fence so hung uploads do not stall step-down.
+    async fn close_no_flush(&self) -> Result<()> {
+        self.close().await
+    }
 }
 
 /// SlateDB's iterator, errors converted into [`StoreError`].
@@ -350,5 +356,11 @@ impl RangeStore for Db {
 
     async fn close(&self) -> Result<()> {
         Db::close(self).await.map_err(StoreError::from_slate)
+    }
+
+    async fn close_no_flush(&self) -> Result<()> {
+        Db::close_with_options(self, slatedb::config::CloseOptions { flush_type: None })
+            .await
+            .map_err(StoreError::from_slate)
     }
 }

@@ -83,6 +83,7 @@ use {
 pub const DATA_FORMAT: u32 = 10;
 
 const HEADER: &str = "cairnflow-format";
+const CLUSTER_ID_HEADER: &str = "cairnflow-cluster-id/1";
 
 /// How a binary reads an object of the bucket.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,6 +116,12 @@ pub const OBJECT_POLICIES: &[ObjectPolicy] = &[
         header: HEADER,
         read: ReadMode::Lenient,
         why: "only `version=` is read; other lines are skipped. Written once, never edited in place",
+    },
+    ObjectPolicy {
+        object: "cluster-id",
+        header: CLUSTER_ID_HEADER,
+        read: ReadMode::Lenient,
+        why: "only `id=` is read; written once via PutMode::Create so separate main/WAL tiers cannot be cross-wired. Absence on an existing format-10 bucket initializes it on demand",
     },
     ObjectPolicy {
         object: "cluster.conf",
@@ -536,7 +543,7 @@ fn decode(raw: &[u8]) -> Option<u32> {
 }
 
 fn io(e: OsError) -> StoreError {
-    StoreError::Io(e.to_string())
+    StoreError::from_os(e)
 }
 
 /// Read the marker. `Ok(None)` = not there yet. A marker that cannot be decoded counts as
@@ -639,6 +646,129 @@ pub(crate) async fn ensure(
     }
 }
 
+fn cluster_id_path(prefix: &Path) -> Path {
+    if prefix.as_ref().is_empty() {
+        Path::from("cluster-id")
+    } else {
+        Path::from(format!("{}/cluster-id", prefix.as_ref()))
+    }
+}
+
+fn encode_cluster_id(id: &str) -> Vec<u8> {
+    format!("{CLUSTER_ID_HEADER}\nid={id}\n").into_bytes()
+}
+
+fn decode_cluster_id(raw: &[u8]) -> Result<String> {
+    let text = std::str::from_utf8(raw)
+        .map_err(|e| StoreError::Corrupt(format!("cluster-id is not utf-8: {e}")))?;
+    let mut lines = text.lines();
+    let head = lines
+        .next()
+        .ok_or_else(|| StoreError::Corrupt("cluster-id is empty".into()))?;
+    if head != CLUSTER_ID_HEADER {
+        if let Some(newer) = newer_header("cluster-id", CLUSTER_ID_HEADER, head) {
+            return Err(newer);
+        }
+        return Err(StoreError::Corrupt(format!(
+            "cluster-id: unexpected header {head:?}"
+        )));
+    }
+    lines
+        .find_map(|l| l.strip_prefix("id="))
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| StoreError::Corrupt("cluster-id: missing id= line".into()))
+}
+
+fn fresh_cluster_id() -> String {
+    let mut bytes = [0u8; 16];
+    crate::entropy::fill(&mut bytes);
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+async fn read_cluster_id(store: &Arc<dyn ObjectStore>, path: &Path) -> Result<Option<String>> {
+    match store.get(path).await {
+        Ok(got) => {
+            let raw = got.bytes().await.map_err(io)?;
+            decode_cluster_id(&raw).map(Some)
+        }
+        Err(OsError::NotFound { .. }) => Ok(None),
+        Err(e) => Err(io(e)),
+    }
+}
+
+/// Ensures the cluster identity marker (`cluster-id`) exists on `main` (writing one with
+/// `PutMode::Create` when absent and `create = true`), and when a separate `wal` tier is
+/// configured verifies that `wal` carries the exact same identity.
+///
+/// Ambiguous `Create` outcomes are resolved by reading back (rule 7). A mismatch between
+/// `main` and `wal` fails closed with [`StoreError::ClusterIdMismatch`].
+pub(crate) async fn ensure_cluster_id(
+    main: &Arc<dyn ObjectStore>,
+    prefix: &Path,
+    wal: Option<&Arc<dyn ObjectStore>>,
+    create: bool,
+) -> Result<Option<String>> {
+    let path = cluster_id_path(prefix);
+    let main_id = match read_cluster_id(main, &path).await? {
+        Some(id) => id,
+        None if !create => return Ok(None),
+        None => {
+            let candidate = fresh_cluster_id();
+            let payload: bytes::Bytes = encode_cluster_id(&candidate).into();
+            match crate::cas::put_resolving(main, &path, payload, PutMode::Create).await {
+                Ok(crate::cas::Cas::Written(_)) => candidate,
+                Ok(crate::cas::Cas::Lost) => {
+                    read_cluster_id(main, &path).await?.ok_or_else(|| {
+                        StoreError::Io(format!("{path}: lost Create but object is absent"))
+                    })?
+                }
+                Err(e) => return Err(io(e)),
+            }
+        }
+    };
+    if let Some(wal_store) = wal {
+        match read_cluster_id(wal_store, &path).await? {
+            Some(wal_id) if wal_id == main_id => {}
+            Some(wal_id) => {
+                return Err(StoreError::ClusterIdMismatch {
+                    main: main_id,
+                    wal: wal_id,
+                });
+            }
+            None if !create => {}
+            None => {
+                let payload: bytes::Bytes = encode_cluster_id(&main_id).into();
+                match crate::cas::put_resolving(wal_store, &path, payload, PutMode::Create).await {
+                    Ok(crate::cas::Cas::Written(_)) => {}
+                    Ok(crate::cas::Cas::Lost) => match read_cluster_id(wal_store, &path).await? {
+                        Some(wal_id) if wal_id == main_id => {}
+                        Some(wal_id) => {
+                            return Err(StoreError::ClusterIdMismatch {
+                                main: main_id,
+                                wal: wal_id,
+                            });
+                        }
+                        None => {
+                            return Err(StoreError::Io(format!(
+                                "{path}: lost WAL Create but object is absent"
+                            )));
+                        }
+                    },
+                    Err(e) => return Err(io(e)),
+                }
+            }
+        }
+    }
+    Ok(Some(main_id))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -661,6 +791,59 @@ mod tests {
             assert_eq!(
                 read(&store, &marker_path(&Path::from("p"))).await.unwrap(),
                 Some(DATA_FORMAT)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cluster_id_binds_separate_wal_tier_and_rejects_mismatch() {
+        let main_a: Arc<dyn ObjectStore> = Arc::new(slatedb::object_store::memory::InMemory::new());
+        let wal_a: Arc<dyn ObjectStore> = Arc::new(slatedb::object_store::memory::InMemory::new());
+        let main_b: Arc<dyn ObjectStore> = Arc::new(slatedb::object_store::memory::InMemory::new());
+        let prefix = Path::from("p");
+
+        let id_a = ensure_cluster_id(&main_a, &prefix, Some(&wal_a), true)
+            .await
+            .unwrap()
+            .expect("cluster id written");
+        let id_a2 = ensure_cluster_id(&main_a, &prefix, Some(&wal_a), true)
+            .await
+            .unwrap()
+            .expect("cluster id stable");
+        assert_eq!(id_a, id_a2);
+
+        // Another cluster initializes its own id on main_b, then accidentally points at wal_a.
+        let id_b = ensure_cluster_id(&main_b, &prefix, None, true)
+            .await
+            .unwrap()
+            .expect("second cluster id");
+        assert_ne!(id_a, id_b);
+        let err = ensure_cluster_id(&main_b, &prefix, Some(&wal_a), true)
+            .await
+            .expect_err("cross-wired WAL tier must be refused");
+        assert!(
+            matches!(err, StoreError::ClusterIdMismatch { .. }),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ambiguous_cluster_id_write_is_resolved_by_reread() {
+        use crate::testkit::{Ambiguity, FaultyStore, Rule};
+        for reply in [Ambiguity::Retried, Ambiguity::Error] {
+            let faulty =
+                FaultyStore::wrap(Arc::new(slatedb::object_store::memory::InMemory::new()));
+            let store: Arc<dyn ObjectStore> = faulty.clone();
+            faulty.add_rule(Rule::ambiguous_put("cluster-id", reply));
+            let id = ensure_cluster_id(&store, &Path::from("p"), None, true)
+                .await
+                .unwrap_or_else(|e| panic!("{reply:?}: cluster-id write failed: {e}"))
+                .expect("cluster id returned");
+            assert_eq!(
+                read_cluster_id(&store, &cluster_id_path(&Path::from("p")))
+                    .await
+                    .unwrap(),
+                Some(id)
             );
         }
     }

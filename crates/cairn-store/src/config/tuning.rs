@@ -2,7 +2,253 @@
 // SPDX-License-Identifier: BUSL-1.1
 //! SlateDB parameters: poll periods, flush, compaction, GC, the shared block cache.
 
-use super::*;
+use {
+    super::*,
+    async_trait::async_trait,
+    slatedb::db_cache::{CacheFetch, CacheLoader, CacheLookup, CachedEntry, CachedKey},
+    std::sync::atomic::{AtomicU64, Ordering},
+};
+
+/// Node-wide in-memory `DbCache` hit/miss totals across every range Db and reader.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DbCacheSnapshot {
+    pub block_hits: u64,
+    pub block_misses: u64,
+    pub index_hits: u64,
+    pub index_misses: u64,
+    pub filter_hits: u64,
+    pub filter_misses: u64,
+    pub stats_hits: u64,
+    pub stats_misses: u64,
+}
+
+#[derive(Default)]
+struct KindCounters {
+    hits: AtomicU64,
+    misses: AtomicU64,
+}
+
+impl KindCounters {
+    fn record_opt(&self, found: bool) {
+        if found {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn record_lookup(&self, lookup: CacheLookup) {
+        match lookup {
+            CacheLookup::Hit => {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+            }
+            CacheLookup::Miss => {
+                self.misses.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// Wrapper around any [`DbCache`] that aggregates node-wide hit/miss counters across every
+/// range `Db` and `DbReader` sharing the cache.
+pub struct CountedDbCache {
+    inner: Arc<dyn DbCache>,
+    block: KindCounters,
+    index: KindCounters,
+    filter: KindCounters,
+    stats: KindCounters,
+}
+
+impl CountedDbCache {
+    pub fn new(inner: Arc<dyn DbCache>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            block: KindCounters::default(),
+            index: KindCounters::default(),
+            filter: KindCounters::default(),
+            stats: KindCounters::default(),
+        })
+    }
+
+    pub fn snapshot(&self) -> DbCacheSnapshot {
+        let r = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        DbCacheSnapshot {
+            block_hits: r(&self.block.hits),
+            block_misses: r(&self.block.misses),
+            index_hits: r(&self.index.hits),
+            index_misses: r(&self.index.misses),
+            filter_hits: r(&self.filter.hits),
+            filter_misses: r(&self.filter.misses),
+            stats_hits: r(&self.stats.hits),
+            stats_misses: r(&self.stats.misses),
+        }
+    }
+}
+
+#[async_trait]
+impl DbCache for CountedDbCache {
+    async fn get_block(
+        &self,
+        key: &CachedKey,
+    ) -> std::result::Result<Option<CachedEntry>, slatedb::Error> {
+        let res = self.inner.get_block(key).await?;
+        self.block.record_opt(res.is_some());
+        Ok(res)
+    }
+
+    async fn get_index(
+        &self,
+        key: &CachedKey,
+    ) -> std::result::Result<Option<CachedEntry>, slatedb::Error> {
+        let res = self.inner.get_index(key).await?;
+        self.index.record_opt(res.is_some());
+        Ok(res)
+    }
+
+    async fn get_filter(
+        &self,
+        key: &CachedKey,
+    ) -> std::result::Result<Option<CachedEntry>, slatedb::Error> {
+        let res = self.inner.get_filter(key).await?;
+        self.filter.record_opt(res.is_some());
+        Ok(res)
+    }
+
+    async fn get_stats(
+        &self,
+        key: &CachedKey,
+    ) -> std::result::Result<Option<CachedEntry>, slatedb::Error> {
+        let res = self.inner.get_stats(key).await?;
+        self.stats.record_opt(res.is_some());
+        Ok(res)
+    }
+
+    async fn insert(&self, key: CachedKey, value: CachedEntry) {
+        self.inner.insert(key, value).await;
+    }
+
+    async fn remove(&self, key: &CachedKey) {
+        self.inner.remove(key).await;
+    }
+
+    fn entry_count(&self) -> u64 {
+        self.inner.entry_count()
+    }
+
+    async fn close(&self) -> std::result::Result<(), slatedb::Error> {
+        self.inner.close().await
+    }
+
+    async fn flush_scope(&self, db_cache_id: u64) -> std::result::Result<(), slatedb::Error> {
+        self.inner.flush_scope(db_cache_id).await
+    }
+
+    async fn flush_to_disk(&self) -> std::result::Result<(), slatedb::Error> {
+        self.inner.flush_to_disk().await
+    }
+
+    async fn fetch_block(
+        &self,
+        key: CachedKey,
+        loader: CacheLoader,
+    ) -> std::result::Result<CacheFetch, slatedb::Error> {
+        let fetched = self.inner.fetch_block(key, loader).await?;
+        self.block.record_lookup(fetched.lookup);
+        Ok(fetched)
+    }
+
+    async fn fetch_index(
+        &self,
+        key: CachedKey,
+        loader: CacheLoader,
+    ) -> std::result::Result<CacheFetch, slatedb::Error> {
+        let fetched = self.inner.fetch_index(key, loader).await?;
+        self.index.record_lookup(fetched.lookup);
+        Ok(fetched)
+    }
+
+    async fn fetch_filter(
+        &self,
+        key: CachedKey,
+        loader: CacheLoader,
+    ) -> std::result::Result<CacheFetch, slatedb::Error> {
+        let fetched = self.inner.fetch_filter(key, loader).await?;
+        self.filter.record_lookup(fetched.lookup);
+        Ok(fetched)
+    }
+
+    async fn fetch_stats(
+        &self,
+        key: CachedKey,
+        loader: CacheLoader,
+    ) -> std::result::Result<CacheFetch, slatedb::Error> {
+        let fetched = self.inner.fetch_stats(key, loader).await?;
+        self.stats.record_lookup(fetched.lookup);
+        Ok(fetched)
+    }
+}
+
+/// Time bound on one in-memory SST metadata warm-up after taking leadership of a range.
+pub const WARM_MEM_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
+const WARM_MEM_MAX_L0: usize = 8;
+const WARM_MEM_MAX_SR: usize = 32;
+
+/// Warms the node-wide in-memory `DbCache` for `db` after range takeover, bounded by `deadline`:
+/// - newest L0 SSTs (up to 8): hot + derived data blocks (`0x00..0x02`), indexes, and filters;
+/// - sorted run SSTs (up to 32): indexes and filters only.
+///
+/// Reads the SST list directly from the Db's in-memory manifest (zero extra manifest GETs).
+/// Stops immediately once `deadline` elapses or the Db closes; returns the count of SSTs warmed.
+pub async fn warm_sst_metadata(db: &slatedb::Db, deadline: std::time::Duration) -> usize {
+    use slatedb::{CacheTarget, DbCacheManagerOps};
+    let manifest = db.subscribe().borrow().current_manifest.clone();
+    let l0_ids: Vec<_> = manifest
+        .l0()
+        .iter()
+        .take(WARM_MEM_MAX_L0)
+        .map(|v| v.sst.id)
+        .collect();
+    let sr_ids: Vec<_> = manifest
+        .compacted()
+        .iter()
+        .flat_map(|r| r.sst_views().iter().map(|v| v.sst.id))
+        .take(WARM_MEM_MAX_SR)
+        .collect();
+    let l0_targets = [
+        CacheTarget::data(
+            crate::keyspace::HOT_AND_DERIVED_START..crate::keyspace::HOT_AND_DERIVED_END,
+        ),
+        CacheTarget::Index,
+        CacheTarget::Filters,
+    ];
+    let sr_targets = [CacheTarget::Index, CacheTarget::Filters];
+    let mut warmed = 0usize;
+    let _ = tokio::time::timeout(deadline, async {
+        for id in l0_ids {
+            if db.subscribe().borrow().close_reason.is_some() {
+                break;
+            }
+            if db.warm_sst(id, &l0_targets).await.is_ok() {
+                warmed += 1;
+            }
+        }
+        for id in sr_ids {
+            if db.subscribe().borrow().close_reason.is_some() {
+                break;
+            }
+            if db.warm_sst(id, &sr_targets).await.is_ok() {
+                warmed += 1;
+            }
+        }
+    })
+    .await;
+    warmed
+}
+
+/// Builds the counted node-wide cache ([`shared_db_cache`] wrapped in [`CountedDbCache`]).
+pub(crate) fn counted_shared_db_cache() -> Arc<CountedDbCache> {
+    CountedDbCache::new(shared_db_cache())
+}
 
 /// Block and SST metadata cache for the **whole node**, shared by every Db.
 ///
@@ -35,6 +281,35 @@ pub fn shared_db_cache() -> Arc<dyn DbCache> {
             .build(),
     )
 }
+
+/// Block-cache insertion policy shared by every range Db.
+///
+/// On L0 flush, cache only data blocks overlapping [`crate::keyspace::Region::Hot`] (`0x00`)
+/// and [`crate::keyspace::Region::Derived`] (`0x01`) together with SST indexes and filters:
+/// bulk journal/state blocks (`0x02`) are written once and would otherwise evict hot status,
+/// outbox, timer, and index blocks from the node-wide 512 MiB block cache. Compaction output
+/// inserts only indexes and filters.
+pub fn block_cache_policy() -> slatedb::BlockCachePolicy {
+    use slatedb::{BlockCachePolicy, CacheTarget};
+    BlockCachePolicy::default()
+        .with_flush_targets(&[
+            CacheTarget::data(
+                crate::keyspace::HOT_AND_DERIVED_START..crate::keyspace::HOT_AND_DERIVED_END,
+            ),
+            CacheTarget::Index,
+            CacheTarget::Filters,
+        ])
+        .with_compaction_output_targets(&[CacheTarget::Index, CacheTarget::Filters])
+}
+
+/// Conservative per-range compaction worker limits for nodes that lead many ranges.
+///
+/// SlateDB defaults (`max_subcompactions = 4`, `max_fetch_tasks = 4`, `bytes_to_fetch = 2 MiB`)
+/// can buffer ~185–256 MiB per active compaction; lowering them bounds peak RSS when several
+/// ranges compact concurrently on one node.
+pub const COMPACTION_MAX_SUBCOMPACTIONS: usize = 2;
+pub const COMPACTION_MAX_FETCH_TASKS: usize = 2;
+pub const COMPACTION_BYTES_TO_FETCH: usize = 512 << 10;
 
 /// Periods of SlateDB's **background poll** loops on a partition that is leading.
 ///
@@ -218,4 +493,52 @@ pub(super) fn gc_options(polls: &PollIntervals) -> slatedb::config::GarbageColle
         detach.interval = Some(every);
     }
     o
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn block_cache_policy_keeps_hot_and_derived_only_on_flush() {
+        let p = block_cache_policy();
+        assert_ne!(p, slatedb::BlockCachePolicy::default());
+        assert_eq!(
+            p,
+            slatedb::BlockCachePolicy::default()
+                .with_flush_targets(&[
+                    slatedb::CacheTarget::data(b"\x00".as_slice()..b"\x02".as_slice()),
+                    slatedb::CacheTarget::Index,
+                    slatedb::CacheTarget::Filters,
+                ])
+                .with_compaction_output_targets(&[
+                    slatedb::CacheTarget::Index,
+                    slatedb::CacheTarget::Filters,
+                ])
+        );
+    }
+
+    #[tokio::test]
+    async fn counted_db_cache_tracks_misses_by_kind() {
+        let cache = counted_shared_db_cache();
+        let key = CachedKey::from((
+            slatedb::manifest::SsTableId::from(ulid::Ulid::from(1u128)),
+            0u64,
+        ));
+        assert!(cache.get_block(&key).await.unwrap().is_none());
+        assert!(cache.get_index(&key).await.unwrap().is_none());
+        assert!(cache.get_filter(&key).await.unwrap().is_none());
+        assert!(cache.get_stats(&key).await.unwrap().is_none());
+        let snap = cache.snapshot();
+        assert_eq!(
+            snap,
+            DbCacheSnapshot {
+                block_misses: 1,
+                index_misses: 1,
+                filter_misses: 1,
+                stats_misses: 1,
+                ..Default::default()
+            }
+        );
+    }
 }

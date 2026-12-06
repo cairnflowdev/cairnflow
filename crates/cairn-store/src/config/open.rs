@@ -98,6 +98,9 @@ impl ObjectStores {
             worker: Some(slatedb::config::CompactionWorkerOptions {
                 compactions_poll_interval: self.polls.compaction_worker,
                 heartbeat_interval: COMPACTION_HEARTBEAT,
+                max_subcompactions: COMPACTION_MAX_SUBCOMPACTIONS,
+                max_fetch_tasks: COMPACTION_MAX_FETCH_TASKS,
+                bytes_to_fetch: COMPACTION_BYTES_TO_FETCH,
                 ..Default::default()
             }),
             // G33: a trivial move completes a compaction without rewriting a row, so it drops
@@ -125,7 +128,7 @@ impl ObjectStores {
         crate::format::ensure(self.main.store(), self.main.prefix(), true).await?;
         let path = self.range_path(range);
         let compactor = self.compactor_options();
-        let mut settings = slatedb::Settings {
+        let settings = slatedb::Settings {
             flush_interval: Some(self.flush_interval),
             manifest_poll_interval: self.polls.manifest,
             compactor_options: Some(compactor.clone()),
@@ -134,89 +137,150 @@ impl ObjectStores {
             garbage_collector_options: shared.is_none().then(|| gc_options(&self.polls)),
             ..Default::default()
         };
-        // With a background runtime the compactor is built with a separate builder to pick
-        // its runtime — and `compactor_options` must be empty, otherwise SlateDB warns
-        // about two overlapping configs on every open.
-        let compactor_builder = self.background.as_ref().map(|rt| {
-            settings.compactor_options = None;
-            // Newly compacted SSTs go into the disk cache right away (`cache_on_compaction`).
-            let store = self.db_store();
-            // Chaos `--l0-pressure`: the compactor is slowed by the
-            // `compactor::io_delay` failpoint, toggled at run time. Only the path with a
-            // background runtime (every real node) — a compactor built inside `Settings`
-            // cannot be wrapped.
-            #[cfg(feature = "failpoints")]
-            let store: Arc<dyn ObjectStore> = crate::failpoint::DelayStore::wrap(
-                store,
-                "compactor::io_delay",
-                crate::failpoint::DelayOps::ReadsAndWrites,
-            );
-            slatedb::CompactorBuilder::new(path.clone(), store)
-                .with_options(compactor)
-                .with_runtime(rt.clone())
-        });
-        let stats = crate::dbstats::DbStats::new();
-        let mut builder = Db::builder(path, self.db_store())
-            .with_settings(settings)
-            .with_db_cache(Arc::clone(&self.db_cache), u64::from(range))
-            .with_metrics_recorder(
-                Arc::clone(&stats) as Arc<dyn slatedb_common::metrics::MetricsRecorder>
-            );
-        // Deterministic simulation: the Db's seed and clock come from the sim's
-        // source of nondeterminism when there is one — otherwise SlateDB picks its own.
-        if let Some(seed) = crate::entropy::slatedb_seed() {
-            builder = builder.with_seed(seed);
-        }
-        if let Some(clock) = crate::entropy::slatedb_clock() {
-            builder = builder.with_system_clock(clock);
-        }
-        if let Some(window) = boundary_trust_window(&self.polls) {
-            builder = builder.with_boundary_trust_window(window);
-        }
-        if let Some(compactor_builder) = compactor_builder {
-            builder = builder.with_compactor_builder(compactor_builder);
-        }
-        if let Some(rt) = &self.background {
-            builder = builder.with_gc_runtime(rt.clone());
-        }
-        if let Some(wal) = &self.wal {
-            builder = builder.with_wal_object_store(Arc::clone(wal.store()));
-        }
-        if let Some((init, wal_gc)) = shared {
-            // The shared WAL has no WAL objects or fences under `<root>/wal/`: the Db's
-            // GC only cleans manifests and SSTs; the shared log's objects are the job of
-            // the node's merged GC.
-            let mut opts = gc_options(&self.polls);
-            opts.wal_fence_options = None;
-            builder = builder.with_wal_writer(init).with_gc_builder(
-                slatedb::GarbageCollectorBuilder::new(
-                    self.range_path(range),
-                    Arc::clone(self.main.store()),
+        let mut attempt = 0usize;
+        loop {
+            let floor = crate::writer_clock::read_stored_floor(self, range).await?;
+            let floor_clock =
+                (floor > 0).then(|| Arc::new(crate::writer_clock::FloorClock::for_node(floor)));
+            let effective_clock: Option<Arc<dyn slatedb_common::clock::SystemClock>> =
+                if let Some(fc) = &floor_clock {
+                    Some(Arc::clone(fc) as Arc<dyn slatedb_common::clock::SystemClock>)
+                } else {
+                    crate::entropy::slatedb_clock()
+                };
+            let compactor_builder = self.background.as_ref().map(|rt| {
+                // Newly compacted SSTs go into the disk cache right away (`cache_on_compaction`).
+                let store = self.db_store();
+                // Chaos `--l0-pressure`: the compactor is slowed by the
+                // `compactor::io_delay` failpoint, toggled at run time. Only the path with a
+                // background runtime (every real node) — a compactor built inside `Settings`
+                // cannot be wrapped.
+                #[cfg(feature = "failpoints")]
+                let store: Arc<dyn ObjectStore> = crate::failpoint::DelayStore::wrap(
+                    store,
+                    "compactor::io_delay",
+                    crate::failpoint::DelayOps::ReadsAndWrites,
+                );
+                slatedb::CompactorBuilder::new(path.clone(), store)
+                    .with_options(compactor.clone())
+                    .with_runtime(rt.clone())
+            });
+            let mut settings = settings.clone();
+            if compactor_builder.is_some() {
+                settings.compactor_options = None;
+            }
+            let stats = crate::dbstats::DbStats::new();
+            let mut builder = Db::builder(path.clone(), self.db_store())
+                .with_settings(settings)
+                .with_db_cache(
+                    Arc::clone(&self.db_cache) as Arc<dyn DbCache>,
+                    u64::from(range),
                 )
-                .with_options(opts)
-                .with_wal_gc(wal_gc),
-            );
+                .with_block_cache_policy(block_cache_policy())
+                .with_metrics_recorder(
+                    Arc::clone(&stats) as Arc<dyn slatedb_common::metrics::MetricsRecorder>
+                );
+            // Deterministic simulation: the Db's seed and clock come from the sim's
+            // source of nondeterminism when there is one — otherwise SlateDB picks its own
+            // (wrapped by `FloorClock` when a stored clock floor exists).
+            if let Some(seed) = crate::entropy::slatedb_seed() {
+                builder = builder.with_seed(seed);
+            }
+            if let Some(clock) = effective_clock {
+                builder = builder.with_system_clock(clock);
+            }
+            if let Some(window) = boundary_trust_window(&self.polls) {
+                builder = builder.with_boundary_trust_window(window);
+            }
+            if let Some(compactor_builder) = compactor_builder {
+                builder = builder.with_compactor_builder(compactor_builder);
+            }
+            if let Some(rt) = &self.background {
+                builder = builder.with_gc_runtime(rt.clone());
+            }
+            if let Some(wal) = &self.wal {
+                builder = builder.with_wal_object_store(Arc::clone(wal.store()));
+            }
+            if let Some((init, wal_gc)) = shared {
+                // The shared WAL has no WAL objects or fences under `<root>/wal/`: the Db's
+                // GC only cleans manifests and SSTs; the shared log's objects are the job of
+                // the node's merged GC.
+                let mut opts = gc_options(&self.polls);
+                opts.wal_fence_options = None;
+                builder = builder.with_wal_writer(init).with_gc_builder(
+                    slatedb::GarbageCollectorBuilder::new(
+                        self.range_path(range),
+                        Arc::clone(self.main.store()),
+                    )
+                    .with_options(opts)
+                    .with_wal_gc(wal_gc),
+                );
+                // `shared` is moved (not `Clone`): a shared-WAL open cannot loop inside `build_db`,
+                // so any clock-floor race on that path is retried at the caller (`acquire_shared`).
+                let stall = crate::failpoint::stall_if("store::open_db::stall", range);
+                let build = Box::pin(builder.build());
+                let db = crate::io_source::in_range(
+                    range,
+                    self.bounded_open(Box::pin(async move {
+                        stall.await;
+                        build.await
+                    })),
+                )
+                .await?;
+                if let Some(fc) = &floor_clock {
+                    fc.raise_floor(crate::writer_clock::manifest_clock_floor(
+                        &db.subscribe().borrow().current_manifest,
+                    ));
+                }
+                if let Ok(mut m) = self.db_stats.lock() {
+                    m.insert(range, stats);
+                }
+                return Ok(db);
+            }
+            // SlateDB retries object store errors without bound: bound the whole open. Past
+            // the bound ⇒ `Io`, the range claim fails, the keeper yields and the leadership
+            // loop backs off — another node gets a chance. Dropping the future midway is safe:
+            // the next open bumps `writer_epoch` and fences everything this one left behind.
+            let stall = crate::failpoint::stall_if("store::open_db::stall", range);
+            let build = Box::pin(builder.build());
+            // Range label (testkit): SlateDB background tasks spawned during the open
+            // inherit it — the per-range background cost.
+            match crate::io_source::in_range(
+                range,
+                self.bounded_open(Box::pin(async move {
+                    stall.await;
+                    build.await
+                })),
+            )
+            .await
+            {
+                Ok(db) => {
+                    if let Some(fc) = &floor_clock {
+                        fc.raise_floor(crate::writer_clock::manifest_clock_floor(
+                            &db.subscribe().borrow().current_manifest,
+                        ));
+                    }
+                    if let Ok(mut m) = self.db_stats.lock() {
+                        m.insert(range, stats);
+                    }
+                    return Ok(db);
+                }
+                Err(e)
+                    if e.is_clock_tick_refused()
+                        && attempt < crate::writer_clock::MAX_CLOCK_FLOOR_REOPENS =>
+                {
+                    attempt += 1;
+                    tracing::warn!(
+                        range,
+                        attempt,
+                        error = %e,
+                        "SlateDB refused clock tick during open — re-reading stored floor and retrying"
+                    );
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
         }
-        // SlateDB retries object store errors without bound: bound the whole open. Past
-        // the bound ⇒ `Io`, the range claim fails, the keeper yields and the leadership
-        // loop backs off — another node gets a chance. Dropping the future midway is safe:
-        // the next open bumps `writer_epoch` and fences everything this one left behind.
-        let stall = crate::failpoint::stall_if("store::open_db::stall", range);
-        let build = Box::pin(builder.build());
-        // Range label (testkit): SlateDB background tasks spawned during the open
-        // inherit it — the per-range background cost.
-        let db = crate::io_source::in_range(
-            range,
-            self.bounded_open(Box::pin(async move {
-                stall.await;
-                build.await
-            })),
-        )
-        .await?;
-        if let Ok(mut m) = self.db_stats.lock() {
-            m.insert(range, stats);
-        }
-        Ok(db)
     }
 
     /// One SlateDB `build` (writer or reader) bounded by [`Self::open_bound`]. The
@@ -284,7 +348,10 @@ impl ObjectStores {
         };
         crate::format::ensure(self.main.store(), self.main.prefix(), false).await?;
         let builder = DbReader::builder(self.range_path(range), self.db_store())
-            .with_db_cache(Arc::clone(&self.db_cache), u64::from(range))
+            .with_db_cache(
+                Arc::clone(&self.db_cache) as Arc<dyn DbCache>,
+                u64::from(range),
+            )
             .with_reader_mode(DbReaderMode::FollowLatest)
             .with_options(DbReaderOptions {
                 manifest_poll_interval: stream_manifest_poll(poll),
@@ -310,7 +377,10 @@ impl ObjectStores {
         // Same shared cache, same `db_cache_id` as the range's writer: reader and
         // writer read the same SSTs of the same Db.
         let mut builder = DbReader::builder(path, self.db_store())
-            .with_db_cache(Arc::clone(&self.db_cache), u64::from(range))
+            .with_db_cache(
+                Arc::clone(&self.db_cache) as Arc<dyn DbCache>,
+                u64::from(range),
+            )
             .with_reader_mode(DbReaderMode::FollowLatest)
             .with_options(DbReaderOptions {
                 manifest_poll_interval: poll,
