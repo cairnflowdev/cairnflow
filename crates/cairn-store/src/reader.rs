@@ -301,9 +301,14 @@ impl PartitionReader {
             .scan_prefix_with_options(prefix, .., &opts)
             .await
             .map_err(StoreError::from_slate)?;
+        let mut steps: usize = 0;
         while let Some(kv) = iter.next().await.map_err(StoreError::from_slate)? {
             if !f(&kv.key, &kv.value) {
                 break;
+            }
+            steps += 1;
+            if steps.is_multiple_of(256) {
+                tokio::task::yield_now().await;
             }
         }
         Ok(())
@@ -323,12 +328,17 @@ impl PartitionReader {
             .await
             .map_err(StoreError::from_slate)?;
         let mut out = Vec::new();
+        let mut steps: usize = 0;
         while out.len() < limit {
             let Some(kv) = iter.next().await.map_err(StoreError::from_slate)? else {
                 break;
             };
             if keep(&kv.key) {
                 out.push((kv.key, kv.value));
+            }
+            steps += 1;
+            if steps.is_multiple_of(256) {
+                tokio::task::yield_now().await;
             }
         }
         Ok(out)

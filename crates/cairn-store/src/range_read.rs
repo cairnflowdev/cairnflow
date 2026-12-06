@@ -232,6 +232,7 @@ impl RangeSnapshot {
         while out.len() < limit {
             if out.len() % 256 == 255 {
                 self.check()?;
+                tokio::task::yield_now().await;
             }
             let Some(kv) = it.next().await.map_err(StoreError::from_slate)? else {
                 break;
