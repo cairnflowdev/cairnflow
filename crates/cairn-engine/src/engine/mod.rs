@@ -729,6 +729,11 @@ impl<S: RangeStore> Engine<S> {
     pub async fn seal(self) -> Result<()> {
         Ok(self.writer.seal().await?)
     }
+
+    /// Dirty close without flushing — for stepping down after a store failure or fence.
+    pub async fn abandon(self) -> Result<()> {
+        Ok(self.writer.abandon().await?)
+    }
 }
 
 impl<S: RangeStore> Engine<S> {

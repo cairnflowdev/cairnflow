@@ -224,8 +224,102 @@ pub enum StoreError {
     #[error("range {range} is retired — not claimed, its Db is not reopened")]
     RangeRetired { range: u32 },
 
+    /// The object store rejected access (`403` / `PermissionDenied`): permanent, never retried.
+    #[error("store permission denied: {0}")]
+    PermissionDenied(String),
+
+    /// The separate WAL tier (`--wal-store`) carries a different cluster identity than
+    /// `--main-store`: refusing to start so two clusters' WALs are never mixed.
+    #[error(
+        "cluster identity mismatch between main store ({main}) and WAL store ({wal}) — \
+         refusing to start"
+    )]
+    ClusterIdMismatch { main: String, wal: String },
+
     #[error("lower-layer error: {0}")]
     Slate(#[from] slatedb::Error),
+}
+
+/// Coarse classification of a [`slatedb::Error`], separating retryable infrastructure faults
+/// from missing objects, data corruption, fencing, and clock-floor rejections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlateClass {
+    /// Writer was fenced (or lost a manifest-open CAS race).
+    Fenced,
+    /// Transient infrastructure error (`Unavailable`).
+    Transient,
+    /// Expected object (SST or checkpoint) is missing — retryable on a newer view.
+    MissingObject,
+    /// Stored data failed checksum or decoding — fail closed.
+    CorruptData,
+    /// Monotonic clock check rejected a timestamp behind the stored floor.
+    ClockTickRefused,
+    /// Database closed for a reason other than fencing.
+    Closed,
+    /// Any other SlateDB error.
+    Other,
+}
+
+static CORRUPT_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Total number of SlateDB data-corruption errors observed on this node.
+pub fn corrupt_reads_total() -> u64 {
+    CORRUPT_READS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Extracts an underlying [`slatedb::object_store::Error`] from an error source chain.
+///
+/// SlateDB wraps `object_store::Error` inside an `Arc`, and `Arc::source()` skips the inner
+/// error — so this walks the source chain checking both `object_store::Error` and
+/// `Arc<object_store::Error>`.
+pub fn extract_object_store_error<'a>(
+    err: &'a (dyn std::error::Error + 'static),
+) -> Option<&'a slatedb::object_store::Error> {
+    use slatedb::object_store::Error as OsError;
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if let Some(os) = e.downcast_ref::<OsError>() {
+            return Some(os);
+        }
+        if let Some(os) = e.downcast_ref::<std::sync::Arc<OsError>>() {
+            return Some(os.as_ref());
+        }
+        cur = e.source();
+    }
+    None
+}
+
+/// Classifies a [`slatedb::Error`] by its outer [`ErrorKind`] and wrapped cause.
+pub fn classify_slate(e: &slatedb::Error) -> SlateClass {
+    use slatedb::object_store::Error as OsError;
+    match e.kind() {
+        ErrorKind::Closed(CloseReason::Fenced) => SlateClass::Fenced,
+        ErrorKind::Closed(_) => SlateClass::Closed,
+        ErrorKind::Unavailable => SlateClass::Transient,
+        ErrorKind::Invalid => {
+            let msg = e.to_string();
+            if msg.contains("invalid clock tick, must be monotonic") {
+                SlateClass::ClockTickRefused
+            } else {
+                SlateClass::Other
+            }
+        }
+        ErrorKind::Data => {
+            let msg = e.to_string();
+            if msg.contains("version already exists") {
+                return SlateClass::Fenced;
+            }
+            if matches!(
+                extract_object_store_error(e),
+                Some(OsError::NotFound { .. })
+            ) || msg.contains("checkpoint missing")
+            {
+                return SlateClass::MissingObject;
+            }
+            SlateClass::CorruptData
+        }
+        _ => SlateClass::Other,
+    }
 }
 
 impl StoreError {
@@ -238,13 +332,30 @@ impl StoreError {
         })
     }
 
+    /// Converts a raw object-store error, keeping permanent access errors (`PermissionDenied`)
+    /// distinct from retryable [`StoreError::Io`].
+    pub(crate) fn from_os(e: slatedb::object_store::Error) -> Self {
+        match e {
+            slatedb::object_store::Error::PermissionDenied { .. }
+            | slatedb::object_store::Error::Unauthenticated { .. } => {
+                Self::PermissionDenied(e.to_string())
+            }
+            other => Self::Io(other.to_string()),
+        }
+    }
+
     /// Classify SlateDB errors. `Closed(Fenced)` is the signal of losing write rights and
     /// must be kept apart from ordinary infrastructure errors because the handling is
     /// entirely different: one yields leadership, the other retries.
     pub(crate) fn from_slate(e: slatedb::Error) -> Self {
-        match e.kind() {
-            ErrorKind::Closed(CloseReason::Fenced) => Self::Fenced,
-            ErrorKind::Closed(_) => Self::Closed,
+        match classify_slate(&e) {
+            SlateClass::Fenced => Self::Fenced,
+            SlateClass::Closed => Self::Closed,
+            SlateClass::CorruptData => {
+                CORRUPT_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tracing::error!(error = %e, "SlateDB reported corrupt stored data");
+                Self::Slate(e)
+            }
             _ => Self::Slate(e),
         }
     }
@@ -252,6 +363,14 @@ impl StoreError {
     /// Whether this error means "yield leadership".
     pub fn is_fenced(&self) -> bool {
         matches!(self, Self::Fenced | Self::LeaseLost)
+    }
+
+    /// Whether this error is a SlateDB clock-tick monotonicity rejection.
+    pub fn is_clock_tick_refused(&self) -> bool {
+        matches!(
+            self,
+            Self::Slate(e) if classify_slate(e) == SlateClass::ClockTickRefused
+        )
     }
 }
 
@@ -268,3 +387,69 @@ fn data_format_hint(found: Option<u32>, expected: u32) -> String {
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::*,
+        crate::retry::{store_verdict, Verdict},
+        slatedb::object_store::Error as OsError,
+        std::sync::Arc,
+    };
+
+    #[derive(Debug)]
+    struct WrappedArc(Arc<OsError>);
+    impl std::fmt::Display for WrappedArc {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "wrapped: {}", self.0)
+        }
+    }
+    impl std::error::Error for WrappedArc {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.0)
+        }
+    }
+
+    #[test]
+    fn extract_object_store_error_unwraps_arc() {
+        let os = Arc::new(OsError::NotFound {
+            path: "ranges/0/compacted/abc.sst".into(),
+            source: "gone".into(),
+        });
+        let wrapped = WrappedArc(os);
+        let found = extract_object_store_error(&wrapped).expect("must unwrap Arc<OsError>");
+        assert!(matches!(found, OsError::NotFound { .. }));
+    }
+
+    #[test]
+    fn permission_denied_is_permanent_not_transient_io() {
+        let err = StoreError::from_os(OsError::PermissionDenied {
+            path: "format".into(),
+            source: "403".into(),
+        });
+        assert!(matches!(err, StoreError::PermissionDenied(_)));
+        assert_eq!(store_verdict(&err), Verdict::Permanent);
+    }
+
+    #[test]
+    fn classify_slate_distinguishes_clock_fenced_missing_and_corrupt() {
+        assert_eq!(
+            classify_slate(&slatedb::Error::invalid(
+                "invalid clock tick, must be monotonic".into()
+            )),
+            SlateClass::ClockTickRefused
+        );
+        assert_eq!(
+            classify_slate(&slatedb::Error::data("version already exists".into())),
+            SlateClass::Fenced
+        );
+        assert_eq!(
+            classify_slate(&slatedb::Error::data("checkpoint missing".into())),
+            SlateClass::MissingObject
+        );
+        assert_eq!(
+            classify_slate(&slatedb::Error::data("block checksum mismatch".into())),
+            SlateClass::CorruptData
+        );
+    }
+}

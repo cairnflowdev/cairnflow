@@ -43,6 +43,14 @@ pub(super) async fn pass_gates(
         stores.ensure_format()
     })
     .await?;
+    let cluster_id = boot
+        .run(&cairn_store::retry::ops::BOOT_FORMAT, || {
+            stores.ensure_cluster_id()
+        })
+        .await?;
+    if let Some(id) = cluster_id {
+        tracing::debug!(cluster_id = %id, "verified bucket cluster identity");
+    }
     Ok(())
 }
 

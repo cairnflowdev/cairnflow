@@ -2067,6 +2067,8 @@ pub struct Gauges {
     pub schedules: u64,
     /// The node's SST disk cache; `None` = off — not printed.
     pub disk_cache: Option<cairn_store::disk_cache::DiskCacheSnapshot>,
+    /// The node's shared in-memory `DbCache` hit/miss counters; `None` when no store handle is attached.
+    pub db_cache: Option<cairn_store::DbCacheSnapshot>,
     /// `cairnflow_query_index_state` — xem [`query_index`].
     pub query_index: Vec<(&'static str, &'static str, u64)>,
     /// `1` when the `tenants` registry on the bucket is corrupt and the node keeps the old one.
@@ -2852,6 +2854,67 @@ pub fn render(m: &Metrics, g: &Gauges) -> String {
             d.bytes,
         );
     }
+    if let Some(c) = &g.db_cache {
+        use std::fmt::Write;
+        out.push_str(
+            "# HELP cairnflow_db_cache_hits_total Node-wide in-memory DbCache hits by component\n",
+        );
+        out.push_str("# TYPE cairnflow_db_cache_hits_total counter\n");
+        let _ = writeln!(
+            out,
+            "cairnflow_db_cache_hits_total{{kind=\"block\"}} {}",
+            c.block_hits
+        );
+        let _ = writeln!(
+            out,
+            "cairnflow_db_cache_hits_total{{kind=\"index\"}} {}",
+            c.index_hits
+        );
+        let _ = writeln!(
+            out,
+            "cairnflow_db_cache_hits_total{{kind=\"filter\"}} {}",
+            c.filter_hits
+        );
+        let _ = writeln!(
+            out,
+            "cairnflow_db_cache_hits_total{{kind=\"stats\"}} {}",
+            c.stats_hits
+        );
+        out.push_str("# HELP cairnflow_db_cache_misses_total Node-wide in-memory DbCache misses by component\n");
+        out.push_str("# TYPE cairnflow_db_cache_misses_total counter\n");
+        let _ = writeln!(
+            out,
+            "cairnflow_db_cache_misses_total{{kind=\"block\"}} {}",
+            c.block_misses
+        );
+        let _ = writeln!(
+            out,
+            "cairnflow_db_cache_misses_total{{kind=\"index\"}} {}",
+            c.index_misses
+        );
+        let _ = writeln!(
+            out,
+            "cairnflow_db_cache_misses_total{{kind=\"filter\"}} {}",
+            c.filter_misses
+        );
+        let _ = writeln!(
+            out,
+            "cairnflow_db_cache_misses_total{{kind=\"stats\"}} {}",
+            c.stats_misses
+        );
+    }
+    gauge(
+        &mut out,
+        "cairnflow_writer_clock_behind_ms",
+        "Maximum observed lag (ms) between a range's stored clock floor and this node's local clock",
+        cairn_store::writer_clock::max_writer_clock_behind_ms(),
+    );
+    counter(
+        &mut out,
+        "cairnflow_store_corrupt_reads_total",
+        "SlateDB data-corruption errors observed on this node",
+        cairn_store::corrupt_reads_total(),
+    );
     nodewal_floors(&mut out, &g.nodewal);
     if let Some(m) = &g.slow {
         slow_meter(&mut out, m);
@@ -2973,6 +3036,7 @@ mod tests {
             coordinator_term: None,
             schedules: 0,
             disk_cache: None,
+            db_cache: None,
             query_index: Vec::new(),
             tenants_book_rejected: 0,
             host: None,
@@ -3037,6 +3101,7 @@ mod tests {
             coordinator_term: None,
             schedules: 0,
             disk_cache: None,
+            db_cache: None,
             query_index: Vec::new(),
             tenants_book_rejected: 0,
             host: None,

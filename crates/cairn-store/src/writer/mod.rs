@@ -1116,6 +1116,13 @@ impl<S: RangeStore> PartitionWriter<S> {
         let closed = self.db.close().await;
         flushed.and(closed)
     }
+
+    /// Dirty shutdown after a store failure or fence: skips the barrier write and flushes so
+    /// a stalled object store cannot block step-down, and closes SlateDB's background tasks
+    /// with `flush_type = None`.
+    pub async fn abandon(self) -> Result<()> {
+        self.db.close_no_flush().await
+    }
 }
 
 /// The part only the SlateDB version has: reading tombstones (the model keeps no history).

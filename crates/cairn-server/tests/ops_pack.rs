@@ -114,6 +114,7 @@ impl Families {
             slow: Some(slow),
             coordinator_term: Some(1),
             disk_cache: Some(cairn_store::disk_cache::DiskCacheSnapshot::default()),
+            db_cache: Some(cairn_store::DbCacheSnapshot::default()),
             query_index: vec![("ByCreated", "readable", 1), ("ByCreated", "building", 0)],
             tenants_book_rejected: 1,
             host: Some(cairn_server::host::HostStats {

@@ -108,7 +108,7 @@ pub struct ObjectStores {
     polls: PollIntervals,
     /// Block + metadata cache **shared** by every Db (and reader) opened through this value or
     /// its clones — see [`shared_db_cache`].
-    db_cache: Arc<dyn DbCache>,
+    db_cache: Arc<CountedDbCache>,
     /// Runtime for SlateDB's compaction and GC. `None` ⇒ the runtime of the caller of
     /// [`Self::open_db`] — see [`Self::with_background_runtime`].
     background: Option<tokio::runtime::Handle>,
@@ -139,7 +139,7 @@ impl ObjectStores {
             wal: None,
             flush_interval: DEFAULT_FLUSH_INTERVAL,
             polls: DEFAULT_POLLS,
-            db_cache: shared_db_cache(),
+            db_cache: counted_shared_db_cache(),
             background: None,
             compactor_checkpoint_lifetime: None,
             db_stats: Default::default(),
@@ -282,8 +282,13 @@ impl ObjectStores {
 
     /// Uses `cache` instead of the self-built shared cache — see [`shared_db_cache`].
     pub fn with_db_cache(mut self, cache: Arc<dyn DbCache>) -> Self {
-        self.db_cache = cache;
+        self.db_cache = CountedDbCache::new(cache);
         self
+    }
+
+    /// Node-wide in-memory `DbCache` hit/miss counters across every range Db and reader.
+    pub fn db_cache_snapshot(&self) -> DbCacheSnapshot {
+        self.db_cache.snapshot()
     }
 
     /// Runs compaction and GC of every Db on `runtime` instead of the runtime of whoever opened
@@ -329,7 +334,7 @@ impl ObjectStores {
             wal: Some(wal),
             flush_interval: DEFAULT_FLUSH_INTERVAL,
             polls: DEFAULT_POLLS,
-            db_cache: shared_db_cache(),
+            db_cache: counted_shared_db_cache(),
             background: None,
             compactor_checkpoint_lifetime: None,
             db_stats: Default::default(),

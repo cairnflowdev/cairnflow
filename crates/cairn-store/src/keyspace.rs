@@ -292,6 +292,11 @@ impl Region {
     }
 }
 
+/// Start of the hot + derived regions (`0x00` and `0x01`), inclusive.
+pub const HOT_AND_DERIVED_START: &[u8] = &[Region::Hot as u8];
+/// End of the hot + derived regions (`0x02`), exclusive — excludes [`Region::Bulk`].
+pub const HOT_AND_DERIVED_END: &[u8] = &[Region::Bulk as u8];
+
 /// Which region an entity table lives in. **The only place** that decides — folding the
 /// bulk region into the hot region (if multi-range projection had to go) means changing
 /// exactly this function.

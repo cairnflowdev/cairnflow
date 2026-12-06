@@ -384,6 +384,7 @@ pub(super) async fn leadership_loop(
             seal_timeout,
             &mut rx,
             quiescing,
+            matches!(kind, StepKind::StoreFailed),
             &mut after,
         )
         .await;
@@ -547,9 +548,13 @@ impl AfterSeal {
     }
 }
 
+/// Short bound on a non-flushing `abandon()` close when the store has already failed.
+const ABANDON_CLOSE_BOUND: Duration = Duration::from_secs(2);
+
 /// Seal the writer, and release the lease if `release` — **still answering commands** while
 /// waiting, queueing those that must be answered after the seal into `after`. Returns the
 /// seal result together with the lease still held (when `release = false`).
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn step_down(
     engine: EngineLock,
     keeper: Option<LeaseKeeper>,
@@ -557,6 +562,7 @@ pub(super) async fn step_down(
     seal_timeout: Duration,
     rx: &mut mpsc::Receiver<Command>,
     quiescing: bool,
+    store_failed: bool,
     after: &mut AfterSeal,
 ) -> (Result<()>, Option<LeaseKeeper>, Option<u64>) {
     cairn_store::failpoint!("actor::step_down");
@@ -570,26 +576,45 @@ pub(super) async fn step_down(
         let (sealed, epoch) = match engine.into_inner() {
             Ok(engine) => {
                 let epoch = engine.writer().writer_epoch();
-                match tokio::time::timeout(seal_timeout, engine.seal()).await {
-                    Ok(Ok(())) => (Ok(()), Some(epoch)),
-                    // A seal error is not alarming: if we were fenced the store is already
-                    // closed, and the purpose of the seal — no more writes next time — has
-                    // come true. But whoever waits for "closed" must know.
-                    Ok(Err(e)) => {
-                        tracing::debug!(error = %e, "sealing the writer on step-down failed");
-                        (Err(ActorError::from(e)), None)
-                    }
-                    Err(_) => {
+                if store_failed && !quiescing {
+                    // Store already failed or stalled: skip flushing and close with
+                    // `flush_type = None` under a short bound so hung uploads cannot stall
+                    // step-down. Always treated as a dirty handover (unsealed).
+                    let bound = seal_timeout.min(ABANDON_CLOSE_BOUND);
+                    if tokio::time::timeout(bound, engine.abandon()).await.is_err() {
                         tracing::warn!(
-                            "seal exceeded {seal_timeout:?} — abandoning the unsealed writer; \
+                            "abandon close exceeded {bound:?} — dropping stalled writer; \
                              the next leader fences it via writer_epoch"
                         );
-                        (
-                            Err(ActorError::SealFailed(format!(
-                                "seal exceeded {seal_timeout:?}"
-                            ))),
-                            None,
-                        )
+                    }
+                    (
+                        Err(ActorError::SealFailed(
+                            "store failed — abandoned without flushing".into(),
+                        )),
+                        None,
+                    )
+                } else {
+                    match tokio::time::timeout(seal_timeout, engine.seal()).await {
+                        Ok(Ok(())) => (Ok(()), Some(epoch)),
+                        // A seal error is not alarming: if we were fenced the store is already
+                        // closed, and the purpose of the seal — no more writes next time — has
+                        // come true. But whoever waits for "closed" must know.
+                        Ok(Err(e)) => {
+                            tracing::debug!(error = %e, "sealing the writer on step-down failed");
+                            (Err(ActorError::from(e)), None)
+                        }
+                        Err(_) => {
+                            tracing::warn!(
+                                "seal exceeded {seal_timeout:?} — abandoning the unsealed writer; \
+                                 the next leader fences it via writer_epoch"
+                            );
+                            (
+                                Err(ActorError::SealFailed(format!(
+                                    "seal exceeded {seal_timeout:?}"
+                                ))),
+                                None,
+                            )
+                        }
                     }
                 }
             }
