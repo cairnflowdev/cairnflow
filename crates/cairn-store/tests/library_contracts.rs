@@ -1109,6 +1109,7 @@ async fn d1_disk_cache_holds_only_compacted_ssts() -> Result<()> {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let stores = cached_stores(store.clone(), &dir.0).await?;
     sealed_with(&stores, 0, 3, b"hang").await?;
+    drop(stores);
     let again = cached_stores(store, &dir.0).await?;
     ensure!(journal_via(&again, 0).await?.len() == 3);
     let snap = again.disk_cache().context("cache enabled")?.snapshot();
@@ -1184,6 +1185,7 @@ async fn d3_two_ranges_share_one_cache() -> Result<()> {
     let stores = cached_stores(store.clone(), &dir.0).await?;
     sealed_with(&stores, 0, 2, b"a").await?;
     sealed_with(&stores, 1, 2, b"b").await?;
+    drop(stores);
     let again = cached_stores(store, &dir.0).await?;
     for (range, v) in [(0, b"a"), (1, b"b")] {
         let rows = journal_via(&again, range).await?;
@@ -1223,6 +1225,7 @@ async fn d4_unwritable_cache_falls_back_to_the_store() -> Result<()> {
     }
     let r = async {
         sealed_with(&stores, 0, 2, b"hang").await?;
+        drop(stores);
         let rows = journal_via(&cached_stores(store, &dir.0).await?, 0).await?;
         ensure!(rows.len() == 2, "{rows:?}");
         ensure!(
@@ -1259,6 +1262,7 @@ async fn d5_gc_deleted_db_is_never_served_from_cache() -> Result<()> {
     for p in old {
         store.delete(&p).await?;
     }
+    drop(stores);
     let fresh = cached_stores(store, &dir.0).await?;
     sealed_with(&fresh, 0, 2, b"new").await?;
     let rows = journal_via(&fresh, 0).await?;
@@ -1330,6 +1334,7 @@ async fn d_on_real_s3() -> Result<()> {
                 "D1: a file other than a compacted SST in the cache: {f}"
             );
         }
+        drop(again);
         // D2: corrupt every part, then read back through that cache.
         let mut hit = 0;
         for f in cached_files(&dir.0) {
@@ -1349,6 +1354,7 @@ async fn d_on_real_s3() -> Result<()> {
         let s = cached(&dir.0).await?;
         sealed_with(&s, 1, 2, b"a").await?;
         sealed_with(&s, 2, 2, b"b").await?;
+        drop(s);
         let again = cached(&dir.0).await?;
         for (range, v) in [(1, b"a"), (2, b"b")] {
             let rows = journal_via(&again, range).await?;

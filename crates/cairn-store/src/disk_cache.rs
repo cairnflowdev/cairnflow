@@ -47,6 +47,9 @@ use {
 
 /// Default cache cap (`--disk-cache-bytes`): 16 GiB.
 pub const DEFAULT_MAX_BYTES: u64 = 16 << 30;
+/// Cap on open file handles kept by the disk cache (SlateDB's default is 1000, which eats into
+/// container FD limits alongside HTTP sockets and query-worker pipes).
+pub const DEFAULT_MAX_OPEN_FILE_HANDLES: usize = 64;
 /// Size of one part — the fork's default.
 pub const PART_BYTES: usize = 4 << 20;
 /// Cap on the bytes warmed **per range** when a range is taken over.
@@ -61,6 +64,7 @@ pub const WARM_DEADLINE: Duration = Duration::from_secs(60);
 pub struct DiskCacheConfig {
     pub dir: PathBuf,
     pub max_bytes: u64,
+    pub max_open_file_handles: usize,
 }
 
 impl DiskCacheConfig {
@@ -68,6 +72,7 @@ impl DiskCacheConfig {
         Self {
             dir: dir.into(),
             max_bytes: DEFAULT_MAX_BYTES,
+            max_open_file_handles: DEFAULT_MAX_OPEN_FILE_HANDLES,
         }
     }
 }
@@ -78,6 +83,8 @@ pub struct DiskCache {
     store: Arc<CachedObjectStore>,
     stats: Arc<DiskCacheStats>,
     config: DiskCacheConfig,
+    /// Exclusive lock on `config.dir` so two nodes never share one cache directory.
+    _lock: Arc<crate::local::DirLock>,
 }
 
 impl std::fmt::Debug for DiskCache {
@@ -99,10 +106,16 @@ impl DiskCache {
             uri: config.dir.display().to_string(),
             reason: format!("cannot create the disk cache directory: {e}"),
         })?;
+        let lock = Arc::new(crate::local::DirLock::acquire_for(
+            &config.dir,
+            "disk cache",
+        )?);
         let stats = Arc::new(DiskCacheStats::default());
         let build = CachedObjectStore::builder(config.dir.clone(), upstream)
             .with_max_cache_size_bytes(Some(config.max_bytes as usize))
             .with_part_size_bytes(PART_BYTES)
+            .with_max_open_file_handles(config.max_open_file_handles)
+            .with_scan_interval(None)
             .with_cache_on_flush(true)
             .with_cache_on_compaction(true)
             .with_metrics_recorder(Arc::clone(&stats) as Arc<dyn MetricsRecorder>)
@@ -117,6 +130,7 @@ impl DiskCache {
             store,
             stats,
             config,
+            _lock: lock,
         })
     }
 
@@ -320,5 +334,34 @@ mod tests {
                 "{n}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn disk_cache_directory_is_exclusively_locked() {
+        let mut nonce = [0u8; 8];
+        crate::entropy::fill(&mut nonce);
+        let dir = std::env::temp_dir().join(format!(
+            "cairn-disk-cache-lock-{}-{}",
+            crate::entropy::process_id(),
+            u64::from_le_bytes(nonce)
+        ));
+        let upstream: Arc<dyn ObjectStore> =
+            Arc::new(slatedb::object_store::memory::InMemory::new());
+        let first = DiskCache::open(DiskCacheConfig::new(&dir), Arc::clone(&upstream))
+            .await
+            .expect("first open takes the lock");
+        let err = DiskCache::open(DiskCacheConfig::new(&dir), Arc::clone(&upstream))
+            .await
+            .expect_err("second concurrent open must fail");
+        assert!(
+            matches!(err, StoreError::BadStoreUri { .. }),
+            "unexpected error: {err:?}"
+        );
+        drop(first);
+        let second = DiskCache::open(DiskCacheConfig::new(&dir), upstream)
+            .await
+            .expect("re-opening after drop succeeds");
+        drop(second);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
