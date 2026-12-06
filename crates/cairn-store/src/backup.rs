@@ -34,10 +34,13 @@ use {
         config::{admin_io, ObjectStores},
         error::{Result, StoreError},
     },
+    futures::StreamExt,
     sha2::{Digest, Sha256},
     slatedb::{
         config::CheckpointOptions,
-        object_store::{path::Path, Error as OsError, ObjectStore, ObjectStoreExt, PutMode},
+        object_store::{
+            path::Path, Error as OsError, ObjectStore, ObjectStoreExt, PutMode, PutPayload,
+        },
         Checkpoint, CheckpointCreateResult, PathResolver, VersionedManifest,
     },
     std::{collections::BTreeSet, sync::Arc, time::Duration},
@@ -246,34 +249,158 @@ pub struct Copied {
     pub sha256: [u8; 32],
 }
 
+/// Objects larger than this threshold are streamed via `put_multipart` instead of buffered
+/// whole in memory, bounding peak RSS during `cairn-ctl backup` / `restore`.
+pub const STREAM_COPY_THRESHOLD: u64 = 8 << 20;
+
 /// Copies `from` (store `src`) to `to` (store `dst`) with `Create`, hashing it. `Ok(None)` =
 /// `from` does not exist. The destination already has a **different** object ⇒ error; the same
 /// content (our own ambiguous write) ⇒ treated as copied.
+///
+/// Objects up to [`STREAM_COPY_THRESHOLD`] use `cas::put_resolving` directly; larger objects
+/// stream through `put_multipart` so peak memory stays bounded even for large compacted SSTs.
 pub async fn copy_hashed(
     src: &Arc<dyn ObjectStore>,
     from: &Path,
     dst: &Arc<dyn ObjectStore>,
     to: &Path,
 ) -> Result<Option<Copied>> {
-    let raw = match src.get(from).await {
-        Ok(g) => g
-            .bytes()
-            .await
-            .map_err(|e| StoreError::Io(format!("reading {from}: {e}")))?,
+    copy_hashed_with_threshold(src, from, dst, to, STREAM_COPY_THRESHOLD).await
+}
+
+async fn stream_hash(store: &Arc<dyn ObjectStore>, path: &Path) -> Result<Option<Copied>> {
+    let got = match store.get(path).await {
+        Ok(g) => g,
+        Err(OsError::NotFound { .. }) => return Ok(None),
+        Err(e) => return Err(StoreError::Io(format!("reading {path}: {e}"))),
+    };
+    let mut stream = got.into_stream();
+    let mut hasher = Sha256::new();
+    let mut size: u64 = 0;
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk.map_err(|e| StoreError::Io(format!("reading {path}: {e}")))?;
+        size = size.saturating_add(bytes.len() as u64);
+        hasher.update(&bytes);
+    }
+    Ok(Some(Copied {
+        size,
+        sha256: hasher.finalize().into(),
+    }))
+}
+
+async fn copy_hashed_with_threshold(
+    src: &Arc<dyn ObjectStore>,
+    from: &Path,
+    dst: &Arc<dyn ObjectStore>,
+    to: &Path,
+    threshold: u64,
+) -> Result<Option<Copied>> {
+    let got = match src.get(from).await {
+        Ok(g) => g,
         Err(OsError::NotFound { .. }) => return Ok(None),
         Err(e) => return Err(StoreError::Io(format!("reading {from}: {e}"))),
     };
-    let copied = Copied {
-        size: raw.len() as u64,
-        sha256: Sha256::digest(&raw).into(),
-    };
-    match crate::cas::put_resolving(dst, to, raw, PutMode::Create).await {
-        Ok(crate::cas::Cas::Written(_)) => Ok(Some(copied)),
-        Ok(crate::cas::Cas::Lost) => Err(StoreError::Io(format!(
-            "{to} already exists at the destination with different content"
-        ))),
-        Err(e) => Err(StoreError::Io(format!("write {to}: {e}"))),
+    if got.meta.size <= threshold {
+        let raw = got
+            .bytes()
+            .await
+            .map_err(|e| StoreError::Io(format!("reading {from}: {e}")))?;
+        let copied = Copied {
+            size: raw.len() as u64,
+            sha256: Sha256::digest(&raw).into(),
+        };
+        return match crate::cas::put_resolving(dst, to, raw, PutMode::Create).await {
+            Ok(crate::cas::Cas::Written(_)) => Ok(Some(copied)),
+            Ok(crate::cas::Cas::Lost) => Err(StoreError::Io(format!(
+                "{to} already exists at the destination with different content"
+            ))),
+            Err(e) => Err(StoreError::Io(format!("write {to}: {e}"))),
+        };
     }
+
+    // Large object: check if destination already exists before uploading so we never overwrite
+    // different content and still resolve retries idempotently.
+    match dst.head(to).await {
+        Ok(_) => {
+            let mut stream = got.into_stream();
+            let mut hasher = Sha256::new();
+            let mut size: u64 = 0;
+            while let Some(chunk) = stream.next().await {
+                let bytes = chunk.map_err(|e| StoreError::Io(format!("reading {from}: {e}")))?;
+                size = size.saturating_add(bytes.len() as u64);
+                hasher.update(&bytes);
+            }
+            let src_copied = Copied {
+                size,
+                sha256: hasher.finalize().into(),
+            };
+            if stream_hash(dst, to).await?.as_ref() == Some(&src_copied) {
+                return Ok(Some(src_copied));
+            }
+            return Err(StoreError::Io(format!(
+                "{to} already exists at the destination with different content"
+            )));
+        }
+        Err(OsError::NotFound { .. }) => {}
+        Err(e) => return Err(StoreError::Io(format!("head {to}: {e}"))),
+    }
+
+    let mut upload = dst
+        .put_multipart(to)
+        .await
+        .map_err(|e| StoreError::Io(format!("start multipart {to}: {e}")))?;
+    let mut stream = got.into_stream();
+    let mut hasher = Sha256::new();
+    let mut size: u64 = 0;
+    while let Some(chunk) = stream.next().await {
+        let bytes = match chunk {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = upload.abort().await;
+                return Err(StoreError::Io(format!("reading {from}: {e}")));
+            }
+        };
+        size = size.saturating_add(bytes.len() as u64);
+        hasher.update(&bytes);
+        if let Err(e) = upload.put_part(PutPayload::from_bytes(bytes)).await {
+            let _ = upload.abort().await;
+            return Err(StoreError::Io(format!("write part {to}: {e}")));
+        }
+    }
+    let copied = Copied {
+        size,
+        sha256: hasher.finalize().into(),
+    };
+    match upload.complete().await {
+        Ok(_) => Ok(Some(copied)),
+        Err(e) => {
+            // Rule 7: resolve ambiguous completion by streaming hash verification at destination.
+            if stream_hash(dst, to).await.ok().flatten().as_ref() == Some(&copied) {
+                Ok(Some(copied))
+            } else {
+                Err(StoreError::Io(format!("complete multipart {to}: {e}")))
+            }
+        }
+    }
+}
+
+/// Streams `path` and verifies its size and SHA-256 against `want` without buffering the whole
+/// object in memory. `Ok(false)` = absent.
+pub async fn verify_hashed(
+    store: &Arc<dyn ObjectStore>,
+    path: &Path,
+    want: &Copied,
+) -> Result<bool> {
+    let Some(got) = stream_hash(store, path).await? else {
+        return Ok(false);
+    };
+    if got != *want {
+        return Err(StoreError::Corrupt(format!(
+            "{path}: size/hash differs from the backup manifest ({} bytes)",
+            got.size
+        )));
+    }
+    Ok(true)
 }
 
 /// Reads `path` and checks size + hash against `want`. `Ok(None)` = absent.
@@ -298,4 +425,46 @@ pub async fn read_checked(
         )));
     }
     Ok(Some(raw))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn streaming_copy_and_verify_handle_large_objects_and_retries() {
+        let src: Arc<dyn ObjectStore> = Arc::new(slatedb::object_store::memory::InMemory::new());
+        let dst: Arc<dyn ObjectStore> = Arc::new(slatedb::object_store::memory::InMemory::new());
+        let from = Path::from("ranges/0/compacted/big.sst");
+        let to = Path::from("backup/ranges/0/compacted/big.sst");
+        let payload = bytes::Bytes::from(vec![0x5Au8; 64 * 1024]);
+        src.put(&from, payload.clone().into()).await.unwrap();
+
+        // Force streaming path with a small threshold.
+        let copied = copy_hashed_with_threshold(&src, &from, &dst, &to, 1024)
+            .await
+            .unwrap()
+            .expect("copied");
+        assert_eq!(copied.size, payload.len() as u64);
+        assert!(verify_hashed(&dst, &to, &copied).await.unwrap());
+
+        // Idempotent retry sees identical content at destination.
+        let again = copy_hashed_with_threshold(&src, &from, &dst, &to, 1024)
+            .await
+            .unwrap()
+            .expect("idempotent retry");
+        assert_eq!(again, copied);
+
+        // Corrupted destination content is refused on retry and on verify.
+        dst.put(&to, bytes::Bytes::from(vec![0xFFu8; 64 * 1024]).into())
+            .await
+            .unwrap();
+        assert!(copy_hashed_with_threshold(&src, &from, &dst, &to, 1024)
+            .await
+            .is_err());
+        assert!(matches!(
+            verify_hashed(&dst, &to, &copied).await,
+            Err(StoreError::Corrupt(_))
+        ));
+    }
 }
