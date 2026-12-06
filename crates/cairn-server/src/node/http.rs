@@ -77,6 +77,7 @@ pub(super) async fn serve(
                 continue;
             }
         };
+        configure_accepted(&tcp, peer);
         let app = app.clone();
         let svc = hyper::service::service_fn(move |mut req: hyper::Request<Incoming>| {
             req.extensions_mut().insert(ConnectInfo(peer));
@@ -106,6 +107,14 @@ pub(super) async fn serve(
         );
     }
     Ok(())
+}
+
+/// Disables Nagle's algorithm on accepted sockets so small HTTP/1.1 replies
+/// (ingress and `/internal/*`) do not wait for delayed ACKs on Linux.
+fn configure_accepted(tcp: &tokio::net::TcpStream, peer: std::net::SocketAddr) {
+    if let Err(e) = tcp.set_nodelay(true) {
+        tracing::debug!(peer = %peer, error = %e, "could not enable TCP_NODELAY");
+    }
 }
 
 /// An `accept` error. An error of the connection itself (the client left mid
@@ -200,5 +209,21 @@ impl hyper::body::Body for IdleBody {
 
     fn size_hint(&self) -> hyper::body::SizeHint {
         self.inner.size_hint()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn accepted_socket_enables_tcp_nodelay() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = tokio::spawn(async move { tokio::net::TcpStream::connect(addr).await });
+        let (server, peer) = listener.accept().await.unwrap();
+        configure_accepted(&server, peer);
+        assert!(server.nodelay().unwrap());
+        let _ = client.await.unwrap().unwrap();
     }
 }
