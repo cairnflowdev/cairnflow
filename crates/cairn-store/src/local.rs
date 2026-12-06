@@ -55,6 +55,25 @@ pub struct DirLock {
 impl DirLock {
     /// Takes the lock on `dir`, without waiting. Already held ⇒ an error that says why.
     pub fn acquire(dir: &std::path::Path) -> crate::Result<DirLock> {
+        Self::acquire_with_reason(
+            dir,
+            "the directory is held under an exclusive lock by another node — a local \
+             directory runs only one node (use an S3-compatible store for several nodes)",
+        )
+    }
+
+    /// Takes an exclusive lock on a non-store directory (such as the SST disk cache).
+    pub fn acquire_for(dir: &std::path::Path, what: &str) -> crate::Result<DirLock> {
+        Self::acquire_with_reason(
+            dir,
+            &format!(
+                "the {what} directory is held under an exclusive lock by another process — \
+                 each node needs its own {what} directory"
+            ),
+        )
+    }
+
+    fn acquire_with_reason(dir: &std::path::Path, held_reason: &str) -> crate::Result<DirLock> {
         let bad = |reason: String| crate::StoreError::BadStoreUri {
             uri: format!("file://{}", dir.display()),
             reason,
@@ -66,11 +85,7 @@ impl DirLock {
                 _file: file,
                 dir: dir.to_path_buf(),
             }),
-            Err(std::fs::TryLockError::WouldBlock) => Err(bad(
-                "the directory is held under an exclusive lock by another node — a local \
-                 directory runs only one node (use an S3-compatible store for several nodes)"
-                    .into(),
-            )),
+            Err(std::fs::TryLockError::WouldBlock) => Err(bad(held_reason.into())),
             Err(std::fs::TryLockError::Error(e)) => Err(bad(format!(
                 "could not take the exclusive lock on the directory: {e}"
             ))),

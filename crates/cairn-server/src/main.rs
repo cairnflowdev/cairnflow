@@ -2485,6 +2485,7 @@ async fn run(args: Result<Args, String>) -> Result<(), node::Error> {
             cairn_store::disk_cache::DiskCacheConfig {
                 dir,
                 max_bytes: args.disk_cache_bytes,
+                max_open_file_handles: cairn_store::disk_cache::DEFAULT_MAX_OPEN_FILE_HANDLES,
             }
         }),
         ui: cairn_server::ui::UiConfig {
