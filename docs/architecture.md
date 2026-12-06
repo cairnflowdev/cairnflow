@@ -334,7 +334,7 @@ migration framework (`crates/cairn-store/src/migrate.rs`):
 
 ## 9. The SlateDB fork
 
-Cairnflow builds on SlateDB 0.18.0 with a small fork in `vendor/slatedb` (a git submodule; run
+Cairnflow builds on SlateDB 0.18.1 with a small fork in `vendor/slatedb` (a git submodule; run
 `git submodule update --init` before building). The fork stays under SlateDB's Apache-2.0
 license. It is used through `[patch.crates-io]` plus a path dependency on `slatedb-common`.
 Every assumption cairn makes about SlateDB's behaviour — patched or not — is pinned by a test in
@@ -355,8 +355,8 @@ Every assumption cairn makes about SlateDB's behaviour — patched or not — is
 | — | A spawn hook that runs SlateDB's tasks in a caller scope | Deterministic simulation (section 11) | Not upstream |
 | — | The compactor runs one job per destination sorted run, and every finished job keeps its final status in one stored version of the compaction ledger | A full compaction requested twice must not close the DB (G30); tenant purge counts only a compaction that is stored as completed (G31) | Not upstream |
 
-The fork adds 23 patch commits (and one that lists them in `CAIRNFLOW.md`) on top of the `v0.18.0` release (`git -C vendor/slatedb log --oneline
-66b56724..HEAD`). Removing the fork by upstreaming these changes is a long-term goal; until then a
+The fork adds 23 patch commits (and one that lists them in `CAIRNFLOW.md`) on top of the `v0.18.1` release (`git -C vendor/slatedb log --oneline
+v0.18.1..HEAD`). Removing the fork by upstreaming these changes is a long-term goal; until then a
 SlateDB upgrade is a rebase of the fork plus a run of the library contract tests.
 
 ## 10. Failure model: what is and is not guaranteed

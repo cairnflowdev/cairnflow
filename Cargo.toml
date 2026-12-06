@@ -146,8 +146,8 @@ opt-level = 3
 [profile.dev.package.stateright]
 opt-level = 3
 
-# The SlateDB fork: submodule `vendor/slatedb`, branch `cairnflow-0.18-public` cut from
-# tag `v0.18.0`. A fresh worktree: `git submodule update --init`.
+# The SlateDB fork: submodule `vendor/slatedb`, branch `cairnflow-0.18.1-public` cut from
+# tag `v0.18.1`. A fresh worktree: `git submodule update --init`.
 [patch.crates-io]
 slatedb = { path = "vendor/slatedb/slatedb" }
 
