@@ -84,7 +84,7 @@ pub struct DiskCache {
     stats: Arc<DiskCacheStats>,
     config: DiskCacheConfig,
     /// Exclusive lock on `config.dir` so two nodes never share one cache directory.
-    _lock: Arc<crate::local::DirLock>,
+    lock: Arc<std::sync::Mutex<Option<crate::local::DirLock>>>,
 }
 
 impl std::fmt::Debug for DiskCache {
@@ -106,10 +106,9 @@ impl DiskCache {
             uri: config.dir.display().to_string(),
             reason: format!("cannot create the disk cache directory: {e}"),
         })?;
-        let lock = Arc::new(crate::local::DirLock::acquire_for(
-            &config.dir,
-            "disk cache",
-        )?);
+        let lock = Arc::new(std::sync::Mutex::new(Some(
+            crate::local::DirLock::acquire_for(&config.dir, "disk cache")?,
+        )));
         let stats = Arc::new(DiskCacheStats::default());
         let build = CachedObjectStore::builder(config.dir.clone(), upstream)
             .with_max_cache_size_bytes(Some(config.max_bytes as usize))
@@ -130,8 +129,17 @@ impl DiskCache {
             store,
             stats,
             config,
-            _lock: lock,
+            lock,
         })
+    }
+
+    /// Releases the exclusive directory lock immediately. Called by node shutdown after every
+    /// engine and warm-up task has stopped so a replacement node in the same process can reopen
+    /// the directory without waiting for detached handles to unwind.
+    pub fn release_lock(&self) {
+        if let Ok(mut guard) = self.lock.lock() {
+            guard.take();
+        }
     }
 
     /// The store handed to Db/reader/compactor.

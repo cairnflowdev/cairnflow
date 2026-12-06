@@ -49,6 +49,40 @@ impl Drop for Tasks {
     }
 }
 
+/// Shared set of background warm-up tasks spawned by [`RangeSpawner`] on the process-wide
+/// background runtime. Aborted and awaited on [`RunningNode::shutdown`] (and aborted on drop)
+/// so no warm-up task outlives its node or keeps a `DiskCache` directory lock alive.
+#[derive(Clone, Default)]
+pub(super) struct WarmTasks(Arc<std::sync::Mutex<Vec<JoinHandle<()>>>>);
+
+impl WarmTasks {
+    pub(super) fn push(&self, handle: JoinHandle<()>) {
+        if let Ok(mut guard) = self.0.lock() {
+            guard.retain(|h| !h.is_finished());
+            guard.push(handle);
+        }
+    }
+
+    async fn stop(&self) {
+        let handles = match self.0.lock() {
+            Ok(mut guard) => std::mem::take(&mut *guard),
+            Err(_) => Vec::new(),
+        };
+        for h in handles {
+            h.abort();
+            let _ = h.await;
+        }
+    }
+
+    fn abort_all(&self) {
+        if let Ok(mut guard) = self.0.lock() {
+            for h in guard.drain(..) {
+                h.abort();
+            }
+        }
+    }
+}
+
 /// A running node. See [`RunningNode::shutdown`].
 pub struct RunningNode {
     /// The **real** HTTP address of the ingress port (the port actually
@@ -78,11 +112,15 @@ pub struct RunningNode {
     /// their own background loop on the same node (`lineage::Lineage`).
     pub load_book: crate::autosplit::LoadBook,
     pub(super) tasks: Tasks,
+    pub(super) warm_tasks: WarmTasks,
     /// The metering flusher — a graceful shutdown flushes one last time.
     pub(super) metering: crate::metering::Flusher,
     pub(super) history: crate::stats_history::History,
     pub(super) server: Option<JoinHandle<std::io::Result<()>>>,
     pub(super) stop_server: Option<oneshot::Sender<()>>,
+    /// Handle to the node's disk cache so shutdown releases its exclusive directory lock
+    /// deterministically once every engine and warm-up task has stopped.
+    pub(super) disk_cache: Option<cairn_store::disk_cache::DiskCache>,
     /// Exclusive lock on the local store directory (`file://`), held for the
     /// node's whole life. Declared **last**: dropped after everything else of
     /// the node.
@@ -102,9 +140,13 @@ impl Drop for RunningNode {
         if let Some(server) = self.server.take() {
             server.abort();
         }
+        self.warm_tasks.abort_all();
         // Like `kill -9`: stop renewing, write nothing. Others mark the
         // session after one TTL of silence.
         self.session.abort();
+        if let Some(cache) = self.disk_cache.take() {
+            cache.release_lock();
+        }
     }
 }
 
@@ -177,6 +219,9 @@ impl RunningNode {
             .unwrap_or_default()
         };
         let ((), peers) = tokio::join!(stop_engines, find_peers);
+        // Engines have stopped, so no new range warm-up can be spawned. Cancel and await any
+        // in-flight warm-up tasks before releasing the disk cache lock.
+        self.warm_tasks.stop().await;
         // The engines have stopped: no turn is counting any more. Flush one
         // last time — the periodic flush task was cancelled along with `tasks`,
         // and previously the count since the last flush (up to one interval,
@@ -213,6 +258,9 @@ impl RunningNode {
                 server.abort();
                 let _ = server.await;
             }
+        }
+        if let Some(cache) = self.disk_cache.take() {
+            cache.release_lock();
         }
     }
 }
