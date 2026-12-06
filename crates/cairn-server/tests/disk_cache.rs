@@ -228,3 +228,18 @@ async fn disk_cache_is_shared_across_ranges() -> Result<()> {
     );
     Ok(())
 }
+
+/// **Immediate restart on the same `--disk-cache-dir`** (well before `WARM_DELAY` = 5 s):
+/// `RunningNode::shutdown` must abort background warm-up tasks and release the exclusive
+/// directory lock so the next node can open the same cache directory right away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_releases_disk_cache_lock_before_warm_delay() -> Result<()> {
+    let bucket = common::bucket();
+    let store = FaultyStore::wrap(Arc::clone(&*bucket) as Arc<dyn ObjectStore>);
+    let dir = TempDir::new("fast-reopen");
+    let a = start_on(&store, 1, Some(&dir)).await?;
+    a.shutdown().await;
+    let b = start_on(&store, 1, Some(&dir)).await?;
+    b.shutdown().await;
+    Ok(())
+}

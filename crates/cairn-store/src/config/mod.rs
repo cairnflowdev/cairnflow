@@ -249,11 +249,14 @@ impl ObjectStores {
 
     /// Runs `fut` on the background runtime ([`Self::with_background_runtime`]) if any,
     /// otherwise on the caller's runtime — background work must not sit on the engine thread
-    /// (disk cache warm-up).
-    pub fn spawn_background(&self, fut: impl std::future::Future<Output = ()> + Send + 'static) {
+    /// (disk cache warm-up). Returns the handle so the caller can cancel it on shutdown.
+    pub fn spawn_background(
+        &self,
+        fut: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> tokio::task::JoinHandle<()> {
         match &self.background {
-            Some(rt) => drop(rt.spawn(fut)),
-            None => drop(tokio::spawn(fut)),
+            Some(rt) => rt.spawn(fut),
+            None => tokio::spawn(fut),
         }
     }
 

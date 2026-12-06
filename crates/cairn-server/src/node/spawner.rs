@@ -107,6 +107,7 @@ pub(super) struct RangeSpawner {
     /// Per-tenant limits from the `tenants` book.
     pub(super) tenant_limits: cairn_engine::TenantLimitsSource,
     pub(super) pool: EnginePool,
+    pub(super) warm_tasks: WarmTasks,
 }
 
 impl RangeSpawner {
@@ -500,15 +501,18 @@ impl RangeSpawner {
     }
 
     /// **Warms the in-memory `DbCache`** (hot/derived L0 data blocks + L0 and sorted-run
-    /// indexes/filters) on the background runtime right after taking leadership, even when
-    /// `--disk-cache-dir` is off. Skips when the range is in a split window.
+    /// indexes/filters) on the background runtime [`WARM_DELAY`] after taking leadership,
+    /// even when `--disk-cache-dir` is off. Waits [`WARM_DELAY`] like [`Self::warm_disk_cache`]
+    /// so opening the range and serving its first turns never compete with background scans or
+    /// re-read SST blocks during takeover. Skips when the range is in a split window.
     fn warm_sst_metadata(&self, partition: PartitionId, db: slatedb::Db) {
         let (stores, active, cluster) = (
             self.stores.clone(),
             self.active.clone(),
             self.cluster.clone(),
         );
-        stores.spawn_background(async move {
+        let handle = stores.spawn_background(async move {
+            cairn_store::pace::beat(WARM_DELAY).await;
             let entry = crate::split::core::entry(&cluster.table(), partition);
             if !warm_allowed(
                 entry.in_table,
@@ -530,6 +534,7 @@ impl RangeSpawner {
                 );
             }
         });
+        self.warm_tasks.push(handle);
     }
 
     /// **Warm the disk cache** when taking a range: a background loop on the background
@@ -546,7 +551,7 @@ impl RangeSpawner {
             self.active.clone(),
             self.cluster.clone(),
         );
-        self.stores.spawn_background(async move {
+        let handle = self.stores.spawn_background(async move {
             cairn_store::pace::beat(WARM_DELAY).await;
             let entry = crate::split::core::entry(&cluster.table(), partition);
             if !warm_allowed(
@@ -564,6 +569,7 @@ impl RangeSpawner {
                 tracing::debug!(range = partition.0, ssts = n, "disk cache warmed");
             }
         });
+        self.warm_tasks.push(handle);
     }
 
     /// Build the engine thread of range `partition`.

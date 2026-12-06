@@ -406,6 +406,7 @@ pub async fn start(cfg: NodeConfig) -> Result<RunningNode, Error> {
     let pool = pool.with_value_urls(Arc::clone(&value_urls));
     // The node's segment cache limit: shared by the ranges and the ingress read path.
     let value_cache = cairn_store::artifact::CacheBudget::new(cairn_store::value::CACHE_NODE_BYTES);
+    let warm_tasks = WarmTasks::default();
     let spawner = RangeSpawner {
         active: active.clone(),
         migrations,
@@ -434,6 +435,7 @@ pub async fn start(cfg: NodeConfig) -> Result<RunningNode, Error> {
         chained: tenant_settings.chained().clone(),
         tenant_limits: tenant_settings.limits().clone(),
         pool,
+        warm_tasks: warm_tasks.clone(),
     };
     // The deployment registry is loaded **once, synchronously** before building the engines
     // and before `start` returns: the background refresh round (below) runs later, and its
@@ -761,10 +763,12 @@ pub async fn start(cfg: NodeConfig) -> Result<RunningNode, Error> {
         balancer,
         load_book,
         tasks,
+        warm_tasks,
         metering,
         history,
         server: Some(server),
         stop_server: Some(stop_server),
+        disk_cache: stores.disk_cache().cloned(),
         _local_lock: local_lock,
     })
 }
