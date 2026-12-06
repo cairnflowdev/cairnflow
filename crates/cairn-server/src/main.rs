@@ -21,6 +21,10 @@ use {
     std::{path::PathBuf, time::Duration},
 };
 
+#[cfg(not(target_env = "msvc"))]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 /// The default cap of one graceful shutdown.
 ///
 /// Shutdown seals each range (waiting for what is pending to become durable, then
