@@ -2122,10 +2122,11 @@ fn print_help() {
          --wal-atomic-put true|false declares that WAL store PUTs are atomic: true\n\
          means an ambiguous log PUT is resolved by reading back; a store that can tear\n\
          objects (MinIO EC, quorum) must set false. Without the flag: memory:// and\n\
-         file:// are true, unknown schemes are false; s3:// is true only on verified\n\
-         stores (AWS S3, Tigris, SeaweedFS — detected by endpoint or Server header);\n\
-         for any other s3:// store (MinIO, Garage, Ceph...) the node refuses to start\n\
-         until the flag is set.\n\
+         file:// are true, unknown schemes are false; s3:// and gs:// are true only on\n\
+         verified stores (AWS S3, Tigris, SeaweedFS, Google Cloud Storage — detected by\n\
+         endpoint or Server header); for any other s3:// or custom gs:// endpoint\n\
+         (MinIO, Garage, Ceph, fake-gcs-server...) the node refuses to start until the\n\
+         flag is set.\n\
          \n\
          --disk-cache-dir DIR turns on the node's SST disk cache (off by default):\n\
          copies of every range's SSTs under DIR, capped by --disk-cache-bytes N\n\
@@ -2575,7 +2576,7 @@ async fn run(args: Result<Args, String>) -> Result<(), node::Error> {
         if args.wal_atomic_put.is_some() {
             ", --wal-atomic-put"
         } else {
-            ", default — s3:// only on verified stores"
+            ", default — s3:// and gs:// only on verified stores"
         }
     );
     match &args.disk_cache_dir {

@@ -10,14 +10,17 @@
 //! atomic, so before running with that default the node identifies the store:
 //!
 //! 1. `--wal-atomic-put true|false` declared ⇒ use the declaration, ask nothing;
-//! 2. a scheme other than `s3`/`s3a` ⇒ the per-scheme default (`memory://`,
+//! 2. a scheme other than `s3`/`s3a`/`gs` ⇒ the per-scheme default (`memory://`,
 //!    `file://` atomic; other schemes not);
-//! 3. the client's endpoint is AWS S3 (no custom endpoint, or
+//! 3. for `gs://`: default endpoint (`storage.googleapis.com`) ⇒ run
+//!    ([`cairn_store::verified_gcs_endpoint`]); any custom `GOOGLE_BASE_URL` ⇒ refuse until
+//!    declared;
+//! 4. for `s3://`/`s3a://`: the client's endpoint is AWS S3 (no custom endpoint, or
 //!    `*.amazonaws.com`) or another endpoint on the verified list ⇒ run ([`cairn_store::verified_s3_endpoint`]);
-//! 4. otherwise GET the endpoint's root (unsigned — every answer, `403` included, carries
+//! 5. otherwise GET the endpoint's root (unsigned — every answer, `403` included, carries
 //!    a `Server` header) and read the `Server` header: SeaweedFS ⇒ run
 //!    ([`cairn_store::verified_s3_server`]);
-//! 5. otherwise — MinIO, Garage, Ceph, an unknown gateway, no header, unreadable — ⇒
+//! 6. otherwise — MinIO, Garage, Ceph, an unknown gateway, no header, unreadable — ⇒
 //!    **refuse to start**, with an error pointing at S3-2 and `docs/self-hosting.md`.
 //!
 //! Identification only chooses between "run with the default" and "require a declaration":
@@ -52,6 +55,19 @@ pub(crate) async fn vet_wal_atomic_put(wal: &StoreLocation) -> Result<String, St
     }
     if !wal.needs_atomic_put_vetting() {
         return Ok(format!("by scheme ({})", wal.uri()));
+    }
+    if wal.uri().starts_with("gs://") {
+        if let Some(kind) = cairn_store::verified_gcs_endpoint(wal.endpoint()) {
+            return Ok(format!(
+                "{kind} by endpoint {} — S3-2 verified store",
+                wal.endpoint().unwrap_or("client default")
+            ));
+        }
+        let endpoint = wal.endpoint().unwrap_or_default();
+        return Err(format!(
+            "WAL store {} (custom GOOGLE_BASE_URL {endpoint}) is not on the list of stores verified for atomic PUT (Google Cloud Storage storage.googleapis.com, AWS S3, Tigris, SeaweedFS). On a store that can tear objects, the default `atomic_put` lets the shared WAL ack a PUT that the sealer saw as empty — data loss (assumption S3-2, docs/reliability/irreversible.md §0.3). Set --wal-atomic-put false explicitly (safe on every store, only less live when a log PUT is ambiguous) or --wal-atomic-put true (only after running s3_store_contract S3-2 on this very store) — see docs/self-hosting.md (store table).",
+            wal.uri()
+        ));
     }
     if let Some(kind) = cairn_store::verified_s3_endpoint(wal.endpoint()) {
         return Ok(format!(
