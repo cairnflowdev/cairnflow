@@ -2741,7 +2741,14 @@ mod delegation {
                 d.elapsed() < TTL * 4,
                 "O never expires the record delegating to a lost role"
             );
-            assert!(tracker.state_of(&b_id).is_some_and(|s| !s.is_terminal()) || expired);
+            // `o`'s background tracker may CAS `Expired` between the store read above and
+            // reading `tracker.state_of`; if it just expired, loop immediately so the
+            // `if expired` branch validates `at >= 0.9·TTL` and `!keeper.is_valid()`.
+            match tracker.state_of(&b_id) {
+                Some(SessionState::Expired) => continue,
+                Some(s) if !s.is_terminal() => {}
+                other => panic!("unexpected tracker state for {b_id}: {other:?}"),
+            }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         o.close().await;
