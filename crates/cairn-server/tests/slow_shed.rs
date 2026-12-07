@@ -401,3 +401,145 @@ async fn idle_delegated_peers_publish_no_stale_p99() -> Result<()> {
     }
     r
 }
+
+/// **The coordinator's own `peer_health()` follows delegated heartbeats**: if a
+/// delegated peer already wrote `p99_put_ms=` into its bucket session record
+/// before going quiet (e.g. while renewing directly before delegation, or when
+/// `owns=` changed after a slowness round), its bucket record stays frozen while
+/// idle — only its heartbeats carry `p99_put_ms: None`. The coordinator's own
+/// `Membership::peer_health()` (used by `slow.rs`, `balance.rs`, `clock_rate.rs`)
+/// must reflect the heartbeat's health rather than the stale bucket record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "red until coordinator updates tracker health from heartbeats"]
+async fn coordinator_peer_health_tracks_delegated_heartbeat_health() -> Result<()> {
+    let bucket = common::bucket();
+    {
+        let store: Arc<dyn ObjectStore> = (*bucket).clone();
+        let on = cairn_store::quiet_lease::QuietLease {
+            on: true,
+            knows: cairn_store::migrate::QUIET_LEASE,
+            by: "slow_shed".into(),
+            at_ms: 0,
+            delegation: true,
+            ..Default::default()
+        };
+        anyhow::ensure!(
+            cairn_store::quiet_lease::write(&store, &Default::default(), &on, None).await?,
+            "cannot write the gate"
+        );
+    }
+    let mut nodes = Vec::new();
+    for id in ["node-alpha", "node-beta", "node-gamma"] {
+        nodes.push(node(&bucket, id, 3).await?);
+    }
+    let r = async {
+        let t0 = std::time::Instant::now();
+        let c = loop {
+            if let Some(seen) = common::coordinator_of(&bucket)
+                .await
+                .filter(|s| !s.released)
+            {
+                if let Some(i) = nodes.iter().position(|n| {
+                    n.node
+                        .session
+                        .current()
+                        .is_some_and(|id| id.to_string() == seen.session)
+                }) {
+                    break i;
+                }
+            }
+            anyhow::ensure!(t0.elapsed() < TTL * 5, "no coordinator yet");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        common::until_delegated(&bucket, &nodes, c, TTL * 10).await?;
+        // 1. Wait until the cluster is balanced (1 range each) and trigger an invocation
+        // on a delegated peer so its `SlowMeter` publishes a non-None `p99_put_ms`.
+        let refs: Vec<_> = nodes.iter().collect();
+        common::wait_probe(&refs, TTL * 10, "balanced 1/1/1", |p| {
+            loads(&refs, p) == Some(vec![1, 1, 1])
+        })
+        .await?;
+        let peer = (0..nodes.len())
+            .find(|&i| i != c)
+            .expect("a delegated peer");
+        let peer_range = *nodes[peer]
+            .node
+            .session
+            .owned()
+            .keys()
+            .next()
+            .expect("peer leads a range");
+        let sdk = common::fake_sdk::FakeSdk::builder()
+            .object("Job", "run", vec![common::fake_sdk::Step::output("x")])
+            .spawn()
+            .await?;
+        common::register(&nodes[0].node.url(), &sdk.url).await?;
+        tokio::time::sleep(TTL).await;
+        let client = reqwest::Client::new();
+        let key = common::key_on_partition(&nodes[0].node, "Job", peer_range, "k");
+        let resp = client
+            .post(format!(
+                "{}/invoke/Job/run?key={key}",
+                nodes[peer].node.url()
+            ))
+            .json(&serde_json::json!("x"))
+            .send()
+            .await?;
+        anyhow::ensure!(resp.status().is_success(), "invoke: {}", resp.status());
+        // Wait for one slowness round so `peer` publishes a non-None `p99_put_ms`, then
+        // resign its range (draining first so it does not reclaim and rewrite its bucket
+        // record a second time): `owns` changes so `peer` writes its delegated bucket record
+        // carrying `p99_put_ms=`, and coordinator `c` confirms it into its tracker.
+        tokio::time::sleep(fast_slow().round + Duration::from_millis(250)).await;
+        nodes[peer].node.balancer.set_draining(true);
+        nodes[peer]
+            .node
+            .partitions
+            .get(cairn_store::PartitionId(peer_range))
+            .expect("range handle")
+            .resign()
+            .await
+            .map_err(|e| anyhow!("resign: {e}"))?;
+        let t0 = std::time::Instant::now();
+        loop {
+            let health = nodes[c].node.session.membership().peer_health();
+            if health
+                .get(&nodes[peer].node.node_id)
+                .is_some_and(|h| h.p99_put_ms.is_some())
+            {
+                break;
+            }
+            anyhow::ensure!(
+                t0.elapsed() < Duration::from_secs(10),
+                "coordinator never observed peer {} p99_put_ms: {health:?}",
+                nodes[peer].node.node_id
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // 2. Now wait while idle: `peer`'s bucket record stays frozen with `p99_put_ms=`,
+        // while its heartbeats carry `p99_put_ms: None`. Coordinator `c`'s `peer_health()`
+        // must clear `p99_put_ms` from those heartbeats.
+        let t0 = std::time::Instant::now();
+        loop {
+            let health = nodes[c].node.session.membership().peer_health();
+            if health
+                .get(&nodes[peer].node.node_id)
+                .is_some_and(|h| h.p99_put_ms.is_none())
+            {
+                break;
+            }
+            anyhow::ensure!(
+                t0.elapsed() < fast_slow().round * 6,
+                "coordinator still sees stale p99 on delegated peer {}: {health:?}",
+                nodes[peer].node.node_id
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Ok(())
+    }
+    .await;
+    for n in nodes {
+        n.node.shutdown().await;
+    }
+    r
+}
