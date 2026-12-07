@@ -346,25 +346,6 @@ async fn views_match_rest() -> Result<()> {
         )
         .await?;
         ensure!(code == 200, "schedule: {code} {v}");
-        // The per-handler summary has rows once the stats window has recorded the turns.
-        let t0 = std::time::Instant::now();
-        loop {
-            let (_, v) = call(
-                &fx.http,
-                ADMIN,
-                fx.http
-                    .get(format!("{}/stats/handlers?scope=cluster", fx.url)),
-            )
-            .await?;
-            if v["handlers"].as_array().is_some_and(|a| !a.is_empty()) {
-                break;
-            }
-            ensure!(
-                t0.elapsed() < Duration::from_secs(20),
-                "no summary rows yet: {v}"
-            );
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
         // Tenant settings, range 0's flush window (before the split) and an archive
         // of the default tenant (an invocation completed then purged) for `sys_tenant`,
         // `sys_range_window`, `sys_archive`.
@@ -396,6 +377,27 @@ async fn views_match_rest() -> Result<()> {
         .await?;
         ensure!(code == 200, "invoke: {code} {v}");
         let done = v["id"].as_str().unwrap_or_default().to_string();
+        // Wait until all three tenants' `Echo/run` turns (`acme`, `zeta`, `default`) are
+        // recorded in `/stats/handlers`, so the row count cannot grow between the REST GET
+        // and the SQL `SELECT count(*)` inside the loop below.
+        let t0 = std::time::Instant::now();
+        loop {
+            let (_, v) = call(
+                &fx.http,
+                ADMIN,
+                fx.http
+                    .get(format!("{}/stats/handlers?scope=cluster", fx.url)),
+            )
+            .await?;
+            if v["handlers"].as_array().is_some_and(|a| a.len() == 3) {
+                break;
+            }
+            ensure!(
+                t0.elapsed() < Duration::from_secs(20),
+                "expected 3 handler summary rows (acme, zeta, default): {v}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         let (code, v) = call(
             &fx.http,
             ADMIN,
