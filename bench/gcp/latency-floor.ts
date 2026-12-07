@@ -69,30 +69,39 @@ function summarize(samples: number[]) {
 
 async function measureSize(token: string, kib: number, runPrefix: string) {
   const payload = randomBytes(kib * 1024);
-  const key = `${runPrefix}/probe-${kib}k.bin`;
-  const url = `${baseUrl}/${encodeURIComponent(bucket)}/${key.split("/").map(encodeURIComponent).join("/")}`;
+  const urlFor = (name: string) => {
+    const key = `${runPrefix}/${name}`;
+    return `${baseUrl}/${encodeURIComponent(bucket)}/${key.split("/").map(encodeURIComponent).join("/")}`;
+  };
   const headers = {
     Authorization: `Bearer ${token}`,
     "Content-Type": "application/octet-stream",
   };
+  const created: string[] = [];
 
   // Warm up TLS + HTTP keep-alive connection.
-  const warmPut = await fetch(url, { method: "PUT", headers, body: payload });
-  if (!warmPut.ok) throw new Error(`warmup PUT ${url}: ${warmPut.status} ${await warmPut.text()}`);
+  const warmUrl = urlFor(`warm-${kib}k.bin`);
+  const warmPut = await fetch(warmUrl, { method: "PUT", headers, body: payload });
+  if (!warmPut.ok) throw new Error(`warmup PUT ${warmUrl}: ${warmPut.status} ${await warmPut.text()}`);
   await warmPut.arrayBuffer();
-  const warmGet = await fetch(url, { method: "GET", headers: { Authorization: `Bearer ${token}` } });
-  if (!warmGet.ok) throw new Error(`warmup GET ${url}: ${warmGet.status} ${await warmGet.text()}`);
+  created.push(warmUrl);
+  const warmGet = await fetch(warmUrl, { method: "GET", headers: { Authorization: `Bearer ${token}` } });
+  if (!warmGet.ok) throw new Error(`warmup GET ${warmUrl}: ${warmGet.status} ${await warmGet.text()}`);
   await warmGet.arrayBuffer();
 
   const puts: number[] = [];
   const gets: number[] = [];
 
+  // Use a distinct object name per iteration: GCS enforces a 1 mutation/sec limit per
+  // individual object name, whereas Cairnflow WAL stripes and SSTs are immutable keys.
   for (let i = 0; i < iters; i++) {
+    const url = urlFor(`probe-${kib}k-${String(i).padStart(4, "0")}.bin`);
     const t0 = performance.now();
     const pr = await fetch(url, { method: "PUT", headers, body: payload });
     if (!pr.ok) throw new Error(`PUT #${i}: ${pr.status} ${await pr.text()}`);
     await pr.arrayBuffer();
     puts.push(performance.now() - t0);
+    created.push(url);
 
     const t1 = performance.now();
     const gr = await fetch(url, { method: "GET", headers: { Authorization: `Bearer ${token}` } });
@@ -104,8 +113,14 @@ async function measureSize(token: string, kib: number, runPrefix: string) {
     gets.push(performance.now() - t1);
   }
 
-  // Clean up probe object.
-  await fetch(url, { method: "DELETE", headers: { Authorization: `Bearer ${token}` } }).catch(() => {});
+  // Clean up probe objects in parallel batches.
+  for (let i = 0; i < created.length; i += 16) {
+    await Promise.all(
+      created
+        .slice(i, i + 16)
+        .map((u) => fetch(u, { method: "DELETE", headers: { Authorization: `Bearer ${token}` } }).catch(() => {})),
+    );
+  }
 
   return { kib, put: summarize(puts), get: summarize(gets) };
 }

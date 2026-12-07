@@ -5,6 +5,13 @@ A number without its hardware, store and command is not useful, so every result 
 three. All harnesses live in this repository; none of them needs a cloud account unless the
 section says so.
 
+> **Published run — Google Cloud (`us-central1`) + GCS Standard (`us-central1`), 2026-12-07.**
+> - **Binary / branch:** `cairnflow 0.1.0-beta.0 (data=10, knows=12)`, branch `feat/gcs-benchmark` (pure `--release` for `load.ts` and `chat-long.sh`; `--release --features testkit,failpoints` for `s3-cost.ts`, `cost-matrix.ts` and `chaos.ts`).
+> - **Hardware:** GCE `n2-standard-4` in `us-central1-a` (4 Intel Xeon @ 2.80 GHz vCPUs, 15 GiB RAM, Ubuntu 24.04 Linux `7.0.0-1021-gcp`, Node `v24.23.0`).
+> - **Store:** Google Cloud Storage Standard (`gs://`), single-region `us-central1`, authenticated via GCE VM Service Account (zero static keys). Raw latency floor measured from the same VM (50 iterations, unique object keys per iteration, HTTP keep-alive): 4 KiB PUT p50 **78.7 ms** (p95 92.6 ms, p99 **117.9 ms**), 4 KiB GET p50 **45.2 ms** (p95 65.1 ms, p99 82.0 ms); 64 KiB PUT p50 **71.6 ms** (p95 93.5 ms, p99 105.1 ms), 64 KiB GET p50 **40.2 ms** (p95 57.0 ms, p99 88.2 ms). Small Rust `object_store::gcp` PUTs in `S3-4` ran in 57–84 ms.
+> - **Store contract (`s3_store_contract`, 6/6 pass):** `S3-1` (1,000 consistency rounds, 0 mismatches), `S3-2` (32 MiB single-PUT and multipart, 12 `kill -9`s each: 0 torn, 0 lost after `DONE`), `S3-3` (11/11 ordinary + 11/11 versioned bucket conditional PUT checks), `S3-4` (max clock skew 0.915 s), `S3-5` (200 cross-client conditional GET rounds, 0 stale 304s).
+> - **Reproduce:** [`bench/gcp/README.md`](../bench/gcp/README.md) and [`bench/gcp/run.sh`](../bench/gcp/run.sh).
+>
 > **Published run — Fly.io (`iad`) + Tigris single-region (`iad`), 2026-12-06.**
 > - **Binary / commit:** `cairnflow 0.1.0-beta.0 (data=10, knows=12)`, commit `40d62d6` (pure `--release` for `load.ts` and `chat-long.sh`; `--release --features testkit,failpoints` for `s3-cost.ts`, `cost-matrix.ts` and `chaos.ts`).
 > - **Hardware:** Fly.io `performance-8x` in `iad` (8 dedicated Intel Xeon @ 2.30 GHz vCPUs, 15 GiB RAM, Linux `6.12.119-fly`, Node `v26.13.0`); cross-machine failover used two `performance-2x` machines (2 vCPUs, 4 GiB RAM each, 0 Fly Volumes).
@@ -94,6 +101,38 @@ Scenario breakdown (concurrency 16, 0 failed, all global correctness checks gree
 | 512 | 51.1 inv/s · p50 10,002 ms *(backpressure stall)* | **2,015.4 inv/s** · p50 **210.4 ms** |
 | 1024 *(post-drain rerun)* | **1,687.9 inv/s** · p50 628.4 ms | **1,793.4 inv/s** · p50 370.2 ms |
 
+**Measured on Google Cloud `us-central1` (`n2-standard-4`) + GCS Standard `us-central1` (`gs://`, pure release build, 0 failures, all correctness checks green):**
+
+Single-partition comparison (`P=1`, `LOAD_DURATION_S=15`, `LOAD_CONCURRENCY=16`):
+
+| Scenario | GCS `BIDI_STREAM` (`inv/s` · p50 · p99) | GCS `REQUEST_RESPONSE` (`inv/s` · p50 · p99) |
+|---|---:|---:|
+| `echo` (`c=1` sweep) | 5.3 · 185.8 ms · 276.8 ms | **8.2** · **120.5 ms** · **160.9 ms** |
+| `echo` (`c=64` sweep) | 203.4 · 313.6 ms · 453.1 ms | **256.6** · **246.2 ms** · **347.5 ms** |
+| `echo` (`c=16`) | 49.9 · 301.8 ms · 639.8 ms | **64.6** · **242.0 ms** · **318.9 ms** |
+| `run1` (`c=16`) | 25.5 · 623.6 ms · 978.9 ms | **31.2** · **505.9 ms** · **777.7 ms** |
+| `run5` (`c=16`) | 10.0 · 1,590.4 ms · 1,863.4 ms | **17.7** · **883.9 ms** · **1,174.2 ms** |
+| `state` (`c=16`) | 31.8 · 495.6 ms · 684.0 ms | **39.1** · **365.0 ms** · 1,030.6 ms |
+| `hot` (`c=16`) | 4.7 · 3,296.3 ms · 3,753.0 ms | **9.8** · **1,483.0 ms** · **2,778.3 ms** |
+| `call` (`c=16`) | 22.2 · 679.4 ms · 1,010.3 ms | **31.2** · **477.6 ms** · **737.8 ms** |
+| `sleep` (200 ms, `c=16`) | 25.8 · 570.7 ms · 988.9 ms | **27.4** · **558.5 ms** · 1,151.6 ms |
+| `send` (×100, `c=16`) | 50.7 · 290.7 ms · 538.5 ms | **130.5** · **117.2 ms** · **153.0 ms** |
+
+Client concurrency × partition count matrix on live GCS (`BIDI_STREAM`, 1 node, `LOAD_MAX_TURNS=512`, `LOAD_DURATION_S=10`):
+
+| Workload / concurrency | `P = 1` (`inv/s` · p50 · p99) | `P = 4` (`inv/s` · p50 · p99) | `P = 8` (`inv/s` · p50 · p99) |
+|---|---:|---:|---:|
+| `echo` `c=16` | 49.5 · 312.8 ms · 432.0 ms | 58.9 · 260.5 ms · 388.6 ms | **60.9** · **255.0 ms** · 391.2 ms |
+| `echo` `c=64` | 198.2 · 317.5 ms · 365.3 ms | **226.4** · 271.1 ms · 395.2 ms | 221.2 · **266.7 ms** · 505.9 ms |
+| `echo` `c=128` | 394.0 · 323.4 ms · 383.7 ms | **451.5** · **264.1 ms** · 496.2 ms | 441.4 · 267.8 ms · 508.6 ms |
+| `echo` `c=256` | 383.6 · 658.0 ms · 769.6 ms | 354.5 · 590.2 ms · 1,813.8 ms | **462.9** · **527.8 ms** · **653.7 ms** |
+| `echo` `c=512` | 406.1 · 1,256.3 ms · 1,342.5 ms | 416.9 · 1,046.9 ms · 1,675.3 ms | **457.0** · 1,097.1 ms · **1,239.3 ms** |
+| `run1` `c=64` | 121.9 · 515.9 ms · 775.2 ms | 118.8 · 497.2 ms · 1,132.5 ms | **122.7** · **484.0 ms** · 1,058.1 ms |
+| `state` `c=64` | 50.0 · 498.0 ms · 3,434.9 ms | 91.9 · 630.7 ms · 1,385.4 ms | **106.1** · 559.8 ms · **1,062.6 ms** |
+| Post-load residual `echo` `c=512` | 43.9 (`×0.11`) · 8,350.5 ms | **393.0 (`×0.94`)** · 1,188.1 ms | **390.1 (`×0.85`)** · 1,167.6 ms |
+
+Cross-partition `xcall` (`P=4`, 100% remote keyed calls between virtual objects on GCS): `c=1` → **2.8 inv/s** (5.6 msg/s, p50 **354.6 ms**, p99 481.5 ms); `c=64` → **66.3 inv/s** (132.6 msg/s, p50 **940.6 ms**, p99 1,407.1 ms, 0 broken msgs).
+
 ## 2. Calls between ranges
 
 What it measures: the cost of a call whose caller and callee live in different ranges (outbox →
@@ -166,6 +205,20 @@ ranges, from the test output.
 
 *(Putting `--wal-store` on a low-latency object store such as S3 Express One Zone while keeping `--main-store` on S3 Standard would capture low WAL latency and ~$0.80–$0.95/1M step WAL request cost without paying S3 Express's $0.11/GB-month storage or >512 KiB per-GB upload fee on large artifacts. Note: S3 Express One Zone figures above are projected from published AWS rates and simulated profiles; live AWS S3 Express directory-bucket verification has not been run yet.)*
 
+**Measured on Google Cloud `us-central1` (`n2-standard-4`) + GCS Standard `us-central1` (`harness/bench/s3-cost.ts`, real request counters; GCS Standard rates: $5.00/1M Class A PUT+LIST, $0.40/1M Class B GET, $0 DELETE):**
+
+| Scenario | Shape | Window | Steps | PUT+LIST | GET | WAL PUT | GCS Standard | Notes |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| `idle` (8 ranges) | 3 nodes × 8 ranges | 180 s | 0 | 173 | 883 | 0.00 MiB | **$17.54/mo** | 5.9 req/s total |
+| `idle` (32 ranges) | 3 nodes × 32 ranges | 180 s | 0 | 368 | 1,311 | 0.00 MiB | **$34.05/mo** | 9.4 req/s (4× ranges → 1.94× cost) |
+| `tenants` (40 bursty) | 3 nodes × 8 ranges | 253 s | 1,128 | 2,675 | 1,820 | 1.72 MiB | **$12.50/1M** | 376/376 ok, 0 bad |
+| `workflows` (sleep + approval) | 3 nodes × 8 ranges | 133 s | 2,268 | 4,340 | 1,211 | 4.18 MiB | **$9.78/1M** | 189/189 approved, 0 bad |
+| `dense` | 3 nodes × 8 ranges | 93 s | 6,664 | 5,363 | 2,699 | 11.62 MiB | **$4.19/1M** | 0.80 PUT/step via WAL batching |
+| `agent-base` (32 conc) | 1 node × 4 ranges | 64 s | 768 | 218 | 185 | 1.35 MiB | **$1.52/1M** | 384/384 ok, 0.28 PUT/step |
+| `agent-stream` (50 tok/s SSE) | 1 node × 4 ranges | 64 s | 768 | 230 | 215 | **1.36 MiB** | **$1.61/1M** | 0 extra WAL bytes for SSE tokens |
+| `agent-inline` (10 × 2 MiB) | 1 node × 4 ranges | 80 s | 1,859 | 3,551 | 270 | 1.99 MiB | **$9.61/1M** | 169 invocations (3.30 GiB PUT) |
+| `agent-artifact` (10 × 2 MiB) | 1 node × 4 ranges | 73 s | **4,631** | 6,138 | 584 | **4.46 MiB** | **$6.68/1M** | 421 invocations (2.49× throughput), 99.95% off WAL (8.23 GiB PUT) |
+
 ## 5. Streams under load
 
 What it measures: end-to-end latency of durable stream records from a handler to a server-sent
@@ -230,6 +283,11 @@ CM_BINARY=target/tk/release/cairnflow CM_STORE="s3://$BUCKET/cm" \
 | `REQUEST_RESPONSE` wire v5 (delta + compression) | **20.7 MiB** (**25.4× vs compressed; 77.1× total**) | **15.7 MiB** | **506** | **$3.56** | **$0.80** |
 | `BIDI_STREAM` | **0.01 MiB** | 62.6 MiB | 556 | $3.99 | $0.89 |
 
+**Measured on Google Cloud `us-central1` (`n2-standard-4`) + GCS Standard `us-central1`:**
+
+- **200-turn × 8.41 MiB history (`scripts/chat-long.sh`, `direct` GCS V4 Signed URL via GCE VM identity + IAM `signBlob`, zero static keys):** `BIDI_STREAM` turn p50 **339 ms** / p95 **502 ms** (173 KiB/turn to SDK, **0 MiB proxied**); `REQUEST_RESPONSE` turn p50 **362 ms** / p95 **524 ms** (106 KiB/turn to SDK, **0 MiB proxied**); all reloads matched SHA-256 `d54eb9e63da88a7c`.
+- **50-step × 100 KiB JSON agent (`cost-matrix.ts`, 12 invocations = 612 steps):** `REQUEST_RESPONSE` wire v5 (delta + gzip) sent **20.72 MiB** to SDK (**1,534.3 MiB saved**), **435 PUT+LIST / 43 GET** (**$3.58/1M steps** on GCS Standard); `BIDI_STREAM` sent **0.01 MiB** to SDK, 514 PUT+LIST / 47 GET (**$4.23/1M steps**).
+
 ## Correctness under faults
 
 Throughput is only half of the claim. The chaos harness on a real S3-compatible store (SeaweedFS
@@ -249,3 +307,10 @@ be 0), duplicated (must be 0), for one documented run.
 - **Cross-machine zero-volume failover** (2 × Fly `performance-2x` in `iad`, 4 ranges, `--lease-ttl-ms 6000`, 0 Fly Volumes):
   - 40 durable invocations executed `ctx.run("reserve")` and entered `ctx.sleep(8000)` across both machines; `node-a` (leading ranges 0–1) was destroyed mid-flight with `fly machine destroy --force`, followed by 20 post-failover invocations sent to `node-b`.
   - **Failover RTO:** **1,625 ms (1.63 s)** until `node-b` led all 4 ranges; **drain after kill:** **5,202 ms**; **60 / 60 completed**, **0 lost**, **0 duplicate side effects** (120/120 side effects executed exactly once).
+
+**Measured on Google Cloud `us-central1` (`n2-standard-4`) + GCS Standard `us-central1`:**
+
+- **10-minute 3-node chaos + 6-tenant noisy-neighbor run** (`CHAOS_DURATION_S=600`, `CHAOS_KILL_EVERY_S=45`, `--tenants 6 --tenant-rates`, 8 ranges):
+  - **4,773 acknowledged invocations**, **13 `kill -9`s**, 0 node self-exits → **lost: 0**, **wrong/duplicated: 0**, **anomalies: 0** (33,083 history reads), **0 split-brain** (530 two-leader probe rounds), **background scrubber: 12 clean rounds / 0 findings**, **`cairn-ctl verify`: 0 findings**.
+  - Node RSS: **82–129 MiB**; RAM block cache hit rate: **98.8%** (1,624,750 hits / 19,129 misses); post-load drain: **7 s**.
+  - **Tenant isolation:** baseline (563 calls) p50 **704 ms** / p99 **5,385 ms**; 5 quiet tenants (2,627 calls) p50 **709 ms** / p99 **4,814 ms**; 1 noisy tenant (1,583 calls, throttled 1,039 times with `429`) p50 **3,512 ms** / p99 **30,137 ms**.

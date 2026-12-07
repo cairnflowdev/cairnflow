@@ -111,9 +111,11 @@ Like S3, `gs://` has no credential flags — `object_store::gcp` reads environme
 
 `gs://` uses GCS's native `x-goog-if-generation-match` precondition for both `PutMode::Create` (`0`)
 and `PutMode::Update` (the previous `x-goog-generation`), and `If-None-Match` on etags for
-conditional GETs. Until `s3_store_contract` (`S3-2`) is recorded against GCS, `gs://` defaults to
-`atomic_put = false` (safe on every store); pass `--wal-atomic-put true` only after running
-`s3_store_contract::s3_2_kill_mid_put_leaves_whole_or_nothing` on your GCS bucket.
+conditional GETs. Default `storage.googleapis.com` endpoints are on the verified `atomic_put` list
+(S3-2 measured on single-region `us-central1`: 0 torn objects); custom `GOOGLE_BASE_URL` emulators
+or proxies must declare `--wal-atomic-put true|false`. Note that GCS enforces a **1 mutation/s per
+identical object name** limit (`429 SlowDown`) — Cairnflow's WAL stripes, SSTs, manifests and
+segmented values all write to unique immutable keys, and session renewals run well below 1 write/s.
 
 ### Required capabilities — three checks at startup
 
@@ -129,13 +131,15 @@ there is no flag to skip it (D12):
 3. **Atomic PUT on the WAL tier** (assumption S3-2,
    [`reliability/irreversible.md`](./reliability/irreversible.md) §0.3). The shared WAL resolves an ambiguous log PUT by **reading it back** when the WAL tier is
    atomic (`atomic_put`). On a store that **tears objects** (erasure-coded MinIO) the read-back can
-   ack a PUT that the sealer saw as empty — **data loss**. So with `s3://` and no `--wal-atomic-put`,
-   a node only runs on a **verified** store, recognised at startup:
+   ack a PUT that the sealer saw as empty — **data loss**. So with `s3://` or `gs://` and no
+   `--wal-atomic-put`, a node only runs on a **verified** store, recognised at startup:
    - **AWS S3** — no custom endpoint (`AWS_ENDPOINT`, `AWS_ENDPOINT_URL`, `AWS_ENDPOINT_URL_S3` — read
      from the client itself), or an endpoint `*.amazonaws.com`;
    - **Tigris** — endpoint `t3.storage.dev` / `fly.storage.tigris.dev`;
    - **SeaweedFS** — the node GETs the endpoint's root (unsigned) and reads the `Server` header;
-     SeaweedFS 4.40 answers `SeaweedFS 30GB 4.40`.
+     SeaweedFS 4.40 answers `SeaweedFS 30GB 4.40`;
+   - **Google Cloud Storage** — `gs://` with no custom `GOOGLE_BASE_URL`, or an endpoint
+     `storage.googleapis.com` (`*.storage.googleapis.com`).
 
    Any other store (MinIO, Garage, Ceph, a gateway or proxy that rewrites the `Server` header, an
    endpoint that does not answer) ⇒ **it does not start**, and the error points here. Declare one of
@@ -161,7 +165,7 @@ On S3, `object_store` uses etag-based `If-None-Match`/`If-Match` by default
 | Garage v1.0.1 | ✗ | — | — | Accepts a second conditional PUT and overwrites |
 | AWS S3 | not run here | not run here | ✓ by endpoint (documented by S3: never adds a partial object; `s3_2_…` not run on real S3) | S3 has had conditional writes since 2024; the checks will tell the truth at startup. AWS price/latency numbers: not measured yet |
 | Tigris | ✓ | ✓ | ✓ by endpoint (S3-2 measured on single-region `iad`: 0 torn) | **Only single-region buckets** (`iad`, …) or multi-region ones (`usa`/`eur`). A bucket created without a region is Global (Dual-region too): strongly consistent only within one region, eventually consistent across regions — a lease CAS reaching another region may be judged against an old version. Create: `aws s3api create-bucket --bucket B --create-bucket-configuration '{"LocationConstraint":"iad"}'`; check: `aws s3api get-bucket-location --bucket B` (Global answers `global`). The region cannot change after creation. Full `s3_store_contract` (`S3-1`–`S3-5`, including 12 single-PUT and 12 multipart `kill -9` mid-PUT runs on 32 MiB objects) passed on single-region `iad` with 0 mismatches and 0 torn objects |
-| Google Cloud Storage (`gs://`) | not run here | not run here | default `false` (safe; `--wal-atomic-put true` after S3-2) | Native GCS XML API (`x-goog-if-generation-match` CAS + ADC / GCE metadata auth). Use a **single-region** bucket co-located with your VMs for lowest latency and predictable strong consistency; run `s3_store_contract` (`S3-1`–`S3-5`) before setting `--wal-atomic-put true` |
+| Google Cloud Storage (`gs://`) | ✓ | ✓ | ✓ by endpoint (S3-2 measured on single-region `us-central1`: 0 torn) | Native GCS XML API (`x-goog-if-generation-match` CAS + ADC / GCE metadata auth — zero static keys on GCE). Use a **single-region** bucket co-located with your VMs for lowest latency and predictable strong consistency. Full `s3_store_contract` (`S3-1`–`S3-5`, including 1,000 consistency rounds, 12 single-PUT and 12 multipart `kill -9` mid-PUT runs on 32 MiB objects, 11/11 ordinary + versioned conditional PUT checks, and 200 cross-client conditional GET rounds) passed on single-region `us-central1` with 0 mismatches, 0 torn objects, and 0 stale 304s |
 
 Any other store: checks 1–2 measure real behaviour — just run it, the checks will tell. Check 3
 cannot be measured at startup (torn objects only show when a client dies mid-PUT), so it **is** an
