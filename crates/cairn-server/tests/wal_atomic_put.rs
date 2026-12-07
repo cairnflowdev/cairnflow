@@ -189,7 +189,6 @@ async fn verified_s3_stores_start_without_declaration() -> Result<()> {
 /// without declaring; an unverified custom `GOOGLE_BASE_URL` (emulator/proxy)
 /// refuses to start until `--wal-atomic-put` is set.**
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "red until gs:// verified atomic_put"]
 async fn gcs_atomic_put_verified_on_googleapis_and_refused_on_custom_endpoint() -> Result<()> {
     assert!(
         cairn_store::atomic_put_by_scheme("gs://bucket/prefix"),

@@ -42,22 +42,39 @@ pub struct StoreLocation {
 /// | Scheme | `atomic_put` | Why |
 /// |---|---|---|
 /// | `s3`, `s3a` | `true` **only on verified stores** | AWS S3, Tigris, SeaweedFS ([`verified_s3_endpoint`], [`verified_s3_server`]; S3-2 pinned in `s3_store_contract`) |
+/// | `gs` | `true` **only on verified stores** | Google Cloud Storage `storage.googleapis.com` ([`verified_gcs_endpoint`]; S3-2 measured on single-region `us-central1`: 0 torn) |
 /// | `memory` | `true` | `InMemory` replaces the object under one lock |
 /// | `file` | `true` | `LocalFileSystem` writes a temp file then `rename`s it |
 /// | other | `false` | nobody has verified it — keep today's safe behaviour |
 ///
-/// `s3://` on an **unverified** store (MinIO — its erasure coding was measured tearing objects,
-/// S3-2 —, Garage, Ceph, unknown gateways): the node **refuses to start** until the operator
-/// declares `--wal-atomic-put true|false` (checked in `cairn-server`, `store_check.rs`). This
-/// table is only the value once that check has passed. There is no path that **implicitly**
-/// changes the capability based on observed behaviour (SlateDB silently drops the read-back
-/// when the store does not accept attributes — which we avoid): store detection only chooses
-/// between "run with the default" and "require a declaration".
+/// `s3://` or `gs://` on an **unverified** store (MinIO — its erasure coding was measured tearing
+/// objects, S3-2 —, Garage, Ceph, `fake-gcs-server`, unknown gateways): the node **refuses to
+/// start** until the operator declares `--wal-atomic-put true|false` (checked in `cairn-server`,
+/// `store_check.rs`). This table is only the value once that check has passed. There is no path
+/// that **implicitly** changes the capability based on observed behaviour (SlateDB silently drops
+/// the read-back when the store does not accept attributes — which we avoid): store detection only
+/// chooses between "run with the default" and "require a declaration".
 pub fn atomic_put_by_scheme(uri: &str) -> bool {
     matches!(
         uri.split_once("://").map(|(scheme, _)| scheme),
-        Some("s3" | "s3a" | "memory" | "file")
+        Some("s3" | "s3a" | "gs" | "memory" | "file")
     )
+}
+
+fn endpoint_host(endpoint: &str) -> String {
+    let host = endpoint
+        .split_once("://")
+        .map_or(endpoint, |(_, rest)| rest)
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+    match host.rsplit_once(':') {
+        Some((h, port)) if port.chars().all(|c| c.is_ascii_digit()) => h,
+        _ => host,
+    }
+    .trim_end_matches('.')
+    .to_ascii_lowercase()
 }
 
 /// An S3 store verified for S3-2, recognised by the client's **endpoint**: `None` (the client's
@@ -69,24 +86,29 @@ pub fn verified_s3_endpoint(endpoint: Option<&str>) -> Option<&'static str> {
     let Some(endpoint) = endpoint else {
         return Some("AWS S3");
     };
-    let host = endpoint
-        .split_once("://")
-        .map_or(endpoint, |(_, rest)| rest)
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or_default();
-    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
-    let host = match host.rsplit_once(':') {
-        Some((h, port)) if port.chars().all(|c| c.is_ascii_digit()) => h,
-        _ => host,
-    }
-    .trim_end_matches('.')
-    .to_ascii_lowercase();
+    let host = endpoint_host(endpoint);
     let under = |zone: &str| host == zone || host.ends_with(&format!(".{zone}"));
     if under("amazonaws.com") || under("amazonaws.com.cn") {
         Some("AWS S3")
     } else if under("t3.storage.dev") || under("fly.storage.tigris.dev") {
         Some("Tigris")
+    } else {
+        None
+    }
+}
+
+/// A Google Cloud Storage endpoint verified for S3-2: `None` (the client's default endpoint,
+/// `https://storage.googleapis.com`) or host `storage.googleapis.com` (and its subdomains) ⇒
+/// Google Cloud Storage (S3-2 measured on single-region `us-central1`: 0 torn objects across 24
+/// `kill -9` mid-PUT runs on 32 MiB single-PUT and multipart uploads). Any custom
+/// `GOOGLE_BASE_URL` emulator or proxy ⇒ `None` (operator must declare `--wal-atomic-put`).
+pub fn verified_gcs_endpoint(endpoint: Option<&str>) -> Option<&'static str> {
+    let Some(endpoint) = endpoint else {
+        return Some("Google Cloud Storage");
+    };
+    let host = endpoint_host(endpoint);
+    if host == "storage.googleapis.com" || host.ends_with(".storage.googleapis.com") {
+        Some("Google Cloud Storage")
     } else {
         None
     }
@@ -359,14 +381,14 @@ impl StoreLocation {
         self.atomic_put_declared
     }
 
-    /// An `s3`/`s3a` scheme whose `atomic_put` is undeclared: the `true` default is only right
-    /// on verified stores, so the node must identify the store before running
-    /// ([`verified_s3_endpoint`], [`verified_s3_server`]).
+    /// An `s3`/`s3a`/`gs` scheme whose `atomic_put` is undeclared: the `true` default is only
+    /// right on verified stores, so the node must identify the store before running
+    /// ([`verified_s3_endpoint`], [`verified_s3_server`], [`verified_gcs_endpoint`]).
     pub fn needs_atomic_put_vetting(&self) -> bool {
         !self.atomic_put_declared
             && matches!(
                 self.uri.split_once("://").map(|(s, _)| s),
-                Some("s3" | "s3a")
+                Some("s3" | "s3a" | "gs")
             )
     }
 
@@ -657,9 +679,9 @@ mod atomic_put_tests {
         for (uri, want) in [
             ("s3://b/p", true),
             ("s3a://b", true),
+            ("gs://b/p", true),
             ("memory://", true),
             ("file:///tmp/x", true),
-            ("gs://b/p", false),
             ("az://b", false),
             ("no-scheme", false),
         ] {
@@ -677,12 +699,15 @@ mod atomic_put_tests {
         let stores = ObjectStores::single(StoreLocation::from_store(mem(), "p", "memory://p"))
             .with_wal_atomic_put(Some(false));
         assert!(!stores.wal().atomic_put());
-        let stores = ObjectStores::single(StoreLocation::from_store(mem(), "p", "gs://p"))
+        let stores = ObjectStores::single(StoreLocation::from_store(mem(), "p", "az://p"))
             .with_wal_atomic_put(None);
         assert!(!stores.wal().atomic_put());
+        let stores = ObjectStores::single(StoreLocation::from_store(mem(), "p", "gs://p"))
+            .with_wal_atomic_put(None);
+        assert!(stores.wal().atomic_put());
     }
 
-    /// Who must identify the store before running: only an undeclared `s3://`/`s3a://`;
+    /// Who must identify the store before running: only an undeclared `s3://`/`s3a://`/`gs://`;
     /// declared (also through `ObjectStores`) or another scheme, no; wrapping keeps both the
     /// declaration and the endpoint.
     #[test]
@@ -691,9 +716,10 @@ mod atomic_put_tests {
         for (uri, want) in [
             ("s3://b/p", true),
             ("s3a://b", true),
+            ("gs://b", true),
             ("memory://", false),
             ("file:///tmp/x", false),
-            ("gs://b", false),
+            ("az://b", false),
         ] {
             let loc = StoreLocation::from_store(mem(), "", uri);
             assert_eq!(loc.needs_atomic_put_vetting(), want, "{uri}");
@@ -752,6 +778,22 @@ mod atomic_put_tests {
             ("", None),
         ] {
             assert_eq!(verified_s3_server(server), want, "{server:?}");
+        }
+        for (endpoint, want) in [
+            (None, Some("Google Cloud Storage")),
+            (
+                Some("https://storage.googleapis.com"),
+                Some("Google Cloud Storage"),
+            ),
+            (
+                Some("https://my-bucket.storage.googleapis.com:443/"),
+                Some("Google Cloud Storage"),
+            ),
+            (Some("http://127.0.0.1:4443"), None),
+            (Some("https://storage.googleapis.com.evil.example"), None),
+            (Some("https://evilstorage.googleapis.com"), None),
+        ] {
+            assert_eq!(verified_gcs_endpoint(endpoint), want, "{endpoint:?}");
         }
     }
 }
@@ -997,7 +1039,7 @@ mod gcs_tests {
                 cfg,
             ))),
         };
-        assert!(!loc.atomic_put());
+        assert!(loc.atomic_put());
         assert!(loc.store_clock().is_some());
         assert!(loc.presigner(None).unwrap().is_ok());
         assert!(loc.presigner(Some("https://public.gcs.example")).unwrap().is_ok());
