@@ -83,6 +83,17 @@ Scenario breakdown (concurrency 16, 0 failed, all global correctness checks gree
 | `call` (`c=16`) | 16.5 inv/s · p50 858.8 ms | 42.3 inv/s · p50 364.1 ms | **171.1 inv/s** · p50 **92.2 ms** |
 | `send` (`c=16`) | 111.1 inv/s · p50 133.6 ms | 48.8 inv/s · p50 366.0 ms | **181.5 inv/s** · p50 **87.3 ms** |
 
+*Note on closed-loop client concurrency:* `load.ts` keeps at most `c` calls in flight (`throughput ≈ c / p50` until saturation), so every `c=16` row above (other than `hot`, which serializes on one exclusive key lock) and even the `c=64` Tigris sweep (`p50` flat at 306 ms) is bounded by the client loop on a single partition rather than the server's ceiling. Pushing one partition to saturation with `LOAD_CONCURRENCY=1024 LOAD_MAX_TURNS=1024 LOAD_SWEEP=16,64,128,256,512,1024` on the simulated profiles (0 failures, all checks green):
+
+| `echo` concurrency (1 partition) | Simulated S3 Standard (PUT p50 26 ms) | Simulated S3 Express (PUT p50 6 ms) |
+|---:|---:|---:|
+| 16 | 92.5 inv/s · p50 166.2 ms | 433.9 inv/s · p50 36.2 ms |
+| 64 | 350.2 inv/s · p50 172.3 ms | **1,368.8 inv/s** · p50 **47.9 ms** (p99 60.4 ms) |
+| 128 | 704.5 inv/s · p50 178.4 ms | 1,022.4 inv/s · p50 52.5 ms (p99 802 ms) |
+| 256 | **1,393.6 inv/s** · p50 **170.6 ms** (p99 380 ms) | 326.1 inv/s · p50 703.3 ms *(burst stall)* |
+| 512 | 51.1 inv/s · p50 10,002 ms *(backpressure stall)* | **2,015.4 inv/s** · p50 **210.4 ms** |
+| 1024 *(post-drain rerun)* | **1,687.9 inv/s** · p50 628.4 ms | **1,793.4 inv/s** · p50 370.2 ms |
+
 ## 2. Calls between ranges
 
 What it measures: the cost of a call whose caller and callee live in different ranges (outbox →
