@@ -371,8 +371,8 @@ async fn workflow_attach_wakes_on_completion() -> Result<()> {
 ///    `invoke_poll_floor`), wait limit 20 s.
 /// 2. `/invoke` to alpha: `Slow/go` sleeps 1.5 s then returns a result — the first turn
 ///    suspends, the request enters the wait loop in alpha's book.
-/// 3. alpha `resign`s (answers after yielding); then every owner-record PUT
-///    (`owners/`) of alpha fails — beta claims the range, alpha does not claim it back.
+/// 3. alpha marks its balancer as draining and `resign`s (answers after yielding) — beta
+///    claims the range, alpha does not claim it back.
 ///
 /// Must see: `/invoke` answers before 8 s — `202` (the leader moved to beta) or
 /// `200` —, not waiting for the 10 s grid tick; the call completes on beta; the books of
@@ -380,7 +380,6 @@ async fn workflow_attach_wakes_on_completion() -> Result<()> {
 /// waiters slept through the 10 s tick.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn waiter_wakes_and_reasks_when_its_leader_steps_down() -> Result<()> {
-    use cairn_store::testkit::{Action, OpSet, PathMatch, Rule};
     let _serial = SERIAL.lock().await;
     let sdk = FakeSdk::builder()
         .service("Slow", "go", vec![Step::Sleep(1500), Step::output("late")])
@@ -449,16 +448,17 @@ async fn waiter_wakes_and_reasks_when_its_leader_steps_down() -> Result<()> {
                     > 0,
                 "the request did not enter the wait loop"
             );
-            // 3.
+            // 3. Mark alpha draining **before** `resign` so its leadership loop cannot
+            // reclaim range 0 in the window after `resign` answers. Blocking `PUT owners/`
+            // *after* `resign` raced with that reclaim: if alpha reclaimed `owners/range-0`
+            // before the fault rule landed, the subsequent `add_wal_segment` and background
+            // release PUTs failed forever while alpha's session stayed alive, stranding the
+            // range until the 20 s `invoke_wait` deadline expired.
+            alpha.node.balancer.set_draining(true);
             let (_, h) = alpha.node.partitions.iter().next().expect("a range");
             h.resign()
                 .await
                 .map_err(|e| anyhow::anyhow!("resign: {e}"))?;
-            alpha.store.add_rule(Rule::new(
-                OpSet::PUT,
-                PathMatch::Contains("owners/".into()),
-                Action::Fail { times: None },
-            ));
             let (took, r) = call.await?;
             let (code, body) = r?;
             ensure!(
