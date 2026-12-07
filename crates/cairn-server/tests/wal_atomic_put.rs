@@ -54,17 +54,16 @@ async fn fake_endpoint(server: Option<&'static str>) -> Result<String> {
     Ok(format!("http://{addr}"))
 }
 
-/// One single-range cluster node on `bucket` (`InMemory`) with URI
-/// `s3://walbench/<name>`, endpoint `endpoint`, declaring `declared`
-/// (`--wal-atomic-put`).
-async fn start_on(
+/// One single-range cluster node on `bucket` (`InMemory`) with URI `uri`,
+/// endpoint `endpoint`, declaring `declared` (`--wal-atomic-put`).
+async fn start_on_uri(
     bucket: &common::Bucket,
     name: &str,
+    uri: &str,
     endpoint: Option<String>,
     declared: Option<bool>,
 ) -> Result<node::RunningNode, String> {
-    let loc = StoreLocation::from_store((**bucket).clone(), "", &format!("s3://walbench/{name}"))
-        .with_endpoint(endpoint);
+    let loc = StoreLocation::from_store((**bucket).clone(), "", uri).with_endpoint(endpoint);
     let stores = ObjectStores::single(loc).with_wal_atomic_put(declared);
     let mut cfg = common::test_config(NodeMode {
         partitions: 1,
@@ -76,6 +75,25 @@ async fn start_on(
         .await
         .map_err(|_| "startup hung for over 60 s".to_string())?
         .map_err(|e| e.to_string())
+}
+
+/// One single-range cluster node on `bucket` (`InMemory`) with URI
+/// `s3://walbench/<name>`, endpoint `endpoint`, declaring `declared`
+/// (`--wal-atomic-put`).
+async fn start_on(
+    bucket: &common::Bucket,
+    name: &str,
+    endpoint: Option<String>,
+    declared: Option<bool>,
+) -> Result<node::RunningNode, String> {
+    start_on_uri(
+        bucket,
+        name,
+        &format!("s3://walbench/{name}"),
+        endpoint,
+        declared,
+    )
+    .await
 }
 
 /// A startup error must point the operator at the assumption and the docs.
@@ -162,6 +180,65 @@ async fn verified_s3_stores_start_without_declaration() -> Result<()> {
         let n = start_on(&bucket, "verified", endpoint, None)
             .await
             .map_err(|e| anyhow!("{what}: {e}"))?;
+        n.shutdown().await;
+    }
+    Ok(())
+}
+
+/// **Verified GCS (`storage.googleapis.com`) starts with `atomic_put = true`
+/// without declaring; an unverified custom `GOOGLE_BASE_URL` (emulator/proxy)
+/// refuses to start until `--wal-atomic-put` is set.**
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "red until gs:// verified atomic_put"]
+async fn gcs_atomic_put_verified_on_googleapis_and_refused_on_custom_endpoint() -> Result<()> {
+    assert!(
+        cairn_store::atomic_put_by_scheme("gs://bucket/prefix"),
+        "gs:// must default to atomic_put = true once verified"
+    );
+    for (what, endpoint) in [
+        ("GCS default", None),
+        (
+            "GCS storage.googleapis.com",
+            Some("https://storage.googleapis.com".to_string()),
+        ),
+    ] {
+        let bucket = common::bucket();
+        let n = start_on_uri(&bucket, "gcs-ok", "gs://walbench/gcs-ok", endpoint, None)
+            .await
+            .map_err(|e| anyhow!("{what}: {e}"))?;
+        n.shutdown().await;
+    }
+    for (what, endpoint) in [
+        ("fake-gcs-server", "http://127.0.0.1:4443"),
+        ("evil host", "https://storage.googleapis.com.evil.example"),
+    ] {
+        match start_on_uri(
+            &common::bucket(),
+            "gcs-bad",
+            "gs://walbench/gcs-bad",
+            Some(endpoint.to_string()),
+            None,
+        )
+        .await
+        {
+            Ok(n) => {
+                n.shutdown().await;
+                return Err(anyhow!(
+                    "{what}: gs:// started on custom endpoint without --wal-atomic-put"
+                ));
+            }
+            Err(msg) => points_to_docs(&msg).map_err(|e| anyhow!("{what}: {e}"))?,
+        }
+        // Explicit declaration works on any custom GCS endpoint.
+        let n = start_on_uri(
+            &common::bucket(),
+            "gcs-decl",
+            "gs://walbench/gcs-decl",
+            Some(endpoint.to_string()),
+            Some(false),
+        )
+        .await
+        .map_err(|e| anyhow!("{what} declared false: {e}"))?;
         n.shutdown().await;
     }
     Ok(())
