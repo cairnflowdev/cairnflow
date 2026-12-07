@@ -150,8 +150,8 @@ const flag = (name: string) => {
 const OUT = flag("--out") ?? join(repoRoot, "bench", "s3-model", "results", `run-${Date.now()}.jsonl`);
 const SCENARIOS = (flag("--scenarios") ?? "tenants,workflows,dense,idle").split(",");
 
-// Local SeaweedFS when no endpoint is set — like chaos.ts.
-if (!process.env.AWS_ENDPOINT) {
+// Local SeaweedFS when measuring on `s3://` without an endpoint set — like chaos.ts.
+if (BASE.startsWith("s3://") && !process.env.AWS_ENDPOINT) {
   const cfg = JSON.parse(
     readFileSync(join(repoRoot, "scripts", "dev-store", "seaweed-s3.json"), "utf8"),
   ) as { identities: { credentials: { accessKey: string; secretKey: string }[] }[] };
@@ -444,13 +444,23 @@ function diff(a: Counts, b: Counts): Counts {
   return out;
 }
 
-/** Bytes and object count under `uri` per `aws s3 ls --summarize`. */
+/** Bytes and object count under `uri` (`aws s3 ls` for `s3://`, `gcloud storage` for `gs://`). */
 function storage(uri: string): { bytes: number; objects: number } {
-  const r = spawnSync(
-    "aws",
-    ["s3", "ls", `${uri.replace(/\/$/, "")}/`, "--recursive", "--summarize", "--endpoint-url", process.env.AWS_ENDPOINT!],
-    { encoding: "utf8", env: process.env },
-  );
+  const prefix = `${uri.replace(/\/$/, "")}/`;
+  if (uri.startsWith("gs://")) {
+    const r = spawnSync("gcloud", ["storage", "ls", "-l", `${prefix}**`], {
+      encoding: "utf8",
+      env: process.env,
+    });
+    const m = /TOTAL:\s+(\d+)\s+objects,\s+(\d+)\s+bytes/.exec(r.stdout ?? "");
+    return {
+      objects: Number(m?.[1] ?? "NaN"),
+      bytes: Number(m?.[2] ?? "NaN"),
+    };
+  }
+  const args = ["s3", "ls", prefix, "--recursive", "--summarize"];
+  if (process.env.AWS_ENDPOINT) args.push("--endpoint-url", process.env.AWS_ENDPOINT);
+  const r = spawnSync("aws", args, { encoding: "utf8", env: process.env });
   const objects = Number(/Total Objects: (\d+)/.exec(r.stdout)?.[1] ?? "NaN");
   const bytes = Number(/Total Size: (\d+)/.exec(r.stdout)?.[1] ?? "NaN");
   return { bytes, objects };
@@ -938,7 +948,8 @@ async function main() {
     console.error(`missing ${binary} — cargo build --bin cairnflow --features testkit --target-dir target/tk`);
     process.exit(2);
   }
-  console.log(`s3-cost: ${binary}\n  profile ${profile}\n  store ${BASE} (${process.env.AWS_ENDPOINT})\n  output ${OUT}`);
+  const ep = process.env.AWS_ENDPOINT ?? process.env.GOOGLE_BASE_URL ?? "default endpoint";
+  console.log(`s3-cost: ${binary}\n  profile ${profile}\n  store ${BASE} (${ep})\n  output ${OUT}`);
   const sdk = await serve({
     services: [small, dense, counter, longFlow, agent, chat],
     port: 0,
