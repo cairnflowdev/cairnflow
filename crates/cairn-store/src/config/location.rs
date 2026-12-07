@@ -29,10 +29,10 @@ pub struct StoreLocation {
     /// Store clock samples from the HTTP client's `Date` header ([`Self::store_clock`]). `None`
     /// for non-HTTP stores.
     pub(super) store_clock: Option<crate::store_clock::StoreClock>,
-    /// URL and S3 client configuration (credentials included) to build a signer of short-lived
-    /// GET URLs ([`Self::presigner`]). `None` for non-S3 stores and stores built with
-    /// [`Self::from_store`].
-    pub(super) s3: Option<Arc<(String, S3Config)>>,
+    /// URL and cloud client configuration (credentials included) to build a signer of short-lived
+    /// GET URLs ([`Self::presigner`]). `None` for non-cloud stores (`file://`, `memory://`) and
+    /// stores built with [`Self::from_store`].
+    pub(super) cloud: Option<Arc<CloudConfig>>,
 }
 
 /// The `atomic_put` capability **declared** per scheme: a PUT on this store either reads back
@@ -110,6 +110,7 @@ impl StoreLocation {
     /// | `file:///var/lib/cairnflow` | `LocalFileSystem` rooted at that directory, empty prefix |
     /// | `memory://` | `InMemory`, empty prefix — for tests |
     /// | `s3://bucket/cairnflow` | S3 bucket `bucket`, prefix `cairnflow` |
+    /// | `gs://bucket/cairnflow` | Google Cloud Storage bucket `bucket`, prefix `cairnflow` |
     ///
     /// `file://` is handled here rather than handed to `Db::resolve_object_store`: that
     /// resolver refuses every URL with a path, and a local path **is** a path. In exchange we
@@ -205,7 +206,7 @@ impl StoreLocation {
                     endpoint: None,
                     atomic_put_declared: false,
                     store_clock: None,
-                    s3: None,
+                    cloud: None,
                 })
             }
             "memory" => Ok(Self {
@@ -217,7 +218,7 @@ impl StoreLocation {
                 endpoint: None,
                 atomic_put_declared: false,
                 store_clock: None,
-                s3: None,
+                cloud: None,
             }),
             _ => {
                 let (authority, prefix) = match rest.split_once('/') {
@@ -229,17 +230,25 @@ impl StoreLocation {
                     uri: uri.to_string(),
                     reason: e,
                 };
-                let (store, endpoint, store_clock, s3) = match scheme {
+                let (store, endpoint, store_clock, cloud) = match scheme {
                     "s3" | "s3a" => {
                         let config = match prefixed {
                             None => s3_config_ambient(std::env::vars()),
                             Some((_, config)) => config?,
                         };
                         let clock = crate::store_clock::StoreClock::system();
-                        let s3 = Arc::new((url.clone(), config.clone()));
+                        let cloud = Arc::new(CloudConfig::S3(url.clone(), config.clone()));
                         let (store, endpoint) =
                             s3_store(&url, &clock, config).map_err(|e| bad(e.to_string()))?;
-                        (store, endpoint, Some(clock), Some(s3))
+                        (store, endpoint, Some(clock), Some(cloud))
+                    }
+                    "gs" => {
+                        let config = gcs_config_ambient(std::env::vars());
+                        let clock = crate::store_clock::StoreClock::system();
+                        let cloud = Arc::new(CloudConfig::Gcs(url.clone(), config.clone()));
+                        let (store, endpoint) =
+                            gcs_store(&url, &clock, config).map_err(|e| bad(e.to_string()))?;
+                        (store, endpoint, Some(clock), Some(cloud))
                     }
                     _ => (
                         Db::resolve_object_store(&url).map_err(|e| bad(e.to_string()))?,
@@ -257,7 +266,7 @@ impl StoreLocation {
                     endpoint,
                     atomic_put_declared: false,
                     store_clock,
-                    s3,
+                    cloud,
                 })
             }
         }
@@ -276,7 +285,7 @@ impl StoreLocation {
             endpoint: None,
             atomic_put_declared: false,
             store_clock: None,
-            s3: None,
+            cloud: None,
         }
     }
 
@@ -309,15 +318,16 @@ impl StoreLocation {
         self.atomic_put
     }
 
-    /// The custom S3 endpoint the client uses (`AWS_ENDPOINT`, `AWS_ENDPOINT_URL`… — read from
-    /// environment variables the same way as the client). `None` = the client's default
-    /// endpoint, i.e. AWS S3, or a non-S3 store.
+    /// The custom endpoint the client uses (`AWS_ENDPOINT`/`AWS_ENDPOINT_URL`… for S3,
+    /// `GOOGLE_BASE_URL` for GCS — read from environment variables the same way as the client).
+    /// `None` = the client's default endpoint (AWS S3 or `storage.googleapis.com`), or a
+    /// non-cloud store.
     pub fn endpoint(&self) -> Option<&str> {
         self.endpoint.as_deref()
     }
 
-    /// Store clock samples from the `Date` header: present for `s3://`/`s3a://` built with
-    /// [`Self::parse`]; `None` for other stores.
+    /// Store clock samples from the `Date` header: present for `s3://`/`s3a://`/`gs://` built
+    /// with [`Self::parse`]; `None` for other stores.
     pub fn store_clock(&self) -> Option<&crate::store_clock::StoreClock> {
         self.store_clock.as_ref()
     }
@@ -361,35 +371,55 @@ impl StoreLocation {
     }
 
     /// Signer of short-lived GET URLs for objects of this store (the `direct` read path): a
-    /// separate S3 client with the same configuration, the endpoint overridden by
+    /// separate cloud client with the same configuration, the endpoint overridden by
     /// `public_endpoint` if given (the endpoint the customer's app sees). Signing is a local
-    /// computation — this client sends no request when signing with static credentials. `None`
-    /// = not an S3 store.
+    /// computation with static credentials (S3 keys or a GCS service-account key); on GCE VMs
+    /// without a key file, `object_store` signs via IAM `signBlob`. `None` = not an S3 or GCS
+    /// store.
     pub fn presigner(
         &self,
         public_endpoint: Option<&str>,
     ) -> Option<Result<Arc<dyn slatedb::object_store::signer::Signer>>> {
-        use slatedb::object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey};
-        let (url, config) = &**self.s3.as_ref()?;
-        let mut b = config
-            .iter()
-            .cloned()
-            .fold(AmazonS3Builder::new().with_url(url), |b, (k, v)| {
-                b.with_config(k, v)
-            });
-        if let Some(e) = public_endpoint {
-            b = b
-                .with_config(AmazonS3ConfigKey::Endpoint, e)
-                .with_config(AmazonS3ConfigKey::S3Endpoint, e);
+        let bad = |e: slatedb::object_store::Error| StoreError::BadStoreUri {
+            uri: self.uri.clone(),
+            reason: e.to_string(),
+        };
+        match &**self.cloud.as_ref()? {
+            CloudConfig::S3(url, config) => {
+                use slatedb::object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey};
+                let mut b = config
+                    .iter()
+                    .cloned()
+                    .fold(AmazonS3Builder::new().with_url(url), |b, (k, v)| {
+                        b.with_config(k, v)
+                    });
+                if let Some(e) = public_endpoint {
+                    b = b
+                        .with_config(AmazonS3ConfigKey::Endpoint, e)
+                        .with_config(AmazonS3ConfigKey::S3Endpoint, e);
+                }
+                Some(
+                    b.build()
+                        .map(|s| Arc::new(s) as Arc<dyn slatedb::object_store::signer::Signer>)
+                        .map_err(bad),
+                )
+            }
+            CloudConfig::Gcs(url, config) => {
+                use slatedb::object_store::gcp::{GoogleCloudStorageBuilder, GoogleConfigKey};
+                let mut b = config.iter().cloned().fold(
+                    GoogleCloudStorageBuilder::new().with_url(url),
+                    |b, (k, v)| b.with_config(k, v),
+                );
+                if let Some(e) = public_endpoint {
+                    b = b.with_config(GoogleConfigKey::BaseUrl, e);
+                }
+                Some(
+                    b.build()
+                        .map(|s| Arc::new(s) as Arc<dyn slatedb::object_store::signer::Signer>)
+                        .map_err(bad),
+                )
+            }
         }
-        Some(
-            b.build()
-                .map(|s| Arc::new(s) as Arc<dyn slatedb::object_store::signer::Signer>)
-                .map_err(|e| StoreError::BadStoreUri {
-                    uri: self.uri.clone(),
-                    reason: e.to_string(),
-                }),
-        )
     }
 
     pub fn store(&self) -> &Arc<dyn ObjectStore> {
@@ -454,9 +484,27 @@ pub fn s3_client_retry() -> slatedb::object_store::RetryConfig {
 /// S3 client configuration: (object_store key, value) pairs.
 type S3Config = Vec<(slatedb::object_store::aws::AmazonS3ConfigKey, String)>;
 
+/// GCS client configuration: (object_store key, value) pairs.
+type GcsConfig = Vec<(slatedb::object_store::gcp::GoogleConfigKey, String)>;
+
+/// URL and configuration kept on [`StoreLocation`] to build presigned GET URL signers.
+pub(super) enum CloudConfig {
+    S3(String, S3Config),
+    Gcs(String, GcsConfig),
+}
+
 /// The default configuration (old behaviour): every environment variable whose lowercase name is
 /// an object_store key — exactly `parse_url_opts` of `Db::resolve_object_store`.
 fn s3_config_ambient(vars: impl IntoIterator<Item = (String, String)>) -> S3Config {
+    vars.into_iter()
+        .filter_map(|(key, value)| Some((key.to_ascii_lowercase().parse().ok()?, value)))
+        .collect()
+}
+
+/// Ambient GCS configuration: every environment variable whose lowercase name is a
+/// `GoogleConfigKey` (`GOOGLE_APPLICATION_CREDENTIALS`, `GOOGLE_SERVICE_ACCOUNT`,
+/// `GOOGLE_SERVICE_ACCOUNT_KEY`, `GOOGLE_BASE_URL`, …) — matching `parse_url_opts`.
+fn gcs_config_ambient(vars: impl IntoIterator<Item = (String, String)>) -> GcsConfig {
     vars.into_iter()
         .filter_map(|(key, value)| Some((key.to_ascii_lowercase().parse().ok()?, value)))
         .collect()
@@ -553,6 +601,32 @@ fn s3_store(
     let endpoint = builder
         .get_config_value(&AmazonS3ConfigKey::S3Endpoint)
         .or_else(|| builder.get_config_value(&AmazonS3ConfigKey::Endpoint));
+    Ok((
+        Arc::new(
+            builder
+                .with_retry(s3_client_retry())
+                .with_http_connector(crate::store_clock::DateConnector::new(clock.clone()))
+                .build()?,
+        ),
+        endpoint,
+    ))
+}
+
+/// Builds the Google Cloud Storage client for `gs://bucket`, attaching cairn's bounded retry
+/// rules ([`s3_client_retry`]) and [`crate::store_clock::DateConnector`] so every response's
+/// `Date` header feeds `clock`. Returns the custom base URL (`GOOGLE_BASE_URL`) if configured;
+/// `None` means the default `https://storage.googleapis.com`.
+fn gcs_store(
+    url: &str,
+    clock: &crate::store_clock::StoreClock,
+    config: GcsConfig,
+) -> std::result::Result<(Arc<dyn ObjectStore>, Option<String>), slatedb::object_store::Error> {
+    use slatedb::object_store::gcp::{GoogleCloudStorageBuilder, GoogleConfigKey};
+    let builder = config.into_iter().fold(
+        GoogleCloudStorageBuilder::new().with_url(url),
+        |b, (k, v)| b.with_config(k, v),
+    );
+    let endpoint = builder.get_config_value(&GoogleConfigKey::BaseUrl);
     Ok((
         Arc::new(
             builder
@@ -842,5 +916,90 @@ mod env_prefix_tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("CAIRN_BACKUP_AWS_ACCESS_KEY_ID"), "{e}");
+    }
+}
+
+#[cfg(test)]
+mod gcs_tests {
+    use {super::*, slatedb::object_store::gcp::GoogleConfigKey as K};
+
+    const FAKE_SA_JSON: &str = r#"{"client_email":"bench@example.iam.gserviceaccount.com","private_key":"unused","private_key_id":"kid","disable_oauth":true}"#;
+
+    fn vars(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    /// Ambient GCS config reads `GOOGLE_*` / `GoogleConfigKey` env vars and ignores unrelated
+    /// variables (including `AWS_*`).
+    #[test]
+    fn gcs_ambient_config_reads_google_keys_only() {
+        let cfg = gcs_config_ambient(vars(&[
+            ("GOOGLE_SERVICE_ACCOUNT_KEY", FAKE_SA_JSON),
+            ("GOOGLE_BASE_URL", "http://127.0.0.1:4443"),
+            ("GOOGLE_ALLOW_HTTP", "true"),
+            ("AWS_ACCESS_KEY_ID", "ignored"),
+            ("PATH", "/usr/bin"),
+        ]));
+        assert!(cfg.iter().any(|(k, _)| *k == K::ServiceAccountKey));
+        assert!(cfg
+            .iter()
+            .any(|(k, v)| *k == K::BaseUrl && v == "http://127.0.0.1:4443"));
+        assert_eq!(cfg.len(), 3, "{cfg:?}");
+    }
+
+    /// `gcs_store` builds a `GoogleCloudStorage` client carrying cairn's bounded retry timeout,
+    /// extracts `GOOGLE_BASE_URL` as custom endpoint (`None` when using the default
+    /// `storage.googleapis.com`), and attaches a `StoreClock`.
+    #[test]
+    fn gcs_store_carries_retry_budget_endpoint_and_clock() {
+        let clock = crate::store_clock::StoreClock::system();
+        let cfg = gcs_config_ambient(vars(&[
+            ("GOOGLE_SERVICE_ACCOUNT_KEY", FAKE_SA_JSON),
+            ("GOOGLE_BASE_URL", "http://127.0.0.1:4443"),
+            ("GOOGLE_ALLOW_HTTP", "true"),
+        ]));
+        let (store, endpoint) = gcs_store("gs://my-gcs-bucket", &clock, cfg.clone()).unwrap();
+        assert_eq!(endpoint.as_deref(), Some("http://127.0.0.1:4443"));
+        let dbg = format!("{store:?}");
+        let want = format!("retry_timeout: {:?}", S3_CLIENT_RETRY_TIMEOUT);
+        assert!(dbg.contains(&want), "missing `{want}` in {dbg}");
+        assert!(dbg.contains("my-gcs-bucket"), "{dbg}");
+
+        let default_cfg = gcs_config_ambient(vars(&[("GOOGLE_SERVICE_ACCOUNT_KEY", FAKE_SA_JSON)]));
+        let (_, default_ep) = gcs_store("gs://my-gcs-bucket", &clock, default_cfg).unwrap();
+        assert_eq!(default_ep, None);
+    }
+
+    /// `StoreLocation::presigner` works on `gs://` and honours a `public_endpoint` override.
+    #[test]
+    fn gcs_presigner_builds_with_and_without_public_endpoint() {
+        let clock = crate::store_clock::StoreClock::system();
+        let cfg = gcs_config_ambient(vars(&[
+            ("GOOGLE_SERVICE_ACCOUNT_KEY", FAKE_SA_JSON),
+            ("GOOGLE_BASE_URL", "http://10.0.0.5:4443"),
+            ("GOOGLE_ALLOW_HTTP", "true"),
+        ]));
+        let (store, endpoint) = gcs_store("gs://my-gcs-bucket", &clock, cfg.clone()).unwrap();
+        let loc = StoreLocation {
+            store,
+            prefix: Path::from("prod"),
+            uri: "gs://my-gcs-bucket/prod".into(),
+            local_dir: None,
+            atomic_put: atomic_put_by_scheme("gs://my-gcs-bucket/prod"),
+            endpoint,
+            atomic_put_declared: false,
+            store_clock: Some(clock),
+            cloud: Some(Arc::new(CloudConfig::Gcs(
+                "gs://my-gcs-bucket".into(),
+                cfg,
+            ))),
+        };
+        assert!(!loc.atomic_put());
+        assert!(loc.store_clock().is_some());
+        assert!(loc.presigner(None).unwrap().is_ok());
+        assert!(loc.presigner(Some("https://public.gcs.example")).unwrap().is_ok());
     }
 }

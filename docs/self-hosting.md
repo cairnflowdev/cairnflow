@@ -58,10 +58,11 @@ target/release/cairnflow --data-dir /var/lib/cairnflow --port 8080
 | `file:///some/path` | A local directory (created if missing) |
 | `memory://` | The process's RAM — tests only |
 | `s3://bucket/prefix` | An S3 or S3-compatible bucket; `prefix` is optional, several clusters can share a bucket under different prefixes |
+| `gs://bucket/prefix` | A Google Cloud Storage bucket (native XML API + `x-goog-if-generation-match` CAS); `prefix` is optional |
 
-Of the cloud stores only `s3://` is supported (the SlateDB fork turns on `object_store`'s `aws`
-feature, not GCS/Azure). `--wal-store URI` moves the WAL tier to another store (D7); the prefix
-follows `--main-store`.
+Of the cloud stores `s3://` and `gs://` are supported (the SlateDB fork enables `object_store`'s
+`aws` and `gcp` features; Azure is not enabled). `--wal-store URI` moves the WAL tier to another
+store (D7); the prefix follows `--main-store`.
 
 ### Configuring S3 through environment variables
 
@@ -93,6 +94,26 @@ builds the backup store's client **only** from the variables `P` + `AWS_*`
 does not read bare `AWS_*`, and the plain-alias trap above does not apply. The access key and secret
 are required; an unknown `P…AWS_<X>` variable is an error. See the
 [backup runbook](./runbooks/restore-from-backup.md).
+
+### Configuring Google Cloud Storage (`gs://`)
+
+Like S3, `gs://` has no credential flags — `object_store::gcp` reads environment variables matching
+`GoogleConfigKey` (lower-cased) and falls back to Application Default Credentials (ADC):
+
+- **On a GCE VM / GKE Workload Identity:** no environment variables needed; the client obtains
+  short-lived OAuth tokens from the instance metadata server automatically. Grant the VM's service
+  account `roles/storage.objectAdmin` on the bucket (and `roles/iam.serviceAccountTokenCreator` on
+  itself if you use `--value-read-path direct` without a static key file).
+- **With a service-account JSON key file:** set `GOOGLE_APPLICATION_CREDENTIALS=/path/to/key.json`
+  (or `GOOGLE_SERVICE_ACCOUNT=/path/to/key.json`, or inline JSON in `GOOGLE_SERVICE_ACCOUNT_KEY`).
+- **Custom endpoint (emulator/proxy):** set `GOOGLE_BASE_URL=http://…` (and `GOOGLE_ALLOW_HTTP=true`
+  for plain HTTP).
+
+`gs://` uses GCS's native `x-goog-if-generation-match` precondition for both `PutMode::Create` (`0`)
+and `PutMode::Update` (the previous `x-goog-generation`), and `If-None-Match` on etags for
+conditional GETs. Until `s3_store_contract` (`S3-2`) is recorded against GCS, `gs://` defaults to
+`atomic_put = false` (safe on every store); pass `--wal-atomic-put true` only after running
+`s3_store_contract::s3_2_kill_mid_put_leaves_whole_or_nothing` on your GCS bucket.
 
 ### Required capabilities — three checks at startup
 
@@ -140,6 +161,7 @@ On S3, `object_store` uses etag-based `If-None-Match`/`If-Match` by default
 | Garage v1.0.1 | ✗ | — | — | Accepts a second conditional PUT and overwrites |
 | AWS S3 | not run here | not run here | ✓ by endpoint (documented by S3: never adds a partial object; `s3_2_…` not run on real S3) | S3 has had conditional writes since 2024; the checks will tell the truth at startup. AWS price/latency numbers: not measured yet |
 | Tigris | ✓ | ✓ | ✓ by endpoint (S3-2 measured on single-region `iad`: 0 torn) | **Only single-region buckets** (`iad`, …) or multi-region ones (`usa`/`eur`). A bucket created without a region is Global (Dual-region too): strongly consistent only within one region, eventually consistent across regions — a lease CAS reaching another region may be judged against an old version. Create: `aws s3api create-bucket --bucket B --create-bucket-configuration '{"LocationConstraint":"iad"}'`; check: `aws s3api get-bucket-location --bucket B` (Global answers `global`). The region cannot change after creation. Full `s3_store_contract` (`S3-1`–`S3-5`, including 12 single-PUT and 12 multipart `kill -9` mid-PUT runs on 32 MiB objects) passed on single-region `iad` with 0 mismatches and 0 torn objects |
+| Google Cloud Storage (`gs://`) | not run here | not run here | default `false` (safe; `--wal-atomic-put true` after S3-2) | Native GCS XML API (`x-goog-if-generation-match` CAS + ADC / GCE metadata auth). Use a **single-region** bucket co-located with your VMs for lowest latency and predictable strong consistency; run `s3_store_contract` (`S3-1`–`S3-5`) before setting `--wal-atomic-put true` |
 
 Any other store: checks 1–2 measure real behaviour — just run it, the checks will tell. Check 3
 cannot be measured at startup (torn objects only show when a client dies mid-PUT), so it **is** an

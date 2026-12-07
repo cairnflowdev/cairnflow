@@ -104,7 +104,7 @@ impl ValueUrls {
                 Some(Ok(signer)) => Ok(Self::direct(signer, values(), ttl)),
                 Some(Err(e)) => Err(format!("--value-read-path direct: {e}")),
                 None => Err(format!(
-                    "--value-read-path direct needs an s3:// main store, not {}",
+                    "--value-read-path direct needs an s3:// or gs:// main store, not {}",
                     main.uri()
                 )),
             }
@@ -584,5 +584,33 @@ mod tests {
             .unwrap()
             .presigner(None)
             .is_none());
+    }
+
+    #[test]
+    fn value_urls_supports_direct_on_gcs() {
+        let secret = crate::auth::ClusterSecret::random();
+        let gcs = cairn_store::StoreLocation::parse("gs://bucket/pre").unwrap();
+        let cfg = ValueConfig {
+            read_path: ReadPath::Direct,
+            ttl: None,
+            public_endpoint: None,
+            public_url: None,
+            prefer_direct: false,
+        };
+        assert_eq!(
+            ValueUrls::build(&cfg, &gcs, &secret, "http://127.0.0.1:1")
+                .map(|u| u.name()),
+            Ok("direct")
+        );
+        let auto_saas = ValueConfig {
+            read_path: ReadPath::Auto,
+            prefer_direct: true,
+            ..cfg
+        };
+        assert_eq!(
+            ValueUrls::build(&auto_saas, &gcs, &secret, "http://0.0.0.0:1")
+                .map(|u| u.name()),
+            Ok("direct")
+        );
     }
 }

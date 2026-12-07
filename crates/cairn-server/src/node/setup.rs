@@ -284,18 +284,18 @@ pub(super) async fn migrate_cluster(
     Ok(())
 }
 
-/// The read client for the new-bucket creator's G18 probe: `s3://` only, and it is
-/// **the node's own client** — no second client built from the URI as `cairn-ctl` does:
-/// the node's store may be wrapped (an S3 emulation profile, failpoints) or injected
-/// (tests), and a client rebuilt from the URI would then point elsewhere. What the probe
-/// must catch — a caching proxy or a weakly consistent store in front of the bucket —
-/// sits between every client and the bucket, so the same client still sees the stale
-/// `304`. `memory://` and `file://` are in-process stores (G18 pinned in
-/// `library_contracts.rs`) — not probed.
+/// The read client for the new-bucket creator's G18 probe: cloud stores (`s3://`, `s3a://`,
+/// `gs://`) only, and it is **the node's own client** — no second client built from the URI as
+/// `cairn-ctl` does: the node's store may be wrapped (an S3 emulation profile, failpoints) or
+/// injected (tests), and a client rebuilt from the URI would then point elsewhere. What the
+/// probe must catch — a caching proxy or a weakly consistent store in front of the bucket —
+/// sits between every client and the bucket, so the same client still sees the stale `304`.
+/// `memory://` and `file://` are in-process stores (G18 pinned in `library_contracts.rs`) —
+/// not probed.
 fn probe_reader(stores: &ObjectStores) -> Option<Arc<dyn slatedb::object_store::ObjectStore>> {
     let main = stores.main();
-    main.uri()
-        .starts_with("s3://")
+    let uri = main.uri();
+    (uri.starts_with("s3://") || uri.starts_with("s3a://") || uri.starts_with("gs://"))
         .then(|| Arc::clone(main.store()))
 }
 

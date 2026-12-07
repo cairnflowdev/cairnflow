@@ -1855,13 +1855,13 @@ fn print_help() {
          LARGE VALUES (wire v6 SDKs): --value-read-path auto|direct|proxy|inline\n\
          (default auto). Segmented state values go to the SDK as references plus a\n\
          short-lived URL; the SDK fetches the bytes itself. direct: a presigned GET of\n\
-         the s3:// main store (--value-public-endpoint: the store endpoint the app\n\
-         sees). proxy: <--value-public-url>/values/v1/<token>, served by any node of\n\
-         the cluster (default: the bound ingress address when it is not 0.0.0.0).\n\
-         inline: the node assembles values as for older SDKs. auto: direct with\n\
-         --value-public-endpoint (or under --profile saas) on s3://, else proxy with\n\
-         --value-public-url, else inline. --value-presign-ttl-s N (default 60, max\n\
-         3600) bounds every URL.\n\
+         the s3:// or gs:// main store (--value-public-endpoint: the store endpoint\n\
+         the app sees). proxy: <--value-public-url>/values/v1/<token>, served by any\n\
+         node of the cluster (default: the bound ingress address when it is not\n\
+         0.0.0.0). inline: the node assembles values as for older SDKs. auto: direct\n\
+         with --value-public-endpoint (or under --profile saas) on s3:// or gs://,\n\
+         else proxy with --value-public-url, else inline. --value-presign-ttl-s N\n\
+         (default 60, max 3600) bounds every URL.\n\
          \n\
          TRANSPORT MODE: --deploy-transport declared|auto\n\
          (default declared: the mode the SDK declares). auto: when the SDK declares\n\
@@ -1920,7 +1920,7 @@ fn print_help() {
          node), or — when unset — the auth/cluster-secret object in the bucket, created\n\
          by the first node.\n\
          \n\
-         URI: file:///some/path · memory:// · s3://bucket/prefix\n\
+         URI: file:///some/path · memory:// · s3://bucket/prefix · gs://bucket/prefix\n\
          --wal-store moves the WAL tier to another store (proposal D7). The prefix\n\
          follows --main-store: SlateDB puts the WAL at <root>/wal/ on the WAL store.\n\
          \n\

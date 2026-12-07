@@ -1274,6 +1274,24 @@ fn s3_client_carries_cairn_retry_budget() {
     );
 }
 
+/// The GCS client cairn builds from `gs://…` must carry the same bounded retry cap and
+/// attach a `StoreClock` (`Date` header sampling), without failing offline when no ADC file
+/// is configured.
+#[test]
+fn gcs_client_carries_cairn_retry_budget() {
+    let loc =
+        cairn_store::StoreLocation::parse("gs://cairn-retry-test/prefix").expect("build GCS client");
+    assert_eq!(loc.prefix().as_ref(), "prefix");
+    assert!(loc.store_clock().is_some());
+    assert!(loc.presigner(None).is_some());
+    let dbg = format!("{:?}", loc.store());
+    let want = format!("retry_timeout: {:?}", cairn_store::S3_CLIENT_RETRY_TIMEOUT);
+    assert!(
+        dbg.contains(&want),
+        "`{want}` missing from the GCS client configuration: {dbg}"
+    );
+}
+
 /// SlateDB's `Admin` operations (reading manifests, listing checkpoints…) retry
 /// object-store errors **forever** in production
 /// (`object_store_max_retries: None`). The background loops calling them —
