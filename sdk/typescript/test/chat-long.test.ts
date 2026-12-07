@@ -39,7 +39,11 @@ import { type Context, service } from "../src/index.ts";
 const here = fileURLToPath(new URL(".", import.meta.url));
 const binary = process.env.CAIRNFLOW_BINARY ?? join(here, "..", "..", "..", "target", "debug", "cairnflow");
 const ON = process.env.CAIRNFLOW_CHAT_LONG === "1";
-const S3_URI = process.env.CAIRNFLOW_CHAT_LONG_S3_URI;
+const STORE_URI = process.env.CAIRNFLOW_CHAT_LONG_STORE_URI ?? process.env.CAIRNFLOW_CHAT_LONG_S3_URI;
+const PUBLIC_ENDPOINT =
+  process.env.CAIRNFLOW_CHAT_LONG_PUBLIC_ENDPOINT ??
+  (STORE_URI?.startsWith("s3://") ? process.env.AWS_ENDPOINT : undefined);
+const EXTRA_ARGS = (process.env.CAIRNFLOW_CHAT_LONG_EXTRA_ARGS ?? "").split(/\s+/).filter(Boolean);
 const TURNS = Number(process.env.CAIRNFLOW_CHAT_LONG_TURNS ?? "200");
 /** Characters per message: 200 messages ⇒ a JSON history of ≈ 8.02 MiB (> 8 MiB). */
 const TEXT = Number(process.env.CAIRNFLOW_CHAT_LONG_TEXT ?? "42000");
@@ -248,19 +252,19 @@ test(
       ? "CAIRNFLOW_CHAT_LONG=1 to run"
       : !existsSync(binary)
         ? "cairnflow binary not built"
-        : S3_URI === undefined || process.env.AWS_ENDPOINT === undefined
-          ? "direct needs CAIRNFLOW_CHAT_LONG_S3_URI and AWS_ENDPOINT (scripts/chat-long.sh)"
+        : STORE_URI === undefined || (STORE_URI.startsWith("s3://") && PUBLIC_ENDPOINT === undefined)
+          ? "direct needs CAIRNFLOW_CHAT_LONG_STORE_URI (or CAIRNFLOW_CHAT_LONG_S3_URI + AWS_ENDPOINT; see scripts/chat-long.sh)"
           : false,
     timeout: 1_800_000,
   },
   async () => {
     await run("direct", [
       "--main-store",
-      S3_URI!,
+      STORE_URI!,
       "--value-read-path",
       "direct",
-      "--value-public-endpoint",
-      process.env.AWS_ENDPOINT!,
+      ...(PUBLIC_ENDPOINT ? ["--value-public-endpoint", PUBLIC_ENDPOINT] : []),
+      ...EXTRA_ARGS,
     ]);
   },
 );

@@ -63,7 +63,7 @@ const flag = (name: string) => {
 const OUT = flag("--out") ?? join(repoRoot, "bench", "s3-model", "results", `sse-${Date.now()}.jsonl`);
 const PHASES = (flag("--phases") ?? "latency,fanout").split(",");
 
-if (!process.env.AWS_ENDPOINT) {
+if (STORE.startsWith("s3://") && !process.env.AWS_ENDPOINT) {
   const cfg = JSON.parse(
     readFileSync(join(repoRoot, "scripts", "dev-store", "seaweed-s3.json"), "utf8"),
   ) as { identities: { credentials: { accessKey: string; secretKey: string }[] }[] };
