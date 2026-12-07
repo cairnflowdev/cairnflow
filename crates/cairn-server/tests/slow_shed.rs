@@ -377,21 +377,25 @@ async fn idle_delegated_peers_publish_no_stale_p99() -> Result<()> {
             }
             tokio::time::sleep(fast_slow().round / 2).await;
         }
-        tokio::time::sleep(fast_slow().round * 3).await;
-        let health = nodes[c].node.session.membership().peer_health();
-        for (i, n) in nodes.iter().enumerate() {
-            if i == c {
-                continue;
+        // Wait for idle rounds (bounded so a late background query-index or rebalance WAL
+        // write right after the invocations does not cause a single-shot false negative).
+        let t0 = std::time::Instant::now();
+        loop {
+            let health = nodes[c].node.session.membership().peer_health();
+            let all_clear = nodes.iter().enumerate().all(|(i, n)| {
+                i == c
+                    || health
+                        .get(&n.node.node_id)
+                        .is_some_and(|h| h.p99_put_ms.is_none())
+            });
+            if all_clear && t0.elapsed() >= fast_slow().round * 2 {
+                break;
             }
-            let h = health
-                .get(&n.node.node_id)
-                .ok_or_else(|| anyhow!("coordinator does not see {}", n.node.node_id))?;
             anyhow::ensure!(
-                h.p99_put_ms.is_none(),
-                "idle delegated node {} still publishes p99 {:?} (stale)",
-                n.node.node_id,
-                h.p99_put_ms
+                t0.elapsed() < fast_slow().round * 8,
+                "idle delegated peers still publish stale p99: {health:?}"
             );
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
         Ok(())
     }
@@ -410,7 +414,6 @@ async fn idle_delegated_peers_publish_no_stale_p99() -> Result<()> {
 /// `Membership::peer_health()` (used by `slow.rs`, `balance.rs`, `clock_rate.rs`)
 /// must reflect the heartbeat's health rather than the stale bucket record.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "red until coordinator updates tracker health from heartbeats"]
 async fn coordinator_peer_health_tracks_delegated_heartbeat_health() -> Result<()> {
     let bucket = common::bucket();
     {

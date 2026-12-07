@@ -454,6 +454,22 @@ impl Control {
             let ttl = self.0.ttl;
             beats.retain(|_, (at, _)| at.elapsed() < ttl * IDLE_FENCE_TTLS);
         }
+        // Keep the coordinator's own tracker health in sync with delegated heartbeats:
+        // the coordinator does not listen to `view`, so its `Membership::peer_health()`
+        // reads `tracker` directly (for `slow.rs`, `balance.rs`, `clock_rate.rs`).
+        for (p, id) in batch.iter().zip(&ids) {
+            if let Some(id) = id {
+                tracker.heard_health(
+                    id,
+                    now,
+                    cairn_store::health::Published {
+                        slow: p.hb.slow,
+                        p99_put_ms: p.hb.p99_put_ms,
+                        draining: p.hb.draining,
+                    },
+                );
+            }
+        }
         let gate = self.gate(&batch).await;
         let view = self.view();
         self.check_owners(&view);
