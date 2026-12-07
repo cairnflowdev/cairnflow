@@ -2374,12 +2374,14 @@ impl Ctl {
     }
 
     /// A second client pointing at the same bucket for the G18 probe (read-after-write
-    /// from another client): an S3 store rebuilt from the URI — its own connection pool;
-    /// other stores (`memory://`, `file://`, test stores) use themselves.
+    /// from another client): a cloud store (`s3://`, `s3a://`, `gs://`) rebuilt from the URI —
+    /// its own connection pool; other stores (`memory://`, `file://`, test stores) use
+    /// themselves.
     fn second_client(&self) -> std::sync::Arc<dyn slatedb::object_store::ObjectStore> {
         let main = self.stores.main();
-        if main.uri().starts_with("s3://") {
-            match cairn_store::StoreLocation::parse(main.uri()) {
+        let uri = main.uri();
+        if uri.starts_with("s3://") || uri.starts_with("s3a://") || uri.starts_with("gs://") {
+            match cairn_store::StoreLocation::parse(uri) {
                 Ok(loc) => return std::sync::Arc::clone(loc.store()),
                 Err(e) => {
                     tracing::warn!(error = %e, "cannot build a second client — the read test uses \
