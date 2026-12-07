@@ -19,8 +19,14 @@ pub(super) struct Seen {
     address: Option<String>,
     ingress: Option<String>,
     owns: BTreeMap<u32, u64>,
-    /// What the session publishes about the node's health.
+    /// What the session publishes about the node's health (from the bucket record).
     health: crate::health::Published,
+    /// Health reported by the coordinator's latest heartbeat (`(received_at, health)`).
+    /// A delegated node stops writing its bucket record while idle, so its bucket `health`
+    /// stays frozen at the last write while its heartbeats carry the current round's
+    /// `slow`, `p99_put_ms`, and `draining`. Cleared when a newer bucket record is read
+    /// (`rec.beat > s.best_beat`), and ignored once older than `ttl`.
+    heard_health: Option<(Instant, crate::health::Published)>,
     /// Number of `expired` CASes (or challenge CASes) lost while the beat did not increase.
     expire_failures: u32,
     terminal_since: Option<Instant>,
@@ -68,6 +74,7 @@ impl Seen {
             ingress: None,
             owns: BTreeMap::new(),
             health: Default::default(),
+            heard_health: None,
             expire_failures: 0,
             terminal_since: None,
             observed_at: None,
@@ -88,6 +95,17 @@ impl Seen {
     /// alone.
     fn alive(&self) -> bool {
         self.state == SessionState::Live
+    }
+
+    /// The health to expose for this session: the coordinator's latest fresh heartbeat
+    /// (`< ttl`, matching `control::BEAT_FRESH_TTLS`), falling back to the bucket record.
+    fn effective_health(&self, ttl: Duration) -> crate::health::Published {
+        if let Some((at, h)) = self.heard_health {
+            if at.elapsed() < ttl {
+                return h;
+            }
+        }
+        self.health
     }
 }
 
@@ -782,10 +800,11 @@ impl SessionTracker {
             if !s.alive() || Some(&s.node) == me.as_ref() {
                 continue;
             }
+            let h = s.effective_health(self.0.ttl);
             let e = out.entry(s.node.clone()).or_default();
-            e.slow = e.slow.max(s.health.slow);
-            e.p99_put_ms = e.p99_put_ms.max(s.health.p99_put_ms);
-            e.draining |= s.health.draining;
+            e.slow = e.slow.max(h.slow);
+            e.p99_put_ms = e.p99_put_ms.max(h.p99_put_ms);
+            e.draining |= h.draining;
         }
         out
     }
@@ -881,6 +900,26 @@ impl SessionTracker {
                 s.heard = Some(at);
                 s.heard_beat = Some(beat);
             }
+        }
+    }
+
+    /// At the coordinator: records the peer's live health (`slow`, `p99_put_ms`, `draining`)
+    /// carried by a heartbeat received at `at`. A delegated peer stops writing its bucket
+    /// record while idle, so without this the coordinator's own [`Self::peer_health`] would
+    /// keep whatever health happened to be on the bucket record at the last write.
+    pub fn heard_health(&self, id: &SessionId, at: Instant, health: crate::health::Published) {
+        self.adopt(id);
+        let mut changed = false;
+        if let Some(s) = self.0.table.lock().expect("mutex").get_mut(id) {
+            if !s.state.is_terminal() && s.heard_health.as_ref().is_none_or(|(prev, _)| *prev <= at)
+            {
+                let prev_draining = s.effective_health(self.0.ttl).draining;
+                s.heard_health = Some((at, health));
+                changed = prev_draining != health.draining;
+            }
+        }
+        if changed {
+            self.0.changed.send_modify(|g| *g += 1);
         }
     }
 
@@ -1230,22 +1269,27 @@ impl SessionTracker {
             s.observed_at = Some(received);
             match &decoded {
                 Ok(rec) => {
-                    if s.address != rec.address
-                        || s.ingress != rec.ingress
-                        || s.owns != rec.owns
-                        || s.health.draining != rec.draining
-                    {
+                    let prev_draining = s.effective_health(t.ttl).draining;
+                    if s.address != rec.address || s.ingress != rec.ingress || s.owns != rec.owns {
                         s.address = rec.address.clone();
                         s.ingress = rec.ingress.clone();
                         s.owns = rec.owns.clone();
                         changed = true;
                     }
-                    // Score and p99 change every round: update without waking anyone.
+                    // Score and p99 change every round: update without waking anyone. A newer
+                    // bucket beat supersedes any earlier heartbeat health; re-reading the same
+                    // delegated beat preserves the fresher heartbeat health.
                     s.health = crate::health::Published {
                         slow: rec.slow,
                         p99_put_ms: rec.p99_put_ms,
                         draining: rec.draining,
                     };
+                    if rec.beat > s.best_beat {
+                        s.heard_health = None;
+                    }
+                    if s.effective_health(t.ttl).draining != prev_draining {
+                        changed = true;
+                    }
                     // A new version of the record: the beat increased (the owner wrote), or —
                     // for a `solo` record — the `challenged` line or the mode changed
                     // while the beat did not increase (a challenger, or an overwrite). The
