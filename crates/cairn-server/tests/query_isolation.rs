@@ -345,15 +345,17 @@ fn workers(parent: u32) -> Vec<u32> {
                 let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
                     return false;
                 };
-                // `pid (comm) state ppid …` — comm may contain spaces.
+                // `pid (comm) state ppid …` — comm may contain spaces. Skip zombies/dead
+                // children waiting to be reaped so they are not counted as live warm workers.
                 let Some((head, tail)) = stat.rsplit_once(") ") else {
                     return false;
                 };
-                let ppid = tail
-                    .split_whitespace()
-                    .nth(1)
-                    .and_then(|p| p.parse::<u32>().ok());
-                ppid == Some(parent) && head.contains("(cairn-query-wor")
+                let mut fields = tail.split_whitespace();
+                let state = fields.next();
+                let ppid = fields.next().and_then(|p| p.parse::<u32>().ok());
+                !matches!(state, Some("Z" | "X" | "x"))
+                    && ppid == Some(parent)
+                    && head.contains("(cairn-query-wor")
             })
             .collect()
     }
@@ -422,10 +424,13 @@ async fn worker_death_is_reported_and_replaced() -> Result<()> {
     );
     healthy(&http, &url).await?;
     let t0 = Instant::now();
-    while workers(pid).len() < 4 && t0.elapsed() < Duration::from_secs(10) {
+    let idle = loop {
+        let ws = workers(pid);
+        if ws.len() == 4 || t0.elapsed() >= Duration::from_secs(10) {
+            break ws;
+        }
         tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    let idle = workers(pid);
+    };
     ensure!(idle.len() == 4, "warm pool: {idle:?}");
     let rss_each: Vec<u64> = idle
         .iter()
@@ -482,10 +487,14 @@ async fn worker_death_is_reported_and_replaced() -> Result<()> {
 
     // 5. The warm pool recovers.
     let t0 = Instant::now();
-    while workers(pid).len() != 4 && t0.elapsed() < Duration::from_secs(10) {
+    let after = loop {
+        let ws = workers(pid);
+        if ws.len() == 4 || t0.elapsed() >= Duration::from_secs(10) {
+            break ws;
+        }
         tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    ensure!(workers(pid).len() == 4, "pool after: {:?}", workers(pid));
+    };
+    ensure!(after.len() == 4, "pool after: {after:?}");
     let metrics = http
         .get(format!("{url}/metrics"))
         .bearer_auth(ADMIN_KEY)
