@@ -666,10 +666,14 @@ async fn ui_question_9() -> Result<()> {
             acme,
             "SELECT s.deployment_id, sum(h.completed) FROM sys_handler_stats h \
              JOIN sys_service s ON s.name = h.service GROUP BY s.deployment_id",
-            |v| v["rows"].as_array().is_some_and(|r| r.len() == 1),
+            |v| {
+                v["rows"]
+                    .as_array()
+                    .is_some_and(|r| r.len() == 1 && r[0][1] == 3)
+            },
         )
         .await?;
-        ensure!(v["rows"][0][1] == 3, "{v}");
+        ensure!(v["rows"][0][0].is_string() && v["rows"][0][1] == 3, "{v}");
         Ok(())
     })
     .await;
@@ -1031,22 +1035,21 @@ async fn slow_runs_are_queryable() -> Result<()> {
     let fx = fixture(|cfg| cfg.slow_log = Duration::ZERO).await?;
     let r = common::within(Duration::from_secs(60), "slow log is queryable", async {
         let (_, acme, _) = &fx.keys[0];
-        let v = until(
+        until(
             &fx,
             acme,
             "SELECT tenant, service, handler, outcome, count(*) FROM sys_slow_run \
              GROUP BY tenant, service, handler, outcome",
-            |v| v["rows"].as_array().is_some_and(|r| !r.is_empty()),
+            |v| v["rows"] == json!([["acme", "Echo", "run", "completed", 3]]),
         )
         .await?;
-        ensure!(v["rows"] == json!([["acme", "Echo", "run", "completed", 3]]), "{v}");
-        let (code, v) = fx
-            .query(
-                ADMIN,
-                "SELECT count(DISTINCT tenant), max(total_ms) >= min(threshold_ms) FROM sys_slow_run",
-            )
-            .await?;
-        ensure!(code == 200 && v["rows"] == json!([[2, true]]), "{code} {v}");
+        until(
+            &fx,
+            ADMIN,
+            "SELECT count(DISTINCT tenant), max(total_ms) >= min(threshold_ms) FROM sys_slow_run",
+            |v| v["rows"] == json!([[2, true]]),
+        )
+        .await?;
         Ok(())
     })
     .await;
@@ -1125,15 +1128,14 @@ async fn handler_history_is_queryable() -> Result<()> {
     let fx = fixture(|cfg| cfg.metering_flush = Duration::from_millis(200)).await?;
     let r = common::within(Duration::from_secs(60), "durable stats", async {
         let (_, acme, _) = &fx.keys[0];
-        let v = until(
+        until(
             &fx,
             acme,
             "SELECT tenant, service, handler, sum(turns) FROM sys_handler_history \
              GROUP BY tenant, service, handler",
-            |v| v["rows"].as_array().is_some_and(|r| !r.is_empty()),
+            |v| v["rows"] == json!([["acme", "Echo", "run", 3]]),
         )
         .await?;
-        ensure!(v["rows"] == json!([["acme", "Echo", "run", 3]]), "{v}");
         let (_, zeta, _) = &fx.keys[1];
         let (code, v) = fx
             .query(zeta, "SELECT DISTINCT tenant FROM sys_handler_history")
@@ -1171,7 +1173,9 @@ async fn ui_question_3() -> Result<()> {
              GROUP BY hour_ms ORDER BY hour_ms"
         );
         let v = until(&fx, acme, &sql, |v| {
-            v["rows"].as_array().is_some_and(|r| !r.is_empty())
+            v["rows"].as_array().is_some_and(|r| {
+                !r.is_empty() && r.iter().filter_map(|row| row[1].as_i64()).sum::<i64>() == 3
+            })
         })
         .await?;
         let rows = v["rows"].as_array().ok_or_else(|| anyhow!("{v}"))?;
@@ -1294,8 +1298,25 @@ async fn ui_question_5() -> Result<()> {
     let fx = fixture(|_| {}).await?;
     let r = common::within(Duration::from_secs(60), "question 5", async {
         let ids = hang(&fx, 2).await?;
-        cancel_all(&fx, &ids).await?;
         let (_, acme, _) = &fx.keys[0];
+        // Wait for both `Hang/run` invocations to finish their first turn and suspend before
+        // cancelling — cancelling while still pending would never record a turn in
+        // `sys_handler_stats`.
+        let t0 = std::time::Instant::now();
+        for id in &ids {
+            loop {
+                let (code, st) = fx.get(acme, &format!("/invocations/{id}")).await?;
+                if code == 200 && st["status"] == "suspended" {
+                    break;
+                }
+                ensure!(
+                    t0.elapsed() < Duration::from_secs(20),
+                    "Hang/run {id} did not suspend: {code} {st}"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        cancel_all(&fx, &ids).await?;
         let sql = "SELECT c.service, \
                    sum(CASE WHEN c.class = 'failed' THEN c.count ELSE 0 END) AS failed, \
                    sum(c.count) AS total, \
@@ -1306,11 +1327,17 @@ async fn ui_question_5() -> Result<()> {
                    GROUP BY c.service \
                    HAVING sum(CASE WHEN c.class = 'failed' THEN c.count ELSE 0 END) * 2 >= sum(c.count) \
                    ORDER BY c.service";
-        // The per-handler summary aggregates turns on a cadence: wait for the `turns` column too.
+        // Wait for both ranges to finish indexing (`partial == false`) and for the per-handler
+        // summary collector to drain both `Hang/run` turns (`turns == 2`).
         let v = until(&fx, acme, sql, |v| {
-            v["rows"]
-                .as_array()
-                .is_some_and(|r| r.len() == 1 && r[0][1] == 2 && !r[0][3].is_null())
+            v["partial"] == false
+                && v["rows"].as_array().is_some_and(|r| {
+                    r.len() == 1
+                        && r[0][0] == "Hang"
+                        && r[0][1] == 2
+                        && r[0][2] == 2
+                        && r[0][3] == 2
+                })
         })
         .await?;
         ensure!(
