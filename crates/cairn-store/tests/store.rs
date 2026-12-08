@@ -1279,8 +1279,8 @@ fn s3_client_carries_cairn_retry_budget() {
 /// is configured.
 #[test]
 fn gcs_client_carries_cairn_retry_budget() {
-    let loc =
-        cairn_store::StoreLocation::parse("gs://cairn-retry-test/prefix").expect("build GCS client");
+    let loc = cairn_store::StoreLocation::parse("gs://cairn-retry-test/prefix")
+        .expect("build GCS client");
     assert_eq!(loc.prefix().as_ref(), "prefix");
     assert!(loc.store_clock().is_some());
     assert!(loc.presigner(None).is_some());
