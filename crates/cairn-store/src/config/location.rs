@@ -1034,14 +1034,14 @@ mod gcs_tests {
             endpoint,
             atomic_put_declared: false,
             store_clock: Some(clock),
-            cloud: Some(Arc::new(CloudConfig::Gcs(
-                "gs://my-gcs-bucket".into(),
-                cfg,
-            ))),
+            cloud: Some(Arc::new(CloudConfig::Gcs("gs://my-gcs-bucket".into(), cfg))),
         };
         assert!(loc.atomic_put());
         assert!(loc.store_clock().is_some());
         assert!(loc.presigner(None).unwrap().is_ok());
-        assert!(loc.presigner(Some("https://public.gcs.example")).unwrap().is_ok());
+        assert!(loc
+            .presigner(Some("https://public.gcs.example"))
+            .unwrap()
+            .is_ok());
     }
 }

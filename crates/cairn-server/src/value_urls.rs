@@ -598,8 +598,7 @@ mod tests {
             prefer_direct: false,
         };
         assert_eq!(
-            ValueUrls::build(&cfg, &gcs, &secret, "http://127.0.0.1:1")
-                .map(|u| u.name()),
+            ValueUrls::build(&cfg, &gcs, &secret, "http://127.0.0.1:1").map(|u| u.name()),
             Ok("direct")
         );
         let auto_saas = ValueConfig {
@@ -608,8 +607,7 @@ mod tests {
             ..cfg
         };
         assert_eq!(
-            ValueUrls::build(&auto_saas, &gcs, &secret, "http://0.0.0.0:1")
-                .map(|u| u.name()),
+            ValueUrls::build(&auto_saas, &gcs, &secret, "http://0.0.0.0:1").map(|u| u.name()),
             Ok("direct")
         );
     }
