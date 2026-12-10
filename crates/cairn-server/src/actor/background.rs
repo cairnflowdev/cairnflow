@@ -1148,6 +1148,7 @@ pub(super) async fn queue_feeder_loop(sh: Shared) {
     let mut deferred: BTreeMap<InvocationId, (tokio::time::Instant, Duration)> = BTreeMap::new();
     let mut reconcile_seen: BTreeMap<InvocationId, tokio::time::Instant> = BTreeMap::new();
     let mut maint_cursor: Option<(u64, InvocationId)> = None;
+    let mut cycle_had_more = false;
     let mut next_housekeeping = sh.clock.now().mono + HOUSEKEEPING_EVERY;
 
     // Wait for `tenant_limits` change notification if a source is attached; otherwise pend forever.
@@ -1279,7 +1280,7 @@ pub(super) async fn queue_feeder_loop(sh: Shared) {
             // queues saturated at `max_in_flight`, plus expired `QueueIdempotency` scrub.
             let now_after = sh.clock.now();
             if now_after.mono >= next_housekeeping {
-                let mut need_catchup = false;
+                let mut more_pages = false;
 
                 let page = {
                     let engine = Lease::acquire(&sh.engine).await;
@@ -1297,9 +1298,7 @@ pub(super) async fn queue_feeder_loop(sh: Shared) {
                     }
                 };
                 if let Some((rows, next)) = page {
-                    if next.is_some() {
-                        need_catchup = true;
-                    }
+                    more_pages = next.is_some();
                     maint_cursor = next;
                     for (_, id, row, head) in rows {
                         if row.deleting {
@@ -1365,7 +1364,7 @@ pub(super) async fn queue_feeder_loop(sh: Shared) {
                             };
                             match r {
                                 Ok((_, true)) => {
-                                    need_catchup = true;
+                                    cycle_had_more = true;
                                 }
                                 Ok((_, false)) => break,
                                 Err(e) => {
@@ -1385,6 +1384,11 @@ pub(super) async fn queue_feeder_loop(sh: Shared) {
                         }
                     }
                 }
+                let need_catchup = if more_pages {
+                    true
+                } else {
+                    std::mem::take(&mut cycle_had_more)
+                };
                 next_housekeeping = now_after.mono
                     + if need_catchup {
                         HOUSEKEEPING_CATCHUP

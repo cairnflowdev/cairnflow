@@ -29,7 +29,9 @@ type QueueDefinition struct {
 	BatchWindow     time.Duration
 	MaxInFlight     uint32
 	MaxBacklogBytes uint64
-	Paused          bool
+	// Paused: when false/omitted on Put, preserves the existing pause state (and LastError)
+	// on update (defaults to false on creation). Call Resume to explicitly unpause.
+	Paused bool
 }
 
 type queueSpec struct {
