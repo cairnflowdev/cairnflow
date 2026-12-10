@@ -352,7 +352,10 @@ impl InterPartition {
                 // v8: durable queue header before `lineage.encode_tail` (no 64 KiB TLV cap).
                 // v6: schedule header (mutually exclusive with `queue`).
                 if let Some(q) = &s.queue {
-                    debug_assert!(s.schedule.is_none(), "StartCall cannot carry both schedule and queue");
+                    debug_assert!(
+                        s.schedule.is_none(),
+                        "StartCall cannot carry both schedule and queue"
+                    );
                     put_str(&mut b, &q.name);
                     put_str(&mut b, &q.seq);
                     let n = q

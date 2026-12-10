@@ -418,8 +418,7 @@ fn decode(raw: &[u8]) -> Result<Book, String> {
                 flags.limits.max_schedules =
                     Some(parse_count_u32(v).ok_or_else(|| strange(line, x))?);
             } else if let Some(v) = x.strip_prefix(MAX_QUEUES) {
-                flags.limits.max_queues =
-                    Some(parse_count_u32(v).ok_or_else(|| strange(line, x))?);
+                flags.limits.max_queues = Some(parse_count_u32(v).ok_or_else(|| strange(line, x))?);
             } else if let Some(v) = x.strip_prefix(MAX_QUEUE_BYTES) {
                 flags.limits.max_queue_bytes =
                     Some(parse_count_u64(v).ok_or_else(|| strange(line, x))?);

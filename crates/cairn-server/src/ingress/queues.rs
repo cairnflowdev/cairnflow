@@ -448,7 +448,16 @@ async fn delete_inner(
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
     check_name(&name)?;
     let id = cairn_store::queue_id(&tenant, scope.as_ref(), &name);
-    match ask(&st, &tenant, scope.as_ref(), &name, QueueOp::Delete(id), note).await? {
+    match ask(
+        &st,
+        &tenant,
+        scope.as_ref(),
+        &name,
+        QueueOp::Delete(id),
+        note,
+    )
+    .await?
+    {
         QueueAnswer::Deleted(QueueDeleteState::NotFound) => Err(not_found(&name)),
         QueueAnswer::Deleted(QueueDeleteState::Finished) => {
             st.note_queue_delta(&tenant, -1, 0);
@@ -871,8 +880,11 @@ async fn enqueue_inner(
             headers: hdrs,
             payload,
         };
-        let rendered =
-            crate::turn::queue::rendered_single_item_bytes(&view.row.name, view.row.batch_size, &item);
+        let rendered = crate::turn::queue::rendered_single_item_bytes(
+            &view.row.name,
+            view.row.batch_size,
+            &item,
+        );
         if rendered > max_fire_bytes {
             return Err(ApiError::coded(
                 StatusCode::PAYLOAD_TOO_LARGE,
@@ -936,8 +948,8 @@ async fn enqueue_inner(
     }
 
     let count = items.len() as u32;
-    let use_inline = (raw_bytes as usize) <= INLINE_THRESHOLD_BYTES
-        && items.len() < INLINE_THRESHOLD_ITEMS;
+    let use_inline =
+        (raw_bytes as usize) <= INLINE_THRESHOLD_BYTES && items.len() < INLINE_THRESHOLD_ITEMS;
     let pk = cairn_store::partition_key_of(&id);
     let mut expected_epoch = view.row.queue_epoch;
 

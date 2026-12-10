@@ -238,16 +238,8 @@ const MATRIX: &[(&str, &str, Rule)] = &[
     ("DELETE", "/scope/{scope}/queues/{name}", Tenant(NF)),
     ("POST", "/scope/{scope}/queues/{name}/pause", Tenant(NF)),
     ("POST", "/scope/{scope}/queues/{name}/resume", Tenant(NF)),
-    (
-        "POST",
-        "/scope/{scope}/queues/{name}/messages",
-        Tenant(NF),
-    ),
-    (
-        "POST",
-        "/scope/{scope}/queues/{name}/advance",
-        Tenant(NF),
-    ),
+    ("POST", "/scope/{scope}/queues/{name}/messages", Tenant(NF)),
+    ("POST", "/scope/{scope}/queues/{name}/advance", Tenant(NF)),
     ("GET", "/metering", Tenant(OWN)),
     ("GET", "/metering/hours", Tenant(OWN)),
     ("GET", "/ranges/windows", Cluster),

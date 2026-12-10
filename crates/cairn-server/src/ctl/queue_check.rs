@@ -152,7 +152,11 @@ pub(super) async fn collect(
                             .push((range, "QueueInFlight key is unreadable".into()));
                         return true;
                     };
-                    facts.in_flight.entry((id, epoch)).or_default().push((inv, range));
+                    facts
+                        .in_flight
+                        .entry((id, epoch))
+                        .or_default()
+                        .push((inv, range));
                 }
                 Some(Table::InvocationStatus) => {
                     if let Some(inv) = keys::parse_invocation_status(k) {

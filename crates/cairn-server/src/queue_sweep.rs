@@ -72,17 +72,21 @@ impl Sweep<'_> {
             }
         }
         // Snapshot active `GcBarrier`s once per round (unreadable/failed list blocks all purges).
-        let barriers: Option<Vec<StoredBarrier>> =
-            match gc_barrier::list_barriers(self.chunks.store(), self.prefix).await {
-                Ok(b) => Some(b),
-                Err(e) => {
-                    tracing::warn!(
-                        error = %e,
-                        "queue_sweep: could not list gc-barriers; deferring permanent purges this round"
-                    );
-                    None
-                }
-            };
+        let barriers: Option<Vec<StoredBarrier>> = match gc_barrier::list_barriers(
+            self.chunks.store(),
+            self.prefix,
+        )
+        .await
+        {
+            Ok(b) => Some(b),
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "queue_sweep: could not list gc-barriers; deferring permanent purges this round"
+                );
+                None
+            }
+        };
 
         let mut round = Round::default();
         let min_age_ms = self.min_age.as_millis() as u64;
@@ -150,12 +154,7 @@ impl Sweep<'_> {
             let gens: Vec<u64> = batch.iter().map(|(r, _)| r.chunk_gen).collect();
             let asked = tokio::time::timeout(
                 ASK_BOUND,
-                h.queue_chunks_referenced(
-                    first.tenant.clone(),
-                    first.queue_id,
-                    first.epoch,
-                    gens,
-                ),
+                h.queue_chunks_referenced(first.tenant.clone(), first.queue_id, first.epoch, gens),
             )
             .await;
             let token = match asked {

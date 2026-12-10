@@ -1203,7 +1203,10 @@ pub(super) async fn queue_feeder_loop(sh: Shared) {
                 }
 
                 for (_, id, _) in due_batch {
-                    if deferred.get(&id).is_some_and(|(until, _)| *until > now_mono) {
+                    if deferred
+                        .get(&id)
+                        .is_some_and(|(until, _)| *until > now_mono)
+                    {
                         continue;
                     }
                     let outcome = {
@@ -1366,7 +1369,8 @@ pub(super) async fn queue_feeder_loop(sh: Shared) {
                             };
                             match r {
                                 Ok((_, next_cur)) => {
-                                    if idemp_cursors.len() >= 256 && !idemp_cursors.contains_key(&id)
+                                    if idemp_cursors.len() >= 256
+                                        && !idemp_cursors.contains_key(&id)
                                     {
                                         idemp_cursors.pop_first();
                                     }

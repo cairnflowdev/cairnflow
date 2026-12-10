@@ -3123,9 +3123,21 @@ pub mod queues {
             "# HELP {name} Durable ingestion queue fire attempts, by outcome"
         );
         let _ = writeln!(out, "# TYPE {name} counter");
-        let _ = writeln!(out, "{name}{{outcome=\"fired\"}} {}", FIRED.load(Ordering::Relaxed));
-        let _ = writeln!(out, "{name}{{outcome=\"held\"}} {}", HELD.load(Ordering::Relaxed));
-        let _ = writeln!(out, "{name}{{outcome=\"error\"}} {}", ERRORS.load(Ordering::Relaxed));
+        let _ = writeln!(
+            out,
+            "{name}{{outcome=\"fired\"}} {}",
+            FIRED.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "{name}{{outcome=\"held\"}} {}",
+            HELD.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "{name}{{outcome=\"error\"}} {}",
+            ERRORS.load(Ordering::Relaxed)
+        );
         super::gauge(
             out,
             "cairnflow_queue_inflight_bytes",
