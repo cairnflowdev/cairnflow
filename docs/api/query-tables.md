@@ -824,6 +824,12 @@ Data-plane audit log of the tenant (`GET /audit`, last 24 hours): every action b
 | `Chain` | `sys_invocation` |
 | `SegmentedState` | `sys_state` |
 | `ValueRefs` | `sys_value` |
+| `Queues` | — internal until sys_queue lands (RFC 0001 Milestone 3) |
+| `QueueHead` | — internal until sys_queue lands (RFC 0001 Milestone 3) |
+| `QueueChunks` | — bulk queue chunk rows; inspected via queue head/metrics |
+| `QueueIdempotency` | — internal request-level enqueue deduplication ledger |
+| `QueueChunkRefs` | — internal O(1) chunk holder truth for DeleteProof |
+| `QueueInFlight` | — internal per-queue in-flight invocation set |
 
 ## Feature coverage matrix
 

@@ -786,6 +786,37 @@ pub fn schedule_manual_run_id(schedule: &InvocationId, request: &str) -> Invocat
     )
 }
 
+/// The id of a **durable ingestion queue**:
+/// `queue_pk ‖ H16("cairnflow-queue/1", tenant, scope, name)`.
+/// 24 bytes like an invocation id — keys `Table::Queues`, `Table::QueueHead`, and acts as
+/// the sender of cross-range `Outbox::QueueFire` (`(queue_id, fire_seq)`).
+pub fn queue_id(tenant: &TenantId, scope: Option<&Scope>, name: &str) -> InvocationId {
+    let scope_str = scope.map(|s| s.as_str()).unwrap_or("");
+    make_invocation_id(
+        crate::partition_table::partition_key_for_queue(tenant, scope, name),
+        tenant_unique(
+            tenant,
+            b"cairnflow-queue/1",
+            b"cairnflow-queue-tenant/1",
+            &[scope_str.as_bytes(), name.as_bytes()],
+        ),
+    )
+}
+
+/// The deterministic id of an **unscoped + unkeyed** Path A run fired by `queue` at
+/// `(epoch, from_seq)`: `queue_pk ‖ H16("cairnflow-queue-run/1", queue_id, epoch, from_seq)`.
+/// Lives on the same range as the queue and deduplicates via `status(id)` without writing
+/// `Table::Idempotency`.
+pub fn queue_run_id(queue: &InvocationId, epoch: u64, from_seq: u64) -> InvocationId {
+    make_invocation_id(
+        partition_key_of(queue),
+        unique_of(
+            b"cairnflow-queue-run/1",
+            &[queue, &epoch.to_be_bytes(), &from_seq.to_be_bytes()],
+        ),
+    )
+}
+
 /// The deterministic id of the callee of a `ctx.call` (without an idempotency key):
 /// `(caller, completion)` is unique, so the same outbox row processed again (after failover,
 /// after a retry) yields **the same** id. Independent of the number of partitions — unlike the
@@ -1778,5 +1809,29 @@ mod tests {
         assert!(ClusterConfig::open(&store, &Path::default(), 0)
             .await
             .is_err());
+    }
+
+    #[test]
+    fn queue_id_and_run_id_carry_queue_pk_and_are_deterministic() {
+        let def = TenantId::default();
+        let acme = TenantId::new("acme").unwrap();
+        let scope = Scope::new("enrich").unwrap();
+
+        let q_scoped = queue_id(&acme, Some(&scope), "jobs");
+        assert_eq!(
+            partition_key_of(&q_scoped),
+            crate::partition_table::partition_key_for_queue(&acme, Some(&scope), "jobs")
+        );
+        assert_eq!(q_scoped, queue_id(&acme, Some(&scope), "jobs"));
+        assert_ne!(q_scoped, queue_id(&def, Some(&scope), "jobs"));
+        assert_ne!(q_scoped, queue_id(&acme, None, "jobs"));
+
+        let q_unscoped = queue_id(&acme, None, "jobs");
+        let run1 = queue_run_id(&q_unscoped, 7, 100);
+        let run2 = queue_run_id(&q_unscoped, 7, 100);
+        assert_eq!(run1, run2);
+        assert_eq!(partition_key_of(&run1), partition_key_of(&q_unscoped));
+        assert_ne!(run1, queue_run_id(&q_unscoped, 8, 100));
+        assert_ne!(run1, queue_run_id(&q_unscoped, 7, 101));
     }
 }

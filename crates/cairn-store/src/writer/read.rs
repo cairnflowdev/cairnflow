@@ -1187,6 +1187,265 @@ impl<S: RangeStore> PartitionWriter<S> {
         Ok(out)
     }
 
+    /// Queue definition row `id`, or `None`.
+    pub async fn queue(&self, id: &InvocationId) -> Result<Option<bytes::Bytes>> {
+        self.get(&keyspace::queue(id)).await
+    }
+
+    /// Queue head row `id`: `(next_due_ms, head_row_bytes)`, or `None`.
+    pub async fn queue_head(&self, id: &InvocationId) -> Result<Option<(u64, bytes::Bytes)>> {
+        Ok(self.get(&keyspace::queue_head(id)).await?.and_then(|v| {
+            let (due, payload) = keyspace::decode_due(&v)?;
+            let payload = v.slice_ref(payload);
+            Some((due, payload))
+        }))
+    }
+
+    /// Durable ingestion queues due at or before `now_ms`, scanning after optional cursor
+    /// `after` (exclusive), returning at most `limit` rows `(due_ms, queue_id, head_row)`.
+    ///
+    /// Accepting `after` lets the feeder skip queues deferred in RAM under FL-24 without
+    /// head-of-line blocking healthy tenants' queues. Stale index rows go into `stale`.
+    pub async fn due_queues_after(
+        &self,
+        now_ms: u64,
+        after: Option<(u64, InvocationId)>,
+        limit: usize,
+    ) -> Result<Hinted<(u64, InvocationId, bytes::Bytes)>> {
+        let mut out = Hinted::default();
+        if limit == 0 {
+            return Ok(out);
+        }
+        let (ix_lo, ix_hi) = keyspace::index_bounds(Index::QueueDue);
+        let lo = match after {
+            Some((due, id)) => {
+                let mut k = keyspace::ix_queue_due(due, &id);
+                k.push(0);
+                k
+            }
+            None => ix_lo,
+        };
+        if lo >= ix_hi {
+            return Ok(out);
+        }
+        let bound = keyspace::ix_queue_due_upper_bound(now_ms);
+        let mut s = self.scan_range(lo, ix_hi, false).await?;
+        while let Some(kv) = s.next().await? {
+            if kv.key.as_ref() >= bound.as_slice() || out.rows.len() >= limit {
+                out.next_due = keyspace::parse_ix_queue_due(&kv.key)
+                    .map(|(due, _)| due)
+                    .filter(|d| *d != u64::MAX);
+                break;
+            }
+            let mut row = None;
+            if let Some((due, id)) = keyspace::parse_ix_queue_due(&kv.key) {
+                if let Some(v) = self.get(&keyspace::queue_head(&id)).await? {
+                    if let Some((d, payload)) = keyspace::decode_due(&v) {
+                        if d == due {
+                            row = Some((due, id, v.slice_ref(payload)));
+                        }
+                    }
+                }
+            }
+            match row {
+                Some(r) => out.rows.push(r),
+                None => out.stale.push(kv.key.to_vec()),
+            }
+        }
+        Ok(out)
+    }
+
+    /// One bounded chunk of [`Index::QueueDue`] **after** cursor `after` (exclusive), at most
+    /// `limit` rows: `(due_ms, queue_id)` — used to list/count queues across a range.
+    pub async fn queue_index_after(
+        &self,
+        after: Option<(u64, InvocationId)>,
+        limit: usize,
+    ) -> Result<Vec<(u64, InvocationId)>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let (ix_lo, ix_hi) = keyspace::index_bounds(Index::QueueDue);
+        let lo = match after {
+            Some((due, id)) => {
+                let mut k = keyspace::ix_queue_due(due, &id);
+                k.push(0);
+                k
+            }
+            None => ix_lo,
+        };
+        if lo >= ix_hi {
+            return Ok(Vec::new());
+        }
+        let mut s = self.scan_range(lo, ix_hi, false).await?;
+        let mut out = Vec::new();
+        while out.len() < limit {
+            let Some(kv) = s.next().await? else {
+                break;
+            };
+            if let Some(r) = keyspace::parse_ix_queue_due(&kv.key) {
+                out.push(r);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Point-GET a [`Table::QueueChunks`] row at `(id, epoch, start_seq)`.
+    pub async fn queue_chunk(
+        &self,
+        id: &InvocationId,
+        epoch: u64,
+        start_seq: u64,
+    ) -> Result<Option<bytes::Bytes>> {
+        self.get(&keyspace::queue_chunk(id, epoch, start_seq)).await
+    }
+
+    /// Bounded forward scan of [`Table::QueueChunks`] for `(id, epoch)` starting at
+    /// `from_start_seq` (inclusive), returning at most `limit` rows `(start_seq, bytes)`.
+    pub async fn queue_chunks_from(
+        &self,
+        id: &InvocationId,
+        epoch: u64,
+        from_start_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<(u64, bytes::Bytes)>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let lo = keyspace::queue_chunk(id, epoch, from_start_seq);
+        let hi = crate::query_index::prefix_end(&keyspace::queue_chunks_prefix(id, epoch));
+        if lo >= hi {
+            return Ok(Vec::new());
+        }
+        let mut s = self.scan_range(lo, hi, true).await?;
+        let mut out = Vec::new();
+        while out.len() < limit {
+            let Some(kv) = s.next().await? else {
+                break;
+            };
+            if let Some((_, _, start_seq)) = keyspace::parse_queue_chunk(&kv.key) {
+                out.push((start_seq, kv.value));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Bounded 1-key forward scan returning the next [`Table::QueueChunks`] row strictly
+    /// after `after_start_seq`, or `None` if exhausted.
+    pub async fn next_queue_chunk(
+        &self,
+        id: &InvocationId,
+        epoch: u64,
+        after_start_seq: u64,
+    ) -> Result<Option<(u64, bytes::Bytes)>> {
+        let Some(from) = after_start_seq.checked_add(1) else {
+            return Ok(None);
+        };
+        Ok(self
+            .queue_chunks_from(id, epoch, from, 1)
+            .await?
+            .into_iter()
+            .next())
+    }
+
+    /// Point-GET a [`Table::QueueChunkRefs`] holder row at `(id, epoch, chunk_gen)`.
+    pub async fn queue_chunk_ref(
+        &self,
+        id: &InvocationId,
+        epoch: u64,
+        chunk_gen: u64,
+    ) -> Result<Option<bytes::Bytes>> {
+        self.get(&keyspace::queue_chunk_ref(id, epoch, chunk_gen))
+            .await
+    }
+
+    /// Point-GET a [`Table::QueueIdempotency`] row at `(id, epoch, key_hash)`.
+    pub async fn queue_idempotency(
+        &self,
+        id: &InvocationId,
+        epoch: u64,
+        key_hash: &[u8; 16],
+    ) -> Result<Option<bytes::Bytes>> {
+        self.get(&keyspace::queue_idempotency(id, epoch, key_hash))
+            .await
+    }
+
+    /// Bounded key-order scan of [`Table::QueueIdempotency`] for `(id, epoch)` after cursor
+    /// `after` (exclusive), returning at most `limit` rows `(key_hash, bytes)`.
+    pub async fn queue_idempotency_after(
+        &self,
+        id: &InvocationId,
+        epoch: u64,
+        after: Option<[u8; 16]>,
+        limit: usize,
+    ) -> Result<Vec<([u8; 16], bytes::Bytes)>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let prefix = keyspace::queue_idempotency_prefix(id, epoch);
+        let hi = crate::query_index::prefix_end(&prefix);
+        let lo = match after {
+            Some(hash) => {
+                let mut k = keyspace::queue_idempotency(id, epoch, &hash);
+                k.push(0);
+                k
+            }
+            None => prefix,
+        };
+        if lo >= hi {
+            return Ok(Vec::new());
+        }
+        let mut s = self.scan_range(lo, hi, true).await?;
+        let mut out = Vec::new();
+        while out.len() < limit {
+            let Some(kv) = s.next().await? else {
+                break;
+            };
+            if let Some((_, _, hash)) = keyspace::parse_queue_idempotency(&kv.key) {
+                out.push((hash, kv.value));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether a [`Table::QueueInFlight`] row exists for `(id, epoch, inv)`.
+    pub async fn queue_in_flight_exists(
+        &self,
+        id: &InvocationId,
+        epoch: u64,
+        inv: &InvocationId,
+    ) -> Result<bool> {
+        Ok(self
+            .get(&keyspace::queue_in_flight(id, epoch, inv))
+            .await?
+            .is_some())
+    }
+
+    /// Bounded prefix scan of [`Table::QueueInFlight`] for `(id, epoch)`, returning at most
+    /// `limit` invocation ids.
+    pub async fn queue_in_flight_under(
+        &self,
+        id: &InvocationId,
+        epoch: u64,
+        limit: usize,
+    ) -> Result<Vec<InvocationId>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let prefix = keyspace::queue_in_flight_prefix(id, epoch);
+        let mut s = self.scan_prefix(&prefix, false).await?;
+        let mut out = Vec::new();
+        while out.len() < limit {
+            let Some(kv) = s.next().await? else {
+                break;
+            };
+            if let Some((_, _, inv)) = keyspace::parse_queue_in_flight(&kv.key) {
+                out.push(inv);
+            }
+        }
+        Ok(out)
+    }
+
     /// Cleanup schedules that are due, in due order.
     ///
     /// There is a `limit` because each cleanup is a series of deletes (the whole journal);
@@ -1663,6 +1922,11 @@ impl<S: RangeStore> PartitionWriter<S> {
                     Some(Table::Schedules) => {
                         if let (Some(id), Some(due)) = (keyspace::parse_schedule(k), due()) {
                             puts.push((keyspace::ix_schedule_due(due, &id), vec![]));
+                        }
+                    }
+                    Some(Table::QueueHead) => {
+                        if let (Some(id), Some(due)) = (keyspace::parse_queue_head(k), due()) {
+                            puts.push((keyspace::ix_queue_due(due, &id), vec![]));
                         }
                     }
                     Some(Table::Audit) => {

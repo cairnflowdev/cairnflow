@@ -102,6 +102,7 @@ fn is_resolver(key: &[u8]) -> bool {
         Table::InvocationStatus
         | Table::InvocationMeta
         | Table::Schedules
+        | Table::Queues
         | Table::State
         | Table::Promises
         | Table::PromiseWaiters
@@ -126,7 +127,12 @@ fn is_resolver(key: &[u8]) -> bool {
         | Table::LastFailure
         | Table::Streams
         | Table::Artifacts
-        | Table::Audit => false,
+        | Table::Audit
+        | Table::QueueHead
+        | Table::QueueChunks
+        | Table::QueueIdempotency
+        | Table::QueueChunkRefs
+        | Table::QueueInFlight => false,
     }
 }
 

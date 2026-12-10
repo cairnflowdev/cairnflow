@@ -21,8 +21,10 @@
 use {
     bytes::Bytes,
     cairn_store::{
+        keys as keyspace,
         testkit::{RangeBucket, RangeModel},
-        Batch, Flush, RangeIter, RangeStore, ScanHow, StoreError,
+        Batch, Flush, InvocationId, LeadershipGrant, Mutations, PartitionId, PartitionWriter,
+        RangeIter, RangeStore, ScanHow, StoreError,
     },
     slatedb::{config::Settings, object_store::memory::InMemory, CloseReason, Db},
     std::sync::Arc,
@@ -460,6 +462,133 @@ async fn get_meta_carries_create_ts<H: Harness>(mut h: H) {
     assert_eq!(s.get_meta(b"a").await.unwrap(), None);
 }
 
+/// Queue mutations, bounded readers (`due_queues_after`, `queue_index_after`,
+/// `queue_chunks_from`, `next_queue_chunk`, `queue_idempotency_after`,
+/// `queue_in_flight_under`), and `rebuild_derived` behave identically on `Db` and
+/// `RangeModel` (and `rebuild_derived` never scans bulk queue tables).
+async fn queue_readers_and_rebuild_derived<H: Harness>(mut h: H) {
+    let s = h.open().await;
+    let mut w = PartitionWriter::open(LeadershipGrant::single_node(PartitionId(0)), s)
+        .await
+        .expect("open writer");
+    let q1: InvocationId = [0x11; 24];
+    let q2: InvocationId = [0x22; 24];
+    let q3: InvocationId = [0x33; 24];
+    let inv_a: InvocationId = [0xAA; 24];
+    let inv_b: InvocationId = [0xBB; 24];
+
+    let mut m = Mutations::new();
+    m.put_queue(&q1, b"def1")
+        .put_queue_head(&q1, None, 100, b"head1")
+        .put_queue(&q2, b"def2")
+        .put_queue_head(&q2, None, 200, b"head2")
+        .put_queue(&q3, b"def3")
+        .put_queue_head(&q3, None, u64::MAX, b"head3")
+        .put_queue_chunk(&q1, 7, 0, b"chunk0")
+        .put_queue_chunk(&q1, 7, 50, b"chunk50")
+        .put_queue_chunk(&q1, 7, u64::MAX, b"chunkmax")
+        .put_queue_chunk(&q1, 8, 0, b"other-epoch")
+        .put_queue_chunk_ref(&q1, 7, 9001, 0)
+        .put_queue_idempotency(&q1, 7, &[1; 16], b"idem1")
+        .put_queue_idempotency(&q1, 7, &[2; 16], b"idem2")
+        .put_queue_in_flight(&q1, 7, &inv_a)
+        .put_queue_in_flight(&q1, 7, &inv_b);
+    w.commit(m).await.unwrap();
+
+    // Point reads.
+    assert_eq!(w.queue(&q1).await.unwrap(), Some(b(b"def1")));
+    assert_eq!(w.queue_head(&q1).await.unwrap(), Some((100, b(b"head1"))));
+    assert_eq!(
+        w.queue_chunk(&q1, 7, 50).await.unwrap(),
+        Some(b(b"chunk50"))
+    );
+    assert_eq!(
+        w.queue_chunk_ref(&q1, 7, 9001).await.unwrap(),
+        Some(b(&0u64.to_be_bytes()))
+    );
+    assert_eq!(
+        w.queue_idempotency(&q1, 7, &[1; 16]).await.unwrap(),
+        Some(b(b"idem1"))
+    );
+    assert!(w.queue_in_flight_exists(&q1, 7, &inv_a).await.unwrap());
+    assert!(!w.queue_in_flight_exists(&q1, 8, &inv_a).await.unwrap());
+
+    // Due scan with cursor (skips q1 to simulate FL-24 in-RAM deferral) and u64::MAX sentinel.
+    let due1 = w.due_queues_after(150, None, 10).await.unwrap();
+    assert_eq!(due1.rows, vec![(100, q1, b(b"head1"))]);
+    assert_eq!(due1.next_due, Some(200));
+
+    let due2 = w.due_queues_after(250, Some((100, q1)), 10).await.unwrap();
+    assert_eq!(due2.rows, vec![(200, q2, b(b"head2"))]);
+    // q3 is at u64::MAX (idle/paused sentinel), so next_due is None.
+    assert_eq!(due2.next_due, None);
+
+    // Full index pagination includes q3 at u64::MAX.
+    let p1 = w.queue_index_after(None, 2).await.unwrap();
+    assert_eq!(p1, vec![(100, q1), (200, q2)]);
+    let p2 = w.queue_index_after(Some(p1[1]), 2).await.unwrap();
+    assert_eq!(p2, vec![(u64::MAX, q3)]);
+    assert!(w
+        .queue_index_after(Some(p2[0]), 2)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // Bounded chunk scans & u64::MAX edge case (must not panic on lo >= hi).
+    assert_eq!(
+        w.queue_chunks_from(&q1, 7, 0, 2).await.unwrap(),
+        vec![(0, b(b"chunk0")), (50, b(b"chunk50"))]
+    );
+    assert_eq!(
+        w.next_queue_chunk(&q1, 7, 0).await.unwrap(),
+        Some((50, b(b"chunk50")))
+    );
+    assert_eq!(
+        w.next_queue_chunk(&q1, 7, 50).await.unwrap(),
+        Some((u64::MAX, b(b"chunkmax")))
+    );
+    assert_eq!(w.next_queue_chunk(&q1, 7, u64::MAX).await.unwrap(), None);
+
+    // Bounded idempotency cursor scan & in-flight prefix scan.
+    let id1 = w.queue_idempotency_after(&q1, 7, None, 1).await.unwrap();
+    assert_eq!(id1, vec![([1; 16], b(b"idem1"))]);
+    let id2 = w
+        .queue_idempotency_after(&q1, 7, Some([1; 16]), 2)
+        .await
+        .unwrap();
+    assert_eq!(id2, vec![([2; 16], b(b"idem2"))]);
+    assert_eq!(
+        w.queue_in_flight_under(&q1, 7, 1).await.unwrap(),
+        vec![inv_a]
+    );
+    assert_eq!(
+        w.queue_in_flight_under(&q1, 7, 10).await.unwrap(),
+        vec![inv_a, inv_b]
+    );
+
+    // rebuild_derived restores Index::QueueDue from Table::QueueHead (Hot) while never
+    // scanning Region::Bulk (QueueChunks / QueueIdempotency / QueueChunkRefs).
+    let stats = w.rebuild_derived(b"test-marker").await.unwrap();
+    assert!(stats.written >= 3);
+    assert_eq!(
+        w.queue_index_after(None, 10).await.unwrap(),
+        vec![(100, q1), (200, q2), (u64::MAX, q3)]
+    );
+    // Moving due deletes old index row; removing head deletes entity + index.
+    let mut m2 = Mutations::new();
+    m2.put_queue_head(&q1, Some(100), 300, b"head1b")
+        .remove_queue_head(&q2, 200);
+    w.commit(m2).await.unwrap();
+    assert_eq!(
+        w.queue_index_after(None, 10).await.unwrap(),
+        vec![(300, q1), (u64::MAX, q3)]
+    );
+    assert_eq!(
+        w.get(&keyspace::ix_queue_due(100, &q1)).await.unwrap(),
+        None
+    );
+}
+
 macro_rules! contract {
     ($($name:ident),* $(,)?) => {
         mod slate {
@@ -485,6 +614,7 @@ macro_rules! contract {
 }
 
 contract!(
+    queue_readers_and_rebuild_derived,
     get_meta_carries_create_ts,
     durable_reads_see_only_flushed_writes,
     send_ticket_covers_exactly_the_commits_with_sends,

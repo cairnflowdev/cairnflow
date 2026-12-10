@@ -143,6 +143,30 @@ pub fn partition_key_for_schedule(
     }
 }
 
+/// Partition key of a **durable ingestion queue**:
+/// - Scoped (`/scope/{scope}/queues/{name}`): reuses the scope's partition key via
+///   [`partition_key_for_target`] (`Scope::partition_key`, D-F1), so the queue and every
+///   invocation it spawns live on the exact same `owner_pk` and range.
+/// - Unscoped (`/queues/{name}`): hashes `(tenant, name)` under `"queue"` / `"tenant-queue"`.
+pub fn partition_key_for_queue(
+    tenant: &TenantId,
+    scope: Option<&Scope>,
+    name: &str,
+) -> PartitionKey {
+    if scope.is_some() {
+        return partition_key_for_target(tenant, scope, "", "", None)
+            .expect("a scope always yields a partition key");
+    }
+    if tenant.is_default() {
+        hash_tuple("queue", &[name.as_bytes()])
+    } else {
+        hash_tuple(
+            "tenant-queue",
+            &[tenant.as_str().as_bytes(), name.as_bytes()],
+        )
+    }
+}
+
 /// Partition key of an **unkeyed** callee of `ctx.call`: `H(caller ‖ cid)`.
 ///
 /// Deterministic, not random: the same outbox row processed again (after failover, after a
@@ -1101,5 +1125,41 @@ mod tests {
             );
             assert!(err.to_string().contains(needle), "{what}: {err}");
         }
+    }
+
+    #[test]
+    fn queue_placement_colocates_with_scope_and_isolates_tenants() {
+        let def = TenantId::default();
+        let acme = TenantId::new("acme").unwrap();
+        let scope = Scope::new("enrichment").unwrap();
+
+        // Scoped queue shares the exact same partition key as every target in that scope,
+        // regardless of object_key or idempotency_key (D-F1).
+        for t in [&def, &acme] {
+            let qpk = partition_key_for_queue(t, Some(&scope), "enrich-users");
+            assert_eq!(
+                qpk,
+                partition_key_for_target(t, Some(&scope), "EnrichSvc", "user-42", Some("idem-1"))
+                    .unwrap()
+            );
+            assert_eq!(
+                qpk,
+                partition_key_for_queue(t, Some(&scope), "other-queue-same-scope")
+            );
+        }
+
+        // Different tenants do not collide on scoped or unscoped queues.
+        assert_ne!(
+            partition_key_for_queue(&def, Some(&scope), "q"),
+            partition_key_for_queue(&acme, Some(&scope), "q")
+        );
+        assert_ne!(
+            partition_key_for_queue(&def, None, "q"),
+            partition_key_for_queue(&acme, None, "q")
+        );
+        assert_ne!(
+            partition_key_for_queue(&def, None, "q1"),
+            partition_key_for_queue(&def, None, "q2")
+        );
     }
 }
