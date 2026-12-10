@@ -86,8 +86,12 @@ pub fn rendered_single_item_bytes(queue_name: &str, batch_size: u32, item: &Chun
     }
     // Use `u64::MAX - 1` as a worst-case 20-digit sequence span so any item accepted at
     // ingress is guaranteed to fit in a 1-item batch envelope at any future sequence number.
-    let (taken, bytes, _) =
-        render_batch_slice(queue_name, u64::MAX - 1, &[(u64::MAX - 1, item)], usize::MAX);
+    let (taken, bytes, _) = render_batch_slice(
+        queue_name,
+        u64::MAX - 1,
+        &[(u64::MAX - 1, item)],
+        usize::MAX,
+    );
     debug_assert_eq!(taken, 1);
     bytes.len()
 }
@@ -155,9 +159,10 @@ pub(crate) fn render_batch_slice(
     let max_end_seq = start_seq.saturating_add(candidates.len() as u64);
     // Reserve upper-bound header width using `max_end_seq` so the final assembled envelope is
     // strictly <= `max_fire_bytes` whenever `taken >= 2`.
-    let max_prefix_len =
-        format!(r#"{{"queue":{name_json},"start_seq":{start_seq},"end_seq":{max_end_seq},"items":["#)
-            .len();
+    let max_prefix_len = format!(
+        r#"{{"queue":{name_json},"start_seq":{start_seq},"end_seq":{max_end_seq},"items":["#
+    )
+    .len();
     const SUFFIX_LEN: usize = 2; // "]}"
 
     let mut serialized: Vec<Vec<u8>> = Vec::with_capacity(candidates.len());
@@ -762,7 +767,10 @@ pub async fn fire_one_queue(
         } else {
             // Unscoped + unkeyed: deterministic queue_run_id carrying `queue_pk`, no
             // Table::Idempotency row (mirrors turn/schedule.rs).
-            (cairn_store::queue_run_id(&id, head.queue_epoch, from_seq), None)
+            (
+                cairn_store::queue_run_id(&id, head.queue_epoch, from_seq),
+                None,
+            )
         };
 
         let mut create_head = head.clone();
@@ -858,7 +866,12 @@ pub async fn fire_one_queue(
     let idem_key = if kind == InvocationKind::WorkflowRun {
         None
     } else {
-        Some(fire_idempotency_key(&id, head.queue_epoch, from_seq, to_seq))
+        Some(fire_idempotency_key(
+            &id,
+            head.queue_epoch,
+            from_seq,
+            to_seq,
+        ))
     };
     let fire = OutboundQueueFire {
         queue: id,

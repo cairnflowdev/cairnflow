@@ -221,7 +221,10 @@ pub async fn admit<'c>(
             let Some(dep) = deployment_for(ctx.deployments, req.target) else {
                 return Ok(Admission::NotYet);
             };
-            if dep.handler(&req.target.service, &req.target.handler).is_none() {
+            if dep
+                .handler(&req.target.service, &req.target.handler)
+                .is_none()
+            {
                 return Ok(Admission::NotYet);
             }
             let Some(g) = ctx.locks.try_invocation(req.id) else {

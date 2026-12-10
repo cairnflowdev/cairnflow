@@ -1403,10 +1403,10 @@ async fn run() -> Result<()> {
                         "--past-chunk" => {
                             i += 1;
                             let raw = args.get(i).cloned().unwrap_or_else(|| usage());
-                            past_chunk = Some(
-                                raw.parse::<u64>()
-                                    .map_err(|_| CliError(format!("invalid --past-chunk: {raw}")))?,
-                            );
+                            past_chunk =
+                                Some(raw.parse::<u64>().map_err(|_| {
+                                    CliError(format!("invalid --past-chunk: {raw}"))
+                                })?);
                         }
                         "--apply" => apply = true,
                         _ => usage(),

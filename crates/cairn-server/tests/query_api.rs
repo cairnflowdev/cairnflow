@@ -844,8 +844,7 @@ async fn ui_question_45() -> Result<()> {
             )
             .await?;
         ensure!(
-            code == 200
-                && v["rows"] == json!([["ingest", "Echo", "run", true, 2, 0, 1]]),
+            code == 200 && v["rows"] == json!([["ingest", "Echo", "run", true, 2, 0, 1]]),
             "{code} {v}"
         );
         Ok(())

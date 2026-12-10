@@ -584,10 +584,7 @@ impl EngineHandle {
     }
 
     /// A durable ingestion queue command on this range.
-    pub async fn queue(
-        &self,
-        op: crate::queues::QueueOp,
-    ) -> Result<crate::queues::QueueAnswer> {
+    pub async fn queue(&self, op: crate::queues::QueueOp) -> Result<crate::queues::QueueAnswer> {
         self.ask(|reply| Command::Queue { op, reply }).await
     }
 
@@ -903,10 +900,7 @@ impl Audited<'_> {
         self.ask(|reply| Command::Schedule { op, reply }).await
     }
 
-    pub async fn queue(
-        self,
-        op: crate::queues::QueueOp,
-    ) -> Result<crate::queues::QueueAnswer> {
+    pub async fn queue(self, op: crate::queues::QueueOp) -> Result<crate::queues::QueueAnswer> {
         self.ask(|reply| Command::Queue { op, reply }).await
     }
 

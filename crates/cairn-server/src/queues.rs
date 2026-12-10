@@ -217,11 +217,7 @@ pub(crate) async fn run(
     // Config mutations and `advance --apply` write `Table::Audit` in the same commit via
     // `take_audit_for`; data-plane `AppendChunk` and reads are exempt.
     let audit_entity = match &op {
-        QueueOp::Put(p) => Some(cairn_store::queue_id(
-            &p.tenant,
-            p.scope.as_ref(),
-            &p.name,
-        )),
+        QueueOp::Put(p) => Some(cairn_store::queue_id(&p.tenant, p.scope.as_ref(), &p.name)),
         QueueOp::Delete(id)
         | QueueOp::Pause(id)
         | QueueOp::Resume(id)
@@ -301,10 +297,7 @@ async fn run_op(
                     "queue is currently being deleted",
                 )),
                 QueueUpsertOutcome::Created(row, head) => {
-                    let due = engine
-                        .queue_head(&id)
-                        .await?
-                        .map_or(u64::MAX, |(d, _)| d);
+                    let due = engine.queue_head(&id).await?.map_or(u64::MAX, |(d, _)| d);
                     Ok(QueueAnswer::Put {
                         view: QueueView { id, due, row, head },
                         created: true,
@@ -312,10 +305,7 @@ async fn run_op(
                     })
                 }
                 QueueUpsertOutcome::Updated(row, head) => {
-                    let due = engine
-                        .queue_head(&id)
-                        .await?
-                        .map_or(u64::MAX, |(d, _)| d);
+                    let due = engine.queue_head(&id).await?.map_or(u64::MAX, |(d, _)| d);
                     Ok(QueueAnswer::Put {
                         view: QueueView { id, due, row, head },
                         created: false,
@@ -323,10 +313,7 @@ async fn run_op(
                     })
                 }
                 QueueUpsertOutcome::Unchanged(row, head) => {
-                    let due = engine
-                        .queue_head(&id)
-                        .await?
-                        .map_or(u64::MAX, |(d, _)| d);
+                    let due = engine.queue_head(&id).await?.map_or(u64::MAX, |(d, _)| d);
                     Ok(QueueAnswer::Put {
                         view: QueueView { id, due, row, head },
                         created: false,
@@ -391,10 +378,7 @@ async fn run_op(
                 "queue is currently being deleted",
             )),
             QueueToggleOutcome::Updated(row, head) => {
-                let due = engine
-                    .queue_head(&id)
-                    .await?
-                    .map_or(u64::MAX, |(d, _)| d);
+                let due = engine.queue_head(&id).await?.map_or(u64::MAX, |(d, _)| d);
                 Ok(QueueAnswer::View(Some(QueueView {
                     id,
                     due,

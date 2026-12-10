@@ -14860,130 +14860,168 @@ async fn queue_crash_after_put_mid_delete_and_after_fire_recover_cleanly() -> Re
     let node = authed_node().await?;
     let url = node.url();
     let http = Client::new();
-    let r = within(TEST_DEADLINE, "queue failpoints", async {
-        // Register SDK deployment.
-        let (code, body) = call(
-            http.post(format!("{url}/deployments"))
-                .bearer_auth(ADMIN_KEY)
-                .json(&json!({ "uri": sdk.url })),
-        )
-        .await?;
-        ensure!(code.is_success(), "deploy: {code} {body}");
+    let r =
+        within(TEST_DEADLINE, "queue failpoints", async {
+            // Register SDK deployment.
+            let (code, body) = call(
+                http.post(format!("{url}/deployments"))
+                    .bearer_auth(ADMIN_KEY)
+                    .json(&json!({ "uri": sdk.url })),
+            )
+            .await?;
+            ensure!(code.is_success(), "deploy: {code} {body}");
 
-        // 1. Create a paused queue and arm `queue::enqueue::after_put` (1*return).
-        let (code, body) = call(
-            http.put(format!("{url}/queues/crashq"))
-                .bearer_auth(ADMIN_KEY)
-                .json(&json!({
-                    "target": { "service": "Echo", "handler": "run" },
-                    "paused": true,
-                    "batchSize": 10,
-                })),
-        )
-        .await?;
-        ensure!(code == StatusCode::OK, "put crashq: {code} {body}");
+            // 1. Create a paused queue and arm `queue::enqueue::after_put` (1*return).
+            let (code, body) = call(
+                http.put(format!("{url}/queues/crashq"))
+                    .bearer_auth(ADMIN_KEY)
+                    .json(&json!({
+                        "target": { "service": "Echo", "handler": "run" },
+                        "paused": true,
+                        "batchSize": 10,
+                    })),
+            )
+            .await?;
+            ensure!(code == StatusCode::OK, "put crashq: {code} {body}");
 
-        let fp = format!("{url}/admin/failpoints");
-        let (code, body) = call(
-            http.post(&fp)
-                .bearer_auth(ADMIN_KEY)
-                .json(&json!({ "name": "queue::enqueue::after_put", "action": "1*return(boom)" })),
-        )
-        .await?;
-        ensure!(code == StatusCode::OK, "arm after_put: {code} {body}");
+            let fp = format!("{url}/admin/failpoints");
+            let (code, body) =
+                call(http.post(&fp).bearer_auth(ADMIN_KEY).json(
+                    &json!({ "name": "queue::enqueue::after_put", "action": "1*return(boom)" }),
+                ))
+                .await?;
+            ensure!(code == StatusCode::OK, "arm after_put: {code} {body}");
 
-        let msgs: Vec<Value> = (0..40).map(|i| json!({ "body": { "i": i } })).collect();
-        let (code, _) = call(
-            http.post(format!("{url}/queues/crashq/messages"))
-                .bearer_auth(ADMIN_KEY)
-                .header("Idempotency-Key", "fp-retry-1")
-                .json(&json!({ "messages": msgs })),
-        )
-        .await?;
-        ensure!(code.is_server_error(), "expected 5xx from failpoint, got {code}");
+            let msgs: Vec<Value> = (0..40).map(|i| json!({ "body": { "i": i } })).collect();
+            let (code, _) = call(
+                http.post(format!("{url}/queues/crashq/messages"))
+                    .bearer_auth(ADMIN_KEY)
+                    .header("Idempotency-Key", "fp-retry-1")
+                    .json(&json!({ "messages": msgs })),
+            )
+            .await?;
+            ensure!(
+                code.is_server_error(),
+                "expected 5xx from failpoint, got {code}"
+            );
 
-        // Queue tailSeq must still be 0 after failed commit.
-        let (_, q) = call(http.get(format!("{url}/queues/crashq")).bearer_auth(ADMIN_KEY)).await?;
-        ensure!(q["tailSeq"] == 0, "tailSeq moved despite failpoint: {q}");
+            // Queue tailSeq must still be 0 after failed commit.
+            let (_, q) = call(
+                http.get(format!("{url}/queues/crashq"))
+                    .bearer_auth(ADMIN_KEY),
+            )
+            .await?;
+            ensure!(q["tailSeq"] == 0, "tailSeq moved despite failpoint: {q}");
 
-        // Retry with the same Idempotency-Key succeeds cleanly.
-        let (code, enq) = call(
-            http.post(format!("{url}/queues/crashq/messages"))
-                .bearer_auth(ADMIN_KEY)
-                .header("Idempotency-Key", "fp-retry-1")
-                .json(&json!({ "messages": msgs })),
-        )
-        .await?;
-        ensure!(code == StatusCode::OK && enq["endSeq"] == 40, "retry enqueue: {code} {enq}");
+            // Retry with the same Idempotency-Key succeeds cleanly.
+            let (code, enq) = call(
+                http.post(format!("{url}/queues/crashq/messages"))
+                    .bearer_auth(ADMIN_KEY)
+                    .header("Idempotency-Key", "fp-retry-1")
+                    .json(&json!({ "messages": msgs })),
+            )
+            .await?;
+            ensure!(
+                code == StatusCode::OK && enq["endSeq"] == 40,
+                "retry enqueue: {code} {enq}"
+            );
 
-        // 2. Arm `turn::queue::after_fire` (1*return) and resume: queue must still drain all 40 items.
-        let (code, body) = call(
-            http.post(&fp)
-                .bearer_auth(ADMIN_KEY)
-                .json(&json!({ "name": "turn::queue::after_fire", "action": "1*return(crash)" })),
-        )
-        .await?;
-        ensure!(code == StatusCode::OK, "arm after_fire: {code} {body}");
+            // 2. Arm `turn::queue::after_fire` (1*return) and resume: queue must still drain all 40 items.
+            let (code, body) =
+                call(http.post(&fp).bearer_auth(ADMIN_KEY).json(
+                    &json!({ "name": "turn::queue::after_fire", "action": "1*return(crash)" }),
+                ))
+                .await?;
+            ensure!(code == StatusCode::OK, "arm after_fire: {code} {body}");
 
-        let (code, body) = call(
-            http.post(format!("{url}/queues/crashq/resume"))
-                .bearer_auth(ADMIN_KEY),
-        )
-        .await?;
-        ensure!(code == StatusCode::OK, "resume crashq: {code} {body}");
+            let (code, body) = call(
+                http.post(format!("{url}/queues/crashq/resume"))
+                    .bearer_auth(ADMIN_KEY),
+            )
+            .await?;
+            ensure!(code == StatusCode::OK, "resume crashq: {code} {body}");
 
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
-        loop {
-            let (_, q) = call(http.get(format!("{url}/queues/crashq")).bearer_auth(ADMIN_KEY)).await?;
-            if q["cursorSeq"] == 40 && q["backlog"] == 0 {
-                break;
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+            loop {
+                let (_, q) = call(
+                    http.get(format!("{url}/queues/crashq"))
+                        .bearer_auth(ADMIN_KEY),
+                )
+                .await?;
+                if q["cursorSeq"] == 40 && q["backlog"] == 0 {
+                    break;
+                }
+                ensure!(
+                    tokio::time::Instant::now() < deadline,
+                    "crashq failed to drain: {q}"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
-            ensure!(tokio::time::Instant::now() < deadline, "crashq failed to drain: {q}");
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-        let (_, invs) = call(http.get(format!("{url}/invocations")).bearer_auth(ADMIN_KEY)).await?;
-        let count = invs.as_array().map(|a| a.len()).unwrap_or(0);
-        ensure!(count == 4, "expected exactly 4 batch invocations (no duplicates), got {count}");
+            let (_, invs) = call(
+                http.get(format!("{url}/invocations"))
+                    .bearer_auth(ADMIN_KEY),
+            )
+            .await?;
+            let count = invs.as_array().map(|a| a.len()).unwrap_or(0);
+            ensure!(
+                count == 4,
+                "expected exactly 4 batch invocations (no duplicates), got {count}"
+            );
 
-        // 3. Arm `queue::delete::after_mark` (1*return): first DELETE fails after marking
-        //    `deleting = true`; background `queue_feeder_loop` (or a retry DELETE) finishes
-        //    reclaiming the queue cleanly so no zombie `deleting` row remains.
-        let (code, body) = call(
-            http.post(&fp)
-                .bearer_auth(ADMIN_KEY)
-                .json(&json!({ "name": "queue::delete::after_mark", "action": "1*return(boom)" })),
-        )
-        .await?;
-        ensure!(code == StatusCode::OK, "arm delete_after_mark: {code} {body}");
+            // 3. Arm `queue::delete::after_mark` (1*return): first DELETE fails after marking
+            //    `deleting = true`; background `queue_feeder_loop` (or a retry DELETE) finishes
+            //    reclaiming the queue cleanly so no zombie `deleting` row remains.
+            let (code, body) =
+                call(http.post(&fp).bearer_auth(ADMIN_KEY).json(
+                    &json!({ "name": "queue::delete::after_mark", "action": "1*return(boom)" }),
+                ))
+                .await?;
+            ensure!(
+                code == StatusCode::OK,
+                "arm delete_after_mark: {code} {body}"
+            );
 
-        let (code, _) = call(
-            http.delete(format!("{url}/queues/crashq"))
-                .bearer_auth(ADMIN_KEY),
-        )
-        .await?;
-        ensure!(code.is_server_error(), "expected 5xx from delete::after_mark, got {code}");
+            let (code, _) = call(
+                http.delete(format!("{url}/queues/crashq"))
+                    .bearer_auth(ADMIN_KEY),
+            )
+            .await?;
+            ensure!(
+                code.is_server_error(),
+                "expected 5xx from delete::after_mark, got {code}"
+            );
 
-        let (code, body) = call(
-            http.delete(format!("{url}/queues/crashq"))
-                .bearer_auth(ADMIN_KEY),
-        )
-        .await?;
-        ensure!(
-            matches!(code, StatusCode::OK | StatusCode::ACCEPTED | StatusCode::NOT_FOUND),
-            "retry delete after mark: {code} {body}"
-        );
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            let (code, _) = call(http.get(format!("{url}/queues/crashq")).bearer_auth(ADMIN_KEY)).await?;
-            if code == StatusCode::NOT_FOUND {
-                break;
+            let (code, body) = call(
+                http.delete(format!("{url}/queues/crashq"))
+                    .bearer_auth(ADMIN_KEY),
+            )
+            .await?;
+            ensure!(
+                matches!(
+                    code,
+                    StatusCode::OK | StatusCode::ACCEPTED | StatusCode::NOT_FOUND
+                ),
+                "retry delete after mark: {code} {body}"
+            );
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let (code, _) = call(
+                    http.get(format!("{url}/queues/crashq"))
+                        .bearer_auth(ADMIN_KEY),
+                )
+                .await?;
+                if code == StatusCode::NOT_FOUND {
+                    break;
+                }
+                ensure!(
+                    tokio::time::Instant::now() < deadline,
+                    "queue still exists after delete: {code}"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
-            ensure!(tokio::time::Instant::now() < deadline, "queue still exists after delete: {code}");
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-        Ok(())
-    })
-    .await;
+            Ok(())
+        })
+        .await;
     node.shutdown().await;
     r
 }
