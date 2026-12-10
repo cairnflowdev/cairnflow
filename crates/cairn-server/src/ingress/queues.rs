@@ -813,8 +813,8 @@ async fn enqueue_inner(
         }
     }
 
-    // 5. Parse & synchronously validate all items (§4.2), using zero-DOM `RawValue` and
-    //    dropping the raw HTTP body immediately after parsing to bound peak RAM.
+    // 5. Parse HTTP body into `Vec<QueueMessage>` using zero-DOM `RawValue` and drop the
+    //    raw HTTP body immediately after decoding to bound peak RAM.
     let req: EnqueueBody =
         serde_json::from_slice(&body).map_err(|e| bad(format!("invalid enqueue body: {e}")))?;
     drop(body);
@@ -838,83 +838,18 @@ async fn enqueue_inner(
         )));
     }
     // Fast-path return when the header `Idempotency-Key` already matched in Step 2 (avoids
-    // item validation, encoding, and S3 PUT on retries).
+    // item validation, base64 decoding, encoding, and S3 PUT on retries).
     if let Some(hit) = prepared_idem {
-        return Ok(Json(serde_json::json!({
-            "startSeq": hit.start_seq,
-            "endSeq": hit.end_seq,
-            "tailSeq": view.head.tail_seq,
-            "deduplicated": true,
+        return Ok(Json(ack_json(QueueEnqueueAck {
+            start_seq: hit.start_seq,
+            end_seq: hit.end_seq,
+            tail_seq: view.head.tail_seq,
+            deduplicated: true,
         })));
     }
 
-    let snap = st.router.registry.snapshot();
-    let dep = snap.current(tenant.as_str(), &view.row.service);
-    let needs_key = dep.as_ref().is_some_and(|d| {
-        d.service(&view.row.service).is_some_and(|s| {
-            matches!(
-                s.ty,
-                crate::discovery::ServiceType::VirtualObject
-                    | crate::discovery::ServiceType::Workflow
-            )
-        })
-    });
-    let max_fire_bytes = crate::turn::queue::max_fire_bytes_for(limits.max_payload);
-    let now_ms = cairn_store::entropy::now_ms();
-
-    let mut items: Vec<ChunkItem> = Vec::with_capacity(req.messages.len());
-    let mut raw_bytes: u64 = 0;
-
+    let mut messages = Vec::with_capacity(req.messages.len());
     for (idx, m) in req.messages.into_iter().enumerate() {
-        let key = m.key.unwrap_or_default();
-        if key.len() > MAX_OBJECT_KEY_BYTES {
-            return Err(bad(format!(
-                "messages[{idx}].key is {} bytes (maximum {MAX_OBJECT_KEY_BYTES})",
-                key.len()
-            )));
-        }
-        if needs_key && key.is_empty() && view.row.default_key.is_empty() {
-            return Err(bad(format!(
-                "messages[{idx}].key is required for VirtualObject/Workflow target without defaultKey"
-            )));
-        }
-        let mut hdrs = Vec::new();
-        if let Some(map) = m.headers {
-            if map.len() > MAX_ITEM_HEADERS {
-                return Err(bad(format!(
-                    "messages[{idx}].headers has {} entries (maximum {MAX_ITEM_HEADERS})",
-                    map.len()
-                )));
-            }
-            for (k, v) in map {
-                if k.is_empty() || k.len() > MAX_HEADER_KEY_BYTES {
-                    return Err(bad(format!(
-                        "messages[{idx}] header key must be 1..={MAX_HEADER_KEY_BYTES} bytes"
-                    )));
-                }
-                if axum::http::header::HeaderName::from_bytes(k.as_bytes()).is_err() {
-                    return Err(bad(format!(
-                        "messages[{idx}] header name {k:?} is not a valid HTTP header name"
-                    )));
-                }
-                if k.to_ascii_lowercase().starts_with("cairnflow-") {
-                    return Err(bad(format!(
-                        "messages[{idx}] header {k:?} uses reserved prefix \"cairnflow-\""
-                    )));
-                }
-                if v.len() > MAX_HEADER_VALUE_BYTES {
-                    return Err(bad(format!(
-                        "messages[{idx}] header {k:?} value exceeds {MAX_HEADER_VALUE_BYTES} bytes"
-                    )));
-                }
-                if axum::http::header::HeaderValue::from_str(&v).is_err() {
-                    return Err(bad(format!(
-                        "messages[{idx}] header {k:?} value is not a valid HTTP header value"
-                    )));
-                }
-                hdrs.push((k, v));
-            }
-        }
         let (is_json, payload) = match (m.body, m.body_base64) {
             (Some(_), Some(_)) => {
                 return Err(bad(format!(
@@ -930,12 +865,131 @@ async fn enqueue_inner(
             }
             (None, None) => (true, Bytes::from_static(b"null")),
         };
+        messages.push(QueueMessage {
+            key: m.key,
+            headers: m.headers.map(|h| h.into_iter().collect()).unwrap_or_default(),
+            payload,
+            is_json,
+        });
+    }
+
+    let idem_hash = header_idem_hash.or_else(|| idem_key.as_deref().map(enqueue_idempotency_hash));
+    let ack = enqueue_tail(
+        &st,
+        &tenant,
+        scope.as_ref(),
+        &name,
+        id,
+        view,
+        &limits,
+        messages,
+        idem_hash,
+        header_idem_hash.is_some(),
+        req.match_seq,
+    )
+    .await?;
+    Ok(Json(ack_json(ack)))
+}
+
+fn ack_json(ack: QueueEnqueueAck) -> serde_json::Value {
+    serde_json::json!({
+        "startSeq": ack.start_seq,
+        "endSeq": ack.end_seq,
+        "tailSeq": ack.tail_seq,
+        "deduplicated": ack.deduplicated,
+    })
+}
+
+/// Shared enqueue tail used by both HTTP `POST .../queues/{name}/messages` and in-process
+/// [`QueueIngress::enqueue`]: validates keys/headers/rendered size, runs optional body-only
+/// idempotency pre-check, checks `matchSeq`/backlog caps, encodes inline or uploads segment
+/// chunk to object storage, and commits `QueueOp::AppendChunk` (with 1 retry on stale upload
+/// or epoch change).
+#[allow(clippy::too_many_arguments)]
+async fn enqueue_tail(
+    st: &AppState,
+    tenant: &cairn_store::TenantId,
+    scope: Option<&cairn_store::Scope>,
+    name: &str,
+    id: cairn_store::InvocationId,
+    view: QueueView,
+    limits: &cairn_engine::TenantLimit,
+    messages: Vec<QueueMessage>,
+    idem_hash: Option<[u8; 16]>,
+    idem_checked_in_prepare: bool,
+    match_seq: Option<u64>,
+) -> ApiResult<QueueEnqueueAck> {
+    let snap = st.router.registry.snapshot();
+    let dep = snap.current(tenant.as_str(), &view.row.service);
+    let needs_key = dep.as_ref().is_some_and(|d| {
+        d.service(&view.row.service).is_some_and(|s| {
+            matches!(
+                s.ty,
+                crate::discovery::ServiceType::VirtualObject
+                    | crate::discovery::ServiceType::Workflow
+            )
+        })
+    });
+    let max_fire_bytes = crate::turn::queue::max_fire_bytes_for(limits.max_payload);
+    let now_ms = cairn_store::entropy::now_ms();
+
+    let mut items: Vec<ChunkItem> = Vec::with_capacity(messages.len());
+    let mut raw_bytes: u64 = 0;
+
+    for (idx, m) in messages.into_iter().enumerate() {
+        let key = m.key.unwrap_or_default();
+        if key.len() > MAX_OBJECT_KEY_BYTES {
+            return Err(bad(format!(
+                "messages[{idx}].key is {} bytes (maximum {MAX_OBJECT_KEY_BYTES})",
+                key.len()
+            )));
+        }
+        if needs_key && key.is_empty() && view.row.default_key.is_empty() {
+            return Err(bad(format!(
+                "messages[{idx}].key is required for VirtualObject/Workflow target without defaultKey"
+            )));
+        }
+        if m.headers.len() > MAX_ITEM_HEADERS {
+            return Err(bad(format!(
+                "messages[{idx}].headers has {} entries (maximum {MAX_ITEM_HEADERS})",
+                m.headers.len()
+            )));
+        }
+        let mut hdrs = Vec::with_capacity(m.headers.len());
+        for (k, v) in m.headers {
+            if k.is_empty() || k.len() > MAX_HEADER_KEY_BYTES {
+                return Err(bad(format!(
+                    "messages[{idx}] header key must be 1..={MAX_HEADER_KEY_BYTES} bytes"
+                )));
+            }
+            if axum::http::header::HeaderName::from_bytes(k.as_bytes()).is_err() {
+                return Err(bad(format!(
+                    "messages[{idx}] header name {k:?} is not a valid HTTP header name"
+                )));
+            }
+            if k.to_ascii_lowercase().starts_with("cairnflow-") {
+                return Err(bad(format!(
+                    "messages[{idx}] header {k:?} uses reserved prefix \"cairnflow-\""
+                )));
+            }
+            if v.len() > MAX_HEADER_VALUE_BYTES {
+                return Err(bad(format!(
+                    "messages[{idx}] header {k:?} value exceeds {MAX_HEADER_VALUE_BYTES} bytes"
+                )));
+            }
+            if axum::http::header::HeaderValue::from_str(&v).is_err() {
+                return Err(bad(format!(
+                    "messages[{idx}] header {k:?} value is not a valid HTTP header value"
+                )));
+            }
+            hdrs.push((k, v));
+        }
         let item = ChunkItem {
             enqueued_ms: now_ms,
-            is_json,
+            is_json: m.is_json,
             object_key: key,
             headers: hdrs,
-            payload,
+            payload: m.payload,
         };
         let rendered = crate::turn::queue::rendered_single_item_bytes(
             &view.row.name,
@@ -960,16 +1014,16 @@ async fn enqueue_inner(
     let use_inline =
         (inline_bytes as usize) <= INLINE_THRESHOLD_BYTES && items.len() < INLINE_THRESHOLD_ITEMS;
 
-    // 6. Body-only idempotency pre-check before S3 PUT (header keys were already checked in
-    //    Step 2, and inline chunks skip this round-trip because there is no S3 PUT to avoid).
-    let idem_hash = header_idem_hash.or_else(|| idem_key.as_deref().map(enqueue_idempotency_hash));
-    if !use_inline && header_idem_hash.is_none() {
+    // 6. Body-only idempotency pre-check before S3 PUT (header/in-process keys were already
+    //    checked in `PrepareEnqueue`, and inline chunks skip this round-trip because there is
+    //    no S3 PUT to avoid).
+    if !use_inline && !idem_checked_in_prepare {
         if let Some(hash) = idem_hash {
             if let QueueAnswer::Idempotency(Some(hit)) = ask(
-                &st,
-                &tenant,
-                scope.as_ref(),
-                &name,
+                st,
+                tenant,
+                scope,
+                name,
                 QueueOp::CheckIdempotency {
                     id,
                     epoch: view.row.queue_epoch,
@@ -979,19 +1033,19 @@ async fn enqueue_inner(
             )
             .await?
             {
-                return Ok(Json(serde_json::json!({
-                    "startSeq": hit.start_seq,
-                    "endSeq": hit.end_seq,
-                    "tailSeq": view.head.tail_seq,
-                    "deduplicated": true,
-                })));
+                return Ok(QueueEnqueueAck {
+                    start_seq: hit.start_seq,
+                    end_seq: hit.end_seq,
+                    tail_seq: view.head.tail_seq,
+                    deduplicated: true,
+                });
             }
         }
     }
 
     // 7. Pre-check `matchSeq`, soft tenant-wide `max-queue-bytes=`, and per-queue
     //    `maxBacklogBytes` BEFORE any S3 PUT to prevent unbilled orphan chunk uploads.
-    if let Some(expected) = req.match_seq {
+    if let Some(expected) = match_seq {
         if expected != view.head.tail_seq {
             return Err(ApiError::coded(
                 StatusCode::CONFLICT,
@@ -1004,7 +1058,7 @@ async fn enqueue_inner(
         }
     }
     if let Some(cap) = limits.max_queue_bytes {
-        if st.queue_bytes_in_use(&tenant).saturating_add(raw_bytes) > cap {
+        if st.queue_bytes_in_use(tenant).saturating_add(raw_bytes) > cap {
             return Err(ApiError::coded(
                 StatusCode::TOO_MANY_REQUESTS,
                 Code::QueueBytesLimit,
@@ -1079,13 +1133,13 @@ async fn enqueue_inner(
             upload_started_ms,
             idempotency_hash: idem_hash,
             idempotency_ttl_ms: None,
-            match_seq: req.match_seq,
+            match_seq,
         };
         match ask(
-            &st,
-            &tenant,
-            scope.as_ref(),
-            &name,
+            st,
+            tenant,
+            scope,
+            name,
             QueueOp::AppendChunk {
                 id,
                 req: Box::new(commit_req),
@@ -1099,26 +1153,26 @@ async fn enqueue_inner(
                 end_seq,
                 tail_seq,
             }) => {
-                st.note_queue_delta(&tenant, 0, raw_bytes as i64);
+                st.note_queue_delta(tenant, 0, raw_bytes as i64);
                 crate::metrics::queues::enqueued(u64::from(count), raw_bytes);
-                return Ok(Json(serde_json::json!({
-                    "startSeq": start_seq,
-                    "endSeq": end_seq,
-                    "tailSeq": tail_seq,
-                    "deduplicated": false,
-                })));
+                return Ok(QueueEnqueueAck {
+                    start_seq,
+                    end_seq,
+                    tail_seq,
+                    deduplicated: false,
+                });
             }
             QueueAnswer::Appended(AppendChunkOutcome::Duplicate {
                 start_seq,
                 end_seq,
                 tail_seq,
             }) => {
-                return Ok(Json(serde_json::json!({
-                    "startSeq": start_seq,
-                    "endSeq": end_seq,
-                    "tailSeq": tail_seq,
-                    "deduplicated": true,
-                })));
+                return Ok(QueueEnqueueAck {
+                    start_seq,
+                    end_seq,
+                    tail_seq,
+                    deduplicated: true,
+                });
             }
             QueueAnswer::Appended(AppendChunkOutcome::Disabled) => {
                 return Err(ApiError::coded(
@@ -1127,7 +1181,7 @@ async fn enqueue_inner(
                     "gate queues/table is not enabled — `cairn-ctl cluster enable-queues`".into(),
                 ));
             }
-            QueueAnswer::Appended(AppendChunkOutcome::NotFound) => return Err(not_found(&name)),
+            QueueAnswer::Appended(AppendChunkOutcome::NotFound) => return Err(not_found(name)),
             QueueAnswer::Appended(AppendChunkOutcome::Deleting) => {
                 return Err(ApiError::coded(
                     StatusCode::CONFLICT,
@@ -1436,4 +1490,242 @@ pub(super) async fn internal_queues(
             .map_err(|e| bad(e.to_string()))?;
     let scope = scoped(q.get("scope").cloned())?;
     Ok(Json(local_queues(&st, &tenant, scope.as_ref()).await?))
+}
+
+// ─────────────────────────────────────────────────────────── In-process QueueIngress
+
+/// One message enqueued through [`QueueIngress::enqueue`].
+#[derive(Clone, Debug)]
+pub struct QueueMessage {
+    /// Optional VirtualObject/Workflow key (falls back to queue `defaultKey`).
+    pub key: Option<String>,
+    /// Optional HTTP headers delivered with the item (same validation as HTTP enqueue).
+    pub headers: Vec<(String, String)>,
+    /// Raw payload bytes (`is_json = true` for UTF-8 JSON bytes, `false` for opaque bytes).
+    pub payload: Bytes,
+    /// Whether `payload` is JSON (`true`) or opaque binary (`false`).
+    pub is_json: bool,
+}
+
+/// Request accepted by [`QueueIngress::enqueue`].
+#[derive(Clone, Debug)]
+pub struct QueueEnqueueRequest {
+    pub tenant: cairn_store::TenantId,
+    pub scope: Option<cairn_store::Scope>,
+    pub queue: String,
+    pub messages: Vec<QueueMessage>,
+    pub idempotency_key: Option<String>,
+    pub match_seq: Option<u64>,
+}
+
+/// Acknowledgement returned by [`QueueIngress::enqueue`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QueueEnqueueAck {
+    pub start_seq: u64,
+    pub end_seq: u64,
+    pub tail_seq: u64,
+    pub deduplicated: bool,
+}
+
+/// Error returned by [`QueueIngress::enqueue`].
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("queue enqueue failed ({status}): {message}")]
+pub struct QueueIngressError {
+    pub status: StatusCode,
+    pub code: Option<&'static str>,
+    pub message: String,
+    pub retry_after_ms: Option<u32>,
+    /// Present when this node does not lead the queue's range (`503`).
+    pub leader: Option<String>,
+}
+
+impl From<ApiError> for QueueIngressError {
+    fn from(e: ApiError) -> Self {
+        Self {
+            status: e.status,
+            code: e.code.map(Code::as_str),
+            message: e.public_message(),
+            retry_after_ms: e.overloaded.map(std::num::NonZeroU32::get),
+            leader: e.leader,
+        }
+    }
+}
+
+/// Byte footprint of an in-process batch used for `max-queue-batch-bytes` and `queue_inflight`
+/// backpressure: sums payload, key, and **all header keys and values** of every item.
+fn in_process_batch_bytes(messages: &[QueueMessage]) -> u64 {
+    messages.iter().fold(0u64, |acc, m| {
+        let headers_bytes: u64 = m
+            .headers
+            .iter()
+            .fold(0u64, |h, (k, v)| h.saturating_add(k.len() as u64).saturating_add(v.len() as u64));
+        acc.saturating_add(m.payload.len() as u64)
+            .saturating_add(m.key.as_deref().map_or(0, |k| k.len() as u64))
+            .saturating_add(headers_bytes)
+    })
+}
+
+/// In-process durable queue enqueue handle passed to node extensions (for example, event
+/// bridges pulling from Kafka/SQS/webhooks directly into a queue without HTTP loopback).
+///
+/// # Trust boundary & limits
+///
+/// Because callers run in-process inside the node, [`QueueIngress::enqueue`] **bypasses HTTP
+/// authentication** and **does not consume per-key HTTP rate-limit buckets**. Extensions are
+/// responsible for authenticating and rate-limiting external producers before calling it.
+///
+/// Every data-plane guardrail is enforced identically to `POST .../queues/{name}/messages`
+/// through the same shared enqueue tail: tenant state (`limited`/`suspended`/`deleting`/`purged`),
+/// `max-queue-batch-bytes` (counting payload, key, and all headers), node-wide and per-tenant
+/// `queue_inflight` backpressure, `max-queue-bytes`, `maxBacklogBytes`, idempotency,
+/// `matchSeq`, and per-item rendered fire size limits.
+#[derive(Clone)]
+pub struct QueueIngress {
+    state: AppState,
+}
+
+impl QueueIngress {
+    pub(crate) fn new(state: AppState) -> Self {
+        Self { state }
+    }
+
+    /// Enqueues a batch of messages into a durable queue without HTTP serialization overhead.
+    pub async fn enqueue(&self, req: QueueEnqueueRequest) -> Result<QueueEnqueueAck, QueueIngressError> {
+        self.enqueue_api(req).await.map_err(QueueIngressError::from)
+    }
+
+    async fn enqueue_api(&self, req: QueueEnqueueRequest) -> ApiResult<QueueEnqueueAck> {
+        let st = &self.state;
+        let tenant = req.tenant;
+        let scope = req.scope;
+        let name = req.queue;
+        check_name(&name)?;
+
+        if req.messages.is_empty() {
+            return Err(bad("messages must contain at least 1 item"));
+        }
+        if req.messages.len() > MAX_CHUNK_ITEMS as usize {
+            return Err(bad(format!(
+                "messages contains {} items (maximum {MAX_CHUNK_ITEMS} per request)",
+                req.messages.len()
+            )));
+        }
+
+        let limits = st
+            .tenant_settings
+            .as_ref()
+            .map(|t| t.limits_of(&tenant))
+            .unwrap_or_default();
+        let max_batch_bytes = limits
+            .max_queue_batch_bytes
+            .unwrap_or(DEFAULT_MAX_BATCH_BYTES);
+        let batch_bytes = in_process_batch_bytes(&req.messages);
+        if batch_bytes > max_batch_bytes {
+            return Err(ApiError::coded(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Code::PayloadTooLarge,
+                format!(
+                    "enqueue body {batch_bytes} bytes exceeds max-queue-batch-bytes ({max_batch_bytes} bytes)"
+                ),
+            ));
+        }
+
+        let idem_hash = req
+            .idempotency_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(enqueue_idempotency_hash);
+        let id = cairn_store::queue_id(&tenant, scope.as_ref(), &name);
+        let (view, prepared_idem) = match ask(
+            st,
+            &tenant,
+            scope.as_ref(),
+            &name,
+            QueueOp::PrepareEnqueue {
+                id,
+                key_hash: idem_hash,
+            },
+            None,
+        )
+        .await?
+        {
+            QueueAnswer::Prepared {
+                view: Some(v),
+                idempotency,
+            } => (v, idempotency),
+            QueueAnswer::Prepared { view: None, .. } => return Err(not_found(&name)),
+            other => return Err(unexpected(other)),
+        };
+        if view.row.deleting {
+            return Err(ApiError::coded(
+                StatusCode::CONFLICT,
+                Code::QueueDeleting,
+                "queue is currently being deleted".into(),
+            ));
+        }
+
+        let _inflight = st
+            .queue_inflight
+            .try_acquire(&tenant, batch_bytes)
+            .ok_or_else(|| {
+                ApiError::coded(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Code::QueueOverloaded,
+                    "queue enqueue buffer saturated — retry shortly".into(),
+                )
+                .retry_after_ms(OVERLOADED_RETRY_MS)
+            })?;
+
+        if let Some(ts) = st.tenant_settings.as_ref() {
+            let state = ts.limits().snapshot().of(&tenant).state;
+            if state.refuses_new_work() {
+                return Err(tenant_refused(cairn_engine::TenantRefusal::State(state)));
+            }
+        }
+
+        if let Some(hit) = prepared_idem {
+            return Ok(QueueEnqueueAck {
+                start_seq: hit.start_seq,
+                end_seq: hit.end_seq,
+                tail_seq: view.head.tail_seq,
+                deduplicated: true,
+            });
+        }
+
+        enqueue_tail(
+            st,
+            &tenant,
+            scope.as_ref(),
+            &name,
+            id,
+            view,
+            &limits,
+            req.messages,
+            idem_hash,
+            true,
+            req.match_seq,
+        )
+        .await
+    }
+}
+
+#[cfg(test)]
+mod in_process_tests {
+    use super::*;
+
+    #[test]
+    fn batch_bytes_counts_headers_key_and_payload() {
+        let msgs = vec![QueueMessage {
+            key: Some("k123".into()),
+            headers: vec![
+                ("x-a".into(), "12345".into()),
+                ("x-b".into(), "67890".into()),
+            ],
+            payload: Bytes::from_static(b"{}"),
+            is_json: true,
+        }];
+        // payload (2) + key (4) + headers (3+5 + 3+5 = 16) = 22
+        assert_eq!(in_process_batch_bytes(&msgs), 22);
+    }
 }

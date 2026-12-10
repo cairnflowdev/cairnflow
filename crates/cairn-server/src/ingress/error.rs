@@ -152,7 +152,7 @@ pub(super) enum Code {
 }
 
 impl Code {
-    fn as_str(self) -> &'static str {
+    pub(super) fn as_str(self) -> &'static str {
         match self {
             Code::StreamExpired => STREAM_EXPIRED,
             Code::SseLimit => "sse_limit",
