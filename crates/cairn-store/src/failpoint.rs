@@ -181,6 +181,8 @@ pub const NAMES: &[&str] = &[
     "ctl::enable_tenant_purge::raised",
     // The same gap in `cairn-ctl cluster enable-values`.
     "ctl::enable_values::raised",
+    // The same gap in `cairn-ctl cluster enable-queues`.
+    "ctl::enable_queues::raised",
     // Tenant purge: tripwire — a row carrying another tenant slipped into the engine's
     // row-delete batch.
     "tenant_purge::foreign_row",

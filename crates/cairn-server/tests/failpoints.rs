@@ -9374,6 +9374,77 @@ async fn enable_values_reruns_after_death_between_min_binary_and_gate() -> Resul
     Ok(())
 }
 
+/// Dying between raising `min_binary=13` and writing `queues=on` in
+/// `cairn-ctl cluster enable-queues`: old step-12 binaries are already blocked and the
+/// gate is not on yet; a rerun enables it, keeping the other gates intact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn enable_queues_reruns_after_death_between_min_binary_and_gate() -> Result<()> {
+    use {
+        cairn_store::migrate::{self, QUEUES_TABLE, VALUES},
+        slatedb::object_store::{
+            memory::InMemory, path::Path as ObjPath, ObjectStore, ObjectStoreExt, PutPayload,
+        },
+        std::sync::Arc,
+    };
+    let ctl = StepController::new();
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    store
+        .put(
+            &ObjPath::from("cluster-version"),
+            PutPayload::from(
+                "cairnflow-cluster-version/1\nversion=2\nmin_binary=12\ncall_prefix=on\ncall_placement=on\nstreams=on\nschedules=on\nkey_roles=on\ntenant_state=on\naudit=on\ntenant_purge=on\nvalues=on\n",
+            ),
+        )
+        .await?;
+    let cli = cairn_server::ctl::Ctl::new(cairn_store::ObjectStores::single(
+        cairn_store::StoreLocation::from_store(store.clone(), "", "memory://"),
+    ))
+    .with_clock(Arc::new(common::JumpClock::default()));
+    let opts = cairn_server::ctl::RepairOptions {
+        apply: true,
+        force: false,
+        who: "test@failpoints".into(),
+        command: "cairn-ctl cluster enable-queues --apply".into(),
+        expect_version: None,
+        now_ms: cairn_store::entropy::now_ms(),
+    };
+    let cv_now = || {
+        let store = store.clone();
+        async move {
+            Ok::<_, anyhow::Error>(
+                migrate::read_cluster_version(&store, &ObjPath::default())
+                    .await?
+                    .map(|(cv, _)| cv)
+                    .unwrap_or_default(),
+            )
+        }
+    };
+    {
+        let _die = ctl.fail("ctl::enable_queues::raised", "1*return(die)");
+        let r = cli.enable_queues(&opts).await;
+        ensure!(r.is_err(), "failpoint did not fire: {r:?}");
+    }
+    let cv = cv_now().await?;
+    ensure!(
+        cv.min_binary == QUEUES_TABLE && !cv.queues_on(),
+        "died mid-step: {cv:?}"
+    );
+    ensure!(
+        migrate::ensure_known(&store, &ObjPath::default(), VALUES)
+            .await
+            .is_err(),
+        "a step-12 binary passed the check after min_binary=13 was written"
+    );
+    let rep = cli.enable_queues(&opts).await?;
+    ensure!(rep.applied, "{rep:?}");
+    let cv = cv_now().await?;
+    ensure!(
+        cv.queues_on() && cv.values_on() && cv.tenant_purge_on() && cv.audit_on(),
+        "{cv:?}"
+    );
+    Ok(())
+}
+
 // ─────────────────── cross-range messages lost after a restore
 
 /// A one-node cluster with two ranges, SDK: `Caller/run` (object) = `ctx.call(Leaf/echo,

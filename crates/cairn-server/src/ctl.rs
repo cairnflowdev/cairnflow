@@ -601,6 +601,11 @@ pub struct ClusterStatus {
     pub values: bool,
     /// That gate's step — [`migrate::VALUES`].
     pub values_knows: u32,
+    /// The durable ingestion queues gate (`queues=on` and a sufficient `min_binary` —
+    /// [`migrate::ClusterVersion::queues_on`]).
+    pub queues: bool,
+    /// That gate's step — [`migrate::QUEUES_TABLE`].
+    pub queues_knows: u32,
     pub sessions: Vec<SessionView>,
 }
 
@@ -2008,6 +2013,8 @@ impl Ctl {
             tenant_purge_knows: migrate::TENANT_PURGE,
             values: cv.values_on(),
             values_knows: migrate::VALUES,
+            queues: cv.queues_on(),
+            queues_knows: migrate::QUEUES_TABLE,
             sessions: self.sessions(now).await?,
         })
     }
@@ -2728,6 +2735,25 @@ impl Ctl {
         .await
     }
 
+    /// `cluster enable-queues`: turns on the `queues/table` gate — refused while there is
+    /// a session of a binary not knowing step 13 (that binary would neither drain queues nor
+    /// decrement `Table::QueueInFlight` nor sweep `queues/` chunks), CAS `min_binary=13`,
+    /// wait, check again, CAS `queues=on`. Dying between the two CASes (failpoint
+    /// `ctl::enable_queues::raised`): running again finishes it.
+    pub async fn enable_queues(&self, opts: &RepairOptions) -> CtlResult<RepairReport> {
+        self.enable_gate(
+            opts,
+            &OneWayGate {
+                k: migrate::QUEUES_TABLE,
+                what: "durable queues gate",
+                failpoint: "ctl::enable_queues::raised",
+                on: migrate::ClusterVersion::queues_on,
+                set: |cv| cv.queues = true,
+            },
+        )
+        .await
+    }
+
     /// `cluster enable-tenant-purge`: turns on the `tenants/purge` gate — refused while
     /// there is a session of a binary not knowing step 11 (that binary reads `deleting` as
     /// `suspended`: it does not block reads and does not delete rows), CAS
@@ -3138,7 +3164,9 @@ impl Ctl {
         // One-way gates: v6 outbox rows, callers carrying the `cairnflow-call-placement`
         // marker, `Streams` rows or schedules may already be in the Db, the key registry
         // may already be `/2` — a binary not knowing that step must not start again.
-        let floor = if cv.values {
+        let floor = if cv.queues {
+            migrate::QUEUES_TABLE
+        } else if cv.values {
             migrate::VALUES
         } else if cv.tenant_purge {
             migrate::TENANT_PURGE
@@ -3177,8 +3205,10 @@ impl Ctl {
                 "one-way gate ({}) is on — min_binary cannot go below {floor}: the bucket may \
                  already hold things an older binary gets wrong (outbox v6 rows, callers carrying \
                  a placement marker, Streams rows, schedules, key registry /2, tenant state, audit \
-                 rows, deleting tenants, segmented values)",
-                if cv.values {
+                 rows, deleting tenants, segmented values, durable queues)",
+                if cv.queues {
+                    "queues"
+                } else if cv.values {
                     "values"
                 } else if cv.tenant_purge {
                     "tenant_purge"

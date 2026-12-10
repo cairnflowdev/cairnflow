@@ -248,6 +248,7 @@ async fn cluster_version_endpoint_reports_version_ledger_and_nodes() -> Result<(
                 && v["schedules"] == true
                 && v["keyRoles"] == true
                 && v["tenantState"] == true
+                && v["queues"] == true
                 && v["upgrading"].is_null(),
             "{v}"
         );
@@ -2535,7 +2536,6 @@ async fn old_binary_keeps_lift_marks_and_new_binary_does_not_misfire() -> Result
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "red until queues/table gate #13"]
 async fn lower_min_binary_refuses_to_drop_below_queues_gate_floor() -> Result<()> {
     use slatedb::object_store::{
         memory::InMemory, path::Path as ObjPath, ObjectStore, ObjectStoreExt, PutPayload,
