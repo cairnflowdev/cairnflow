@@ -856,6 +856,7 @@ Data-plane audit log of the tenant (`GET /audit`, last 24 hours): every action b
 | `QueueIdempotency` | — internal request-level enqueue deduplication ledger |
 | `QueueChunkRefs` | — internal O(1) chunk holder truth for DeleteProof |
 | `QueueInFlight` | — internal per-queue in-flight invocation set |
+| `QueueIdempExpiry` | — internal expiry-ordered enqueue idempotency scrub index |
 
 ## Feature coverage matrix
 

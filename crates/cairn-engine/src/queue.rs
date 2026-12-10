@@ -53,8 +53,8 @@ pub const MAX_SEGMENT_CHUNKS_PER_FIRE: usize = 8;
 /// Maximum rows deleted per bounded deletion step (`queue_delete_step`).
 pub const DELETE_CHUNK_LIMIT: usize = 512;
 
-/// Maximum expired idempotency rows inspected per bounded scrub tick.
-pub const IDEMP_SCRUB_LIMIT: usize = 256;
+/// Maximum expired idempotency rows scrubbed per bounded engine commit.
+pub const IDEMP_SCRUB_LIMIT: usize = 512;
 
 /// Maximum batch size allowed for a queue (`1..=1000`).
 pub const MAX_BATCH_SIZE: u32 = 1_000;

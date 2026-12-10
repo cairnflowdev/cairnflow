@@ -875,6 +875,35 @@ impl Mutations {
         )
     }
 
+    /// Writes a [`Table::QueueIdempExpiry`] row at `(id, epoch, expires_at_ms, key_hash)`.
+    pub fn put_queue_idemp_expiry(
+        &mut self,
+        id: &InvocationId,
+        epoch: u64,
+        expires_at_ms: u64,
+        key_hash: &[u8; 16],
+    ) -> &mut Self {
+        self.put(
+            "queue_idemp_expiry",
+            keyspace::queue_idemp_expiry(id, epoch, expires_at_ms, key_hash),
+            b"",
+        )
+    }
+
+    /// Deletes a [`Table::QueueIdempExpiry`] row at `(id, epoch, expires_at_ms, key_hash)`.
+    pub fn delete_queue_idemp_expiry(
+        &mut self,
+        id: &InvocationId,
+        epoch: u64,
+        expires_at_ms: u64,
+        key_hash: &[u8; 16],
+    ) -> &mut Self {
+        self.delete(
+            "queue_idemp_expiry",
+            keyspace::queue_idemp_expiry(id, epoch, expires_at_ms, key_hash),
+        )
+    }
+
     /// Writes a [`Table::QueueInFlight`] row at `(id, epoch, inv)`.
     pub fn put_queue_in_flight(
         &mut self,

@@ -33,7 +33,8 @@ pub struct QueueUpsert {
     pub batch_window_ms: u64,
     pub max_in_flight: u32,
     pub max_backlog_bytes: u64,
-    pub paused: bool,
+    /// `None` preserves the current pause state on update (and defaults to `false` on create).
+    pub paused: Option<bool>,
 }
 
 /// Outcome of [`Engine::queue_upsert`].
@@ -292,6 +293,7 @@ impl<S: RangeStore> Engine<S> {
         match existing {
             Some((row, _, _)) if row.deleting => Ok(QueueUpsertOutcome::Deleting),
             Some((mut row, old_due, mut head)) => {
+                let next_paused = spec.paused.unwrap_or(row.paused);
                 let mut next = QueueRow {
                     name: row.name.clone(),
                     tenant: row.tenant.clone(),
@@ -308,9 +310,9 @@ impl<S: RangeStore> Engine<S> {
                     batch_window_ms: spec.batch_window_ms,
                     max_in_flight: spec.max_in_flight,
                     max_backlog_bytes: spec.max_backlog_bytes,
-                    paused: spec.paused,
+                    paused: next_paused,
                     deleting: false,
-                    last_error: if !spec.paused && row.paused {
+                    last_error: if spec.paused == Some(false) && row.paused {
                         None
                     } else {
                         row.last_error.clone()
@@ -362,7 +364,7 @@ impl<S: RangeStore> Engine<S> {
                     batch_window_ms: spec.batch_window_ms,
                     max_in_flight: spec.max_in_flight,
                     max_backlog_bytes: spec.max_backlog_bytes,
-                    paused: spec.paused,
+                    paused: spec.paused.unwrap_or(false),
                     deleting: false,
                     last_error: None,
                     hash: [0u8; 16],
@@ -428,6 +430,7 @@ impl<S: RangeStore> Engine<S> {
         }
 
         // Authoritative idempotency check inside the engine lock.
+        let mut expired_idem_ts: Option<u64> = None;
         if let Some(hash) = &req.idempotency_hash {
             if let Some(existing) = self.queue_idempotency(&id, head.queue_epoch, hash).await? {
                 if existing.expires_at_ms > now_ms {
@@ -437,6 +440,7 @@ impl<S: RangeStore> Engine<S> {
                         tail_seq: head.tail_seq,
                     });
                 }
+                expired_idem_ts = Some(existing.expires_at_ms);
             }
         }
 
@@ -509,13 +513,17 @@ impl<S: RangeStore> Engine<S> {
             muts.put_queue_chunk_ref(&id, head.queue_epoch, chunk_gen, start_seq);
         }
         if let Some(hash) = &req.idempotency_hash {
+            if let Some(old_exp) = expired_idem_ts {
+                muts.delete_queue_idemp_expiry(&id, head.queue_epoch, old_exp, hash);
+            }
             let ttl = req.idempotency_ttl_ms.unwrap_or(DEFAULT_IDEMP_TTL_MS);
             let idem = QueueIdempRow {
                 start_seq,
                 end_seq,
                 expires_at_ms: now_ms.saturating_add(ttl),
             };
-            muts.put_queue_idempotency(&id, head.queue_epoch, hash, &idem.encode());
+            muts.put_queue_idempotency(&id, head.queue_epoch, hash, &idem.encode())
+                .put_queue_idemp_expiry(&id, head.queue_epoch, idem.expires_at_ms, hash);
         }
         muts.put_queue_head(&id, Some(old_due), new_due, &head.encode());
         // Payload-based billing units for new chunk commit (counted only once durable).
@@ -917,6 +925,23 @@ impl<S: RangeStore> Engine<S> {
                 }
             }
         }
+        // 3b. QueueIdempExpiry
+        if deleted < cap {
+            let exp_keys = self
+                .writer
+                .rows_under(
+                    &keyspace::queue_idemp_expiry_prefix(id, epoch),
+                    true,
+                    cap - deleted,
+                )
+                .await?;
+            for (k, _) in exp_keys {
+                if let Some((_, _, exp_ms, hash)) = keyspace::parse_queue_idemp_expiry(&k) {
+                    muts.delete_queue_idemp_expiry(id, epoch, exp_ms, &hash);
+                    deleted += 1;
+                }
+            }
+        }
         // 4. QueueInFlight
         if deleted < cap {
             let inflight = self
@@ -1014,39 +1039,32 @@ impl<S: RangeStore> Engine<S> {
         })
     }
 
-    /// Bounded key-order cursor scrub of expired `Table::QueueIdempotency` rows.
-    /// Returns `(deleted_count, next_cursor)` (`None` when the prefix wrapped around).
+    /// Bounded expiry-order scrub of expired `Table::QueueIdempotency` /
+    /// `Table::QueueIdempExpiry` rows with `expires_at_ms <= now_ms`.
+    /// Returns `(deleted_count, has_more)` where `has_more` indicates the scan hit `limit`.
     pub async fn queue_scrub_idempotency(
         &mut self,
         id: &InvocationId,
         epoch: u64,
-        after: Option<[u8; 16]>,
         now_ms: u64,
         limit: usize,
-    ) -> Result<(usize, Option<[u8; 16]>)> {
+    ) -> Result<(usize, bool)> {
         let rows = self
             .writer
-            .queue_idempotency_after(id, epoch, after, limit)
+            .queue_idemp_expired(id, epoch, now_ms, limit)
             .await?;
-        let next = if rows.len() == limit {
-            rows.last().map(|(h, _)| *h)
-        } else {
-            None
-        };
+        if rows.is_empty() {
+            return Ok((0, false));
+        }
+        let has_more = rows.len() == limit;
+        let deleted = rows.len();
         let mut muts = Mutations::new();
-        let mut deleted = 0usize;
-        for (hash, raw) in rows {
-            if let Ok(row) = QueueIdempRow::decode(&raw) {
-                if row.expires_at_ms <= now_ms {
-                    muts.delete_queue_idempotency(id, epoch, &hash);
-                    deleted += 1;
-                }
-            }
+        for (exp_ms, hash) in rows {
+            muts.delete_queue_idemp_expiry(id, epoch, exp_ms, &hash)
+                .delete_queue_idempotency(id, epoch, &hash);
         }
-        if deleted > 0 {
-            self.writer.commit(muts).await?;
-        }
-        Ok((deleted, next))
+        self.writer.commit(muts).await?;
+        Ok((deleted, has_more))
     }
 
     /// Bounded self-healing reconciliation for `Table::QueueInFlight` (§5.4.5): scans only

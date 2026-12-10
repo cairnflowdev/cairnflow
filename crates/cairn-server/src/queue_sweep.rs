@@ -159,12 +159,13 @@ impl Sweep<'_> {
             .await;
             let token = match asked {
                 Ok(Ok(Ok(token))) => token,
+                // Temporarily unprovable (e.g., range splitting/merging or table moved): defer
+                // without deleting or firing the `queue::delete_live` tripwire (Rule 5: keep).
                 Ok(Ok(Err(why))) => {
-                    for (r, entry) in batch {
-                        if let Some(entry) = entry {
-                            self.release(r, entry, &why, round).await?;
-                        }
-                    }
+                    tracing::debug!(
+                        reason = %why,
+                        "queue_sweep: deferring batch while chunk ref state is unprovable"
+                    );
                     continue;
                 }
                 // Not leader, range changing, or timeout: keep everything in this batch.

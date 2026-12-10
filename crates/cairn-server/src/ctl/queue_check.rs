@@ -65,6 +65,7 @@ pub(super) async fn collect(
     range: u32,
     facts: &mut Facts,
 ) -> cairn_store::Result<()> {
+    let mut local_in_flight: Vec<InvocationId> = Vec::new();
     reader
         .scan_fold(&[], |k, v| {
             match keys::table_of(k) {
@@ -157,19 +158,27 @@ pub(super) async fn collect(
                         .entry((id, epoch))
                         .or_default()
                         .push((inv, range));
-                }
-                Some(Table::InvocationStatus) => {
-                    if let Some(inv) = keys::parse_invocation_status(k) {
-                        let term = InvocationStatus::decode(bytes::Bytes::copy_from_slice(v))
-                            .is_some_and(|s| s.is_terminal());
-                        facts.inv_terminal.insert(inv, term);
-                    }
+                    local_in_flight.push(inv);
                 }
                 _ => {}
             }
             true
         })
-        .await
+        .await?;
+
+    // Point-GET only the InvocationStatus rows referenced by `Table::QueueInFlight` in this
+    // range (scoped queues always co-locate queue and invocation under the same owner_pk),
+    // keeping memory O(in_flight) instead of O(all historical invocations).
+    for inv in local_in_flight {
+        if facts.inv_terminal.contains_key(&inv) {
+            continue;
+        }
+        if let Some((raw, _)) = reader.get_meta(&keys::invocation_status(&inv)).await? {
+            let term = InvocationStatus::decode(raw).is_some_and(|s| s.is_terminal());
+            facts.inv_terminal.insert(inv, term);
+        }
+    }
+    Ok(())
 }
 
 /// Compares collected queue facts against `queues/` objects and trash entries, emitting

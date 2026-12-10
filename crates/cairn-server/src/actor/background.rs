@@ -1141,14 +1141,13 @@ pub(super) async fn queue_feeder_loop(sh: Shared) {
     const SCAN_PAGE: usize = 32;
     const MAX_FIRES_PER_PASS: usize = 64;
     const HOUSEKEEPING_EVERY: Duration = Duration::from_secs(60);
+    const HOUSEKEEPING_CATCHUP: Duration = Duration::from_millis(250);
     const RECONCILE_STUCK_AFTER: Duration = Duration::from_secs(60);
-    const IDEMP_SCRUB_EVERY_TICKS: u32 = 5;
+    const MAX_IDEMP_SCRUB_CHUNKS_PER_TICK: usize = 16;
 
     let mut deferred: BTreeMap<InvocationId, (tokio::time::Instant, Duration)> = BTreeMap::new();
     let mut reconcile_seen: BTreeMap<InvocationId, tokio::time::Instant> = BTreeMap::new();
-    let mut idemp_cursors: BTreeMap<InvocationId, Option<[u8; 16]>> = BTreeMap::new();
     let mut maint_cursor: Option<(u64, InvocationId)> = None;
-    let mut maint_ticks: u32 = 0;
     let mut next_housekeeping = sh.clock.now().mono + HOUSEKEEPING_EVERY;
 
     // Wait for `tenant_limits` change notification if a source is attached; otherwise pend forever.
@@ -1230,7 +1229,6 @@ pub(super) async fn queue_feeder_loop(sh: Shared) {
                         Ok(QueueFireOutcome::DeletedStep { finished }) => {
                             deferred.remove(&id);
                             reconcile_seen.remove(&id);
-                            idemp_cursors.remove(&id);
                             if !finished {
                                 sh.queue_wake.wake_now();
                             }
@@ -1281,9 +1279,7 @@ pub(super) async fn queue_feeder_loop(sh: Shared) {
             // queues saturated at `max_in_flight`, plus expired `QueueIdempotency` scrub.
             let now_after = sh.clock.now();
             if now_after.mono >= next_housekeeping {
-                next_housekeeping = now_after.mono + HOUSEKEEPING_EVERY;
-                maint_ticks = maint_ticks.wrapping_add(1);
-                let do_idemp_scrub = maint_ticks.is_multiple_of(IDEMP_SCRUB_EVERY_TICKS);
+                let mut need_catchup = false;
 
                 let page = {
                     let engine = Lease::acquire(&sh.engine).await;
@@ -1301,11 +1297,13 @@ pub(super) async fn queue_feeder_loop(sh: Shared) {
                     }
                 };
                 if let Some((rows, next)) = page {
+                    if next.is_some() {
+                        need_catchup = true;
+                    }
                     maint_cursor = next;
                     for (_, id, row, head) in rows {
                         if row.deleting {
                             reconcile_seen.remove(&id);
-                            idemp_cursors.remove(&id);
                             continue;
                         }
                         if row.max_in_flight > 0 && head.in_flight >= row.max_in_flight {
@@ -1353,29 +1351,23 @@ pub(super) async fn queue_feeder_loop(sh: Shared) {
                             reconcile_seen.remove(&id);
                         }
 
-                        if do_idemp_scrub {
-                            let cur = idemp_cursors.get(&id).copied().flatten();
+                        for _ in 0..MAX_IDEMP_SCRUB_CHUNKS_PER_TICK {
                             let r = {
                                 let mut engine = Lease::acquire(&sh.engine).await;
                                 engine
                                     .queue_scrub_idempotency(
                                         &id,
                                         head.queue_epoch,
-                                        cur,
                                         now_after.wall_ms(),
                                         IDEMP_SCRUB_LIMIT,
                                     )
                                     .await
                             };
                             match r {
-                                Ok((_, next_cur)) => {
-                                    if idemp_cursors.len() >= 256
-                                        && !idemp_cursors.contains_key(&id)
-                                    {
-                                        idemp_cursors.pop_first();
-                                    }
-                                    idemp_cursors.insert(id, next_cur);
+                                Ok((_, true)) => {
+                                    need_catchup = true;
                                 }
+                                Ok((_, false)) => break,
                                 Err(e) => {
                                     let ae = ActorError::from(e);
                                     if ae.is_fenced() {
@@ -1387,11 +1379,18 @@ pub(super) async fn queue_feeder_loop(sh: Shared) {
                                         error = %ae,
                                         "queue_feeder: idempotency scrub failed"
                                     );
+                                    break;
                                 }
                             }
                         }
                     }
                 }
+                next_housekeeping = now_after.mono
+                    + if need_catchup {
+                        HOUSEKEEPING_CATCHUP
+                    } else {
+                        HOUSEKEEPING_EVERY
+                    };
             }
         }
 

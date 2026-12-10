@@ -58,7 +58,7 @@ fn spec(name: &str, tenant: Option<&str>, scope: Option<&str>) -> QueueUpsert {
         batch_window_ms: 500,
         max_in_flight: if scope.is_some() { 2 } else { 0 },
         max_backlog_bytes: 0,
-        paused: false,
+        paused: None,
     }
 }
 
@@ -339,17 +339,80 @@ async fn exercise_queue_lifecycle<S: RangeStore>(mut eng: Engine<S>) {
         .unwrap();
     assert!(checked2.unreferenced().contains(&42));
 
-    // 6. Expired idempotency scrub deletes expired key after 12_000 ms.
-    let (scrubbed, next) = eng
-        .queue_scrub_idempotency(&qid, epoch, None, 12_001, 10)
+    // 6. Expired idempotency scrub deletes strictly in expiry order without scanning live rows.
+    let live_hash = enqueue_idempotency_hash("req-live");
+    eng.queue_append_chunk(
+        qid,
+        AppendChunkRequest {
+            expected_epoch: epoch,
+            count: 1,
+            raw_bytes: 16,
+            storage: ChunkStorage::Inline(Bytes::from_static(b"inline-live")),
+            idempotency_hash: Some(live_hash),
+            idempotency_ttl_ms: Some(60_000),
+            match_seq: None,
+            upload_started_ms: 12_000,
+        },
+        12_000,
+    )
+    .await
+    .unwrap();
+    let (scrubbed, has_more) = eng
+        .queue_scrub_idempotency(&qid, epoch, 12_001, 10)
         .await
         .unwrap();
     assert_eq!(scrubbed, 1);
-    assert_eq!(next, None);
+    assert!(!has_more);
+    assert!(eng
+        .queue_idempotency(&qid, epoch, &idem_hash)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(eng
+        .queue_idempotency(&qid, epoch, &live_hash)
+        .await
+        .unwrap()
+        .is_some());
+
+    // 6b. PUT with `paused: None` preserves paused state and `last_error`; explicit `Some(false)` resumes and clears it.
+    eng.queue_pause_error(&qid, "missing_chunk:0".into(), 12_500)
+        .await
+        .unwrap();
+    let mut keep_paused = spec("jobs", Some("acme"), Some("enrich"));
+    keep_paused.batch_size = 8;
+    keep_paused.paused = None;
+    let QueueUpsertOutcome::Updated(r_kept, _) =
+        eng.queue_upsert(qid, keep_paused, 12_600).await.unwrap()
+    else {
+        panic!("expected Updated");
+    };
+    assert!(
+        r_kept.paused,
+        "PUT without paused must preserve paused=true"
+    );
+    assert_eq!(
+        r_kept.last_error.as_deref(),
+        Some("missing_chunk:0"),
+        "PUT without paused must preserve last_error"
+    );
+    let mut resume_spec = spec("jobs", Some("acme"), Some("enrich"));
+    resume_spec.batch_size = 8;
+    resume_spec.paused = Some(false);
+    let QueueUpsertOutcome::Updated(r_resumed, _) =
+        eng.queue_upsert(qid, resume_spec, 12_700).await.unwrap()
+    else {
+        panic!("expected Updated");
+    };
+    assert!(!r_resumed.paused);
+    assert_eq!(r_resumed.last_error, None);
 
     // 7. Mark deleting arms Index::QueueDue at now_ms; bounded delete_step finishes removal.
     assert!(eng.queue_mark_deleting(&qid, 13_000).await.unwrap());
     assert_eq!(eng.queue_head(&qid).await.unwrap().unwrap().0, 13_000);
+    assert_eq!(
+        eng.queue_delete_step(&qid, 512).await.unwrap(),
+        DeleteStepOutcome::More { deleted_rows: 3 }
+    );
     assert_eq!(
         eng.queue_delete_step(&qid, 512).await.unwrap(),
         DeleteStepOutcome::Finished { deleted_rows: 0 }

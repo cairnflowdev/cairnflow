@@ -251,10 +251,16 @@ pub enum Table {
     /// Hot region (bounded by `max_in_flight`): atomic per-queue concurrency tracking and
     /// bounded self-healing reconciliation.
     QueueInFlight = 0x24,
+    /// **Expiry-ordered enqueue idempotency index**:
+    /// `queue_id[24] ‖ queue_epoch(u64 BE) ‖ expires_at_ms(u64 BE) ‖ key_hash[16] → empty`.
+    /// Bulk region: written and deleted atomically with [`Table::QueueIdempotency`] so the
+    /// background scrubber deletes strictly in expiry order in O(expired) time without
+    /// scanning live rows or inflating `Region::Hot`.
+    QueueIdempExpiry = 0x25,
 }
 
 impl Table {
-    pub const ALL: [Table; 31] = [
+    pub const ALL: [Table; 32] = [
         Table::InvocationStatus,
         Table::Journal,
         Table::State,
@@ -286,6 +292,7 @@ impl Table {
         Table::QueueIdempotency,
         Table::QueueChunkRefs,
         Table::QueueInFlight,
+        Table::QueueIdempExpiry,
     ];
 
     pub fn from_u8(b: u8) -> Option<Self> {
@@ -341,7 +348,8 @@ pub const fn region_of(table: Table) -> Region {
         | Table::Streams
         | Table::QueueChunks
         | Table::QueueIdempotency
-        | Table::QueueChunkRefs => Region::Bulk,
+        | Table::QueueChunkRefs
+        | Table::QueueIdempExpiry => Region::Bulk,
         _ => Region::Hot,
     }
 }
@@ -2096,6 +2104,55 @@ pub fn parse_queue_idempotency(key: &[u8]) -> Option<(InvocationId, u64, [u8; 16
     c.is_empty().then_some((id, epoch, hash))
 }
 
+/// Queue idempotency expiry row:
+/// `queue_idemp_expiry | queue_id | queue_epoch(u64 BE) | expires_at_ms(u64 BE) | key_hash[16]`.
+pub fn queue_idemp_expiry(
+    id: &InvocationId,
+    epoch: u64,
+    expires_at_ms: u64,
+    key_hash: &[u8; 16],
+) -> Vec<u8> {
+    let mut r = BytesMut::with_capacity(ID_LEN + 8 + 8 + 16);
+    r.put_slice(id);
+    r.put_u64(epoch);
+    r.put_u64(expires_at_ms);
+    r.put_slice(key_hash);
+    entity(own(id), Table::QueueIdempExpiry, &r)
+}
+
+/// Prefix for every idempotency expiry row of `(queue_id, queue_epoch)`.
+pub fn queue_idemp_expiry_prefix(id: &InvocationId, epoch: u64) -> Vec<u8> {
+    let mut r = BytesMut::with_capacity(ID_LEN + 8);
+    r.put_slice(id);
+    r.put_u64(epoch);
+    entity(own(id), Table::QueueIdempExpiry, &r)
+}
+
+/// Exclusive upper bound for expired [`Table::QueueIdempExpiry`] rows with
+/// `expires_at_ms <= now_ms`.
+pub fn queue_idemp_expiry_upper_bound(id: &InvocationId, epoch: u64, now_ms: u64) -> Vec<u8> {
+    match now_ms.checked_add(1) {
+        Some(next_ms) => {
+            let mut r = BytesMut::with_capacity(ID_LEN + 16);
+            r.put_slice(id);
+            r.put_u64(epoch);
+            r.put_u64(next_ms);
+            entity(own(id), Table::QueueIdempExpiry, &r)
+        }
+        None => crate::query_index::prefix_end(&queue_idemp_expiry_prefix(id, epoch)),
+    }
+}
+
+/// `(queue_id, queue_epoch, expires_at_ms, key_hash)` from a [`Table::QueueIdempExpiry`] key.
+pub fn parse_queue_idemp_expiry(key: &[u8]) -> Option<(InvocationId, u64, u64, [u8; 16])> {
+    let mut c = Cursor(entity_body(key, Table::QueueIdempExpiry)?);
+    let id = c.id()?;
+    let epoch = c.u64()?;
+    let expires_at_ms = c.u64()?;
+    let hash: [u8; 16] = c.take(16)?.try_into().ok()?;
+    c.is_empty().then_some((id, epoch, expires_at_ms, hash))
+}
+
 /// Queue chunk holder ref: `queue_chunk_refs | queue_id | queue_epoch(u64 BE) | chunk_gen(u64 BE)`.
 pub fn queue_chunk_ref(id: &InvocationId, epoch: u64, chunk_gen: u64) -> Vec<u8> {
     let mut r = BytesMut::with_capacity(ID_LEN + 16);
@@ -2582,7 +2639,8 @@ pub fn row_owner(key: &[u8]) -> RowOwner<'_> {
             | Table::QueueChunks
             | Table::QueueIdempotency
             | Table::QueueChunkRefs
-            | Table::QueueInFlight => by_id(Cursor(body).id()),
+            | Table::QueueInFlight
+            | Table::QueueIdempExpiry => by_id(Cursor(body).id()),
         };
     }
     if Region::of_key(key) != Some(Region::Derived) || key.len() < INDEX_HEADER_LEN {
@@ -2666,6 +2724,7 @@ mod tests {
             queue_head(&A),
             queue_chunk(&A, 1, 0),
             queue_idempotency(&A, 1, &[2; 16]),
+            queue_idemp_expiry(&A, 1, 500, &[2; 16]),
             queue_chunk_ref(&A, 1, 7),
             queue_in_flight(&A, 1, &B),
             crate::query_index::meta_key(&A),
@@ -2822,6 +2881,7 @@ mod tests {
             queue_head(&A),
             queue_chunk(&A, 1, 0),
             queue_idempotency(&A, 1, &[2; 16]),
+            queue_idemp_expiry(&A, 1, 500, &[2; 16]),
             queue_chunk_ref(&A, 1, 7),
             queue_in_flight(&A, 1, &B),
         ]
@@ -3033,6 +3093,7 @@ mod tests {
                     | Table::QueueChunks
                     | Table::QueueIdempotency
                     | Table::QueueChunkRefs
+                    | Table::QueueIdempExpiry
             ) {
                 Region::Bulk
             } else {
@@ -3068,6 +3129,20 @@ mod tests {
         assert_eq!(parse_queue_idempotency(&ik), Some((A, 42, hash)));
         assert!(ik.starts_with(&queue_idempotency_prefix(&A, 42)));
         assert_eq!(parse_queue_idempotency(&ik[..ik.len() - 1]), None);
+
+        let ek = queue_idemp_expiry(&A, 42, 5_000, &hash);
+        assert_eq!(parse_queue_idemp_expiry(&ek), Some((A, 42, 5_000, hash)));
+        assert!(ek.starts_with(&queue_idemp_expiry_prefix(&A, 42)));
+        assert!(ek < queue_idemp_expiry_upper_bound(&A, 42, 5_000));
+        assert!(
+            queue_idemp_expiry(&A, 42, 5_001, &hash)
+                >= queue_idemp_expiry_upper_bound(&A, 42, 5_000)
+        );
+        assert!(
+            queue_idemp_expiry(&A, 42, u64::MAX, &hash)
+                < queue_idemp_expiry_upper_bound(&A, 42, u64::MAX)
+        );
+        assert_eq!(parse_queue_idemp_expiry(&ek[..ek.len() - 1]), None);
 
         let rk = queue_chunk_ref(&A, 42, 999);
         assert_eq!(parse_queue_chunk_ref(&rk), Some((A, 42, 999)));

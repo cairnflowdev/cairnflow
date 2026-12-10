@@ -116,6 +116,29 @@ pub struct ChunkItem {
     pub payload: Bytes,
 }
 
+/// Exact uncompressed byte size of one `ChunkItem` inside the `cairnflow-qchunk/1` body
+/// (timestamp + flags + object_key + all headers + payload + length prefixes).
+pub fn item_encoded_bytes(item: &ChunkItem) -> u64 {
+    let mut n: u64 =
+        8 + 1 + 2 + (item.object_key.len() as u64) + 2 + 4 + (item.payload.len() as u64);
+    for (k, v) in &item.headers {
+        n = n
+            .saturating_add(2)
+            .saturating_add(k.len() as u64)
+            .saturating_add(2)
+            .saturating_add(v.len() as u64);
+    }
+    n
+}
+
+/// Exact uncompressed envelope byte size of `encode_chunk(items, false)`.
+pub fn chunk_uncompressed_bytes(items: &[ChunkItem]) -> u64 {
+    let items_bytes = items
+        .iter()
+        .fold(0u64, |acc, it| acc.saturating_add(item_encoded_bytes(it)));
+    (MAGIC.len() as u64 + 1 + 4).saturating_add(items_bytes)
+}
+
 /// Codec errors for `cairnflow-qchunk/1`.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ChunkError {
@@ -943,5 +966,12 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn chunk_uncompressed_bytes_matches_encoded_uncompressed_length() {
+        let items = sample_items();
+        let raw = encode_chunk(&items, false).unwrap();
+        assert_eq!(chunk_uncompressed_bytes(&items), raw.len() as u64);
     }
 }

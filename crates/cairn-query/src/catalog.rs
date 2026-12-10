@@ -80,6 +80,10 @@ pub const TABLE_COVERAGE: &[(Table, Covered)] = &[
         Table::QueueInFlight,
         Covered::Excluded("internal per-queue in-flight invocation set"),
     ),
+    (
+        Table::QueueIdempExpiry,
+        Covered::Excluded("internal expiry-ordered enqueue idempotency scrub index"),
+    ),
 ];
 
 /// Column docs of `sys_invocation`, in schema order.
