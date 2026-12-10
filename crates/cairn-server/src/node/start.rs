@@ -87,6 +87,9 @@ pub async fn start(cfg: NodeConfig) -> Result<RunningNode, Error> {
         deploy_no_rr_compression,
         deploy_require_compression,
         values,
+        store_decorator,
+        telemetry_sink,
+        extensions,
     } = cfg;
     // A caller's query must run in a child process but the node has no query runtime to
     // serve it ⇒ do not start — never silently run it in place (a security requirement;
@@ -119,6 +122,10 @@ pub async fn start(cfg: NodeConfig) -> Result<RunningNode, Error> {
     // Local directory (`--data-dir`): an exclusive lock, CAS emulated within the process —
     // before any operation on the store, gates included.
     let (stores, local_lock) = stores.exclusive_local()?;
+    let stores = match store_decorator {
+        Some(dec) => stores.map_stores(|tier, store| dec.decorate(tier, store)),
+        None => stores,
+    };
     let stores = match flush_interval {
         Some(every) => stores.with_flush_interval(every),
         None => stores,
@@ -151,7 +158,7 @@ pub async fn start(cfg: NodeConfig) -> Result<RunningNode, Error> {
     let pool = pool
         .with_turn_budget(limits.max_concurrent_turns)
         .with_tenant_turn_cap(limits.max_turns_per_tenant)
-        .with_streams(&streams)
+        .with_streams_and_telemetry(&streams, telemetry_sink)
         .with_egress(Arc::clone(&egress))
         .with_identity(identity.clone());
     let query_ranges = pool.query_ranges().clone();
@@ -586,24 +593,7 @@ pub async fn start(cfg: NodeConfig) -> Result<RunningNode, Error> {
     // The logged-out sessions book has its own freshness: a failed read only closes
     // cookie sessions, not keys.
     auth.keys.oidc().set_sessions_fresh_limit(refresh_every * 2);
-    tasks.push(
-        RefreshLoop {
-            deployments: deployments.clone(),
-            registry: registry.clone(),
-            handles: handles.clone(),
-            every: refresh_every,
-            keys: auth.keys.clone(),
-            settings: tenant_settings.clone(),
-            captures: handler_stats.captures().clone(),
-            windows: range_windows.clone(),
-            wals: wals.clone(),
-            session: session.clone(),
-            table: cluster.clone(),
-            etags: deploy_etags,
-            sync: registry_sync.clone(),
-        }
-        .spawn(),
-    );
+    let refresh_auth_keys = auth.keys.clone();
 
     // The follower read path. The poll period is the follower's staleness floor; each open
     // reader costs ~10 requests per period on the object store, and readers are only opened
@@ -696,10 +686,10 @@ pub async fn start(cfg: NodeConfig) -> Result<RunningNode, Error> {
     );
     let state = AppState::new_in_cluster(
         handles.clone(),
-        registry,
+        registry.clone(),
         cluster.clone(),
         routing.clone(),
-        Some(deployments),
+        Some(deployments.clone()),
         followers,
     )
     .with_rules(Some(rules))
@@ -723,7 +713,7 @@ pub async fn start(cfg: NodeConfig) -> Result<RunningNode, Error> {
     .with_windows(range_windows.clone())
     .with_auth(auth)
     .with_archive(archive)
-    .with_tenant_settings(Some(tenant_settings))
+    .with_tenant_settings(Some(tenant_settings.clone()))
     .with_tenant_purge(Some(purger))
     .with_audit(Some(audit_sink))
     .with_handler_stats(Some(handler_stats.clone()))
@@ -735,7 +725,7 @@ pub async fn start(cfg: NodeConfig) -> Result<RunningNode, Error> {
     }))
     .with_cluster_secret(cluster_secret.clone())
     .with_value_urls(value_urls)
-    .with_registry_sync(Some(registry_sync))
+    .with_registry_sync(Some(registry_sync.clone()))
     .with_control(Some(control))
     .with_scrub_last(Some(scrub_last))
     .with_streams(streams)
@@ -765,6 +755,79 @@ pub async fn start(cfg: NodeConfig) -> Result<RunningNode, Error> {
         })
         .pipe_workers(query_worker),
     ));
+    let (ext_shutdown_tx, ext_shutdown_rx) = tokio::sync::watch::channel(false);
+    let mut state = state;
+    let ext_ctx = if extensions.is_empty() {
+        None
+    } else {
+        let ctx = crate::ext::ExtensionContext {
+            stores: stores.clone(),
+            node_id: node_id.clone(),
+            tenant_settings: Some(tenant_settings.clone()),
+            queues: crate::ingress::QueueIngress::new(state.clone()),
+            shutdown: ext_shutdown_rx,
+        };
+        let mut extra_ingress = Vec::new();
+        let mut extra_internal = Vec::new();
+        let mut declared = Vec::new();
+        let mut reserved: Vec<&str> = ui_cfg.extra_reserved.clone();
+        for ext in &extensions {
+            let r = ext.routes(&ctx);
+            crate::ext::validate_declared_routes(ext.name(), &r.declared_routes)?;
+            reserved.extend(crate::ext::reserved_prefixes_from(&r.declared_routes));
+            reserved.extend(r.reserved_prefixes);
+            declared.extend(r.declared_routes);
+            if let Some(router) = r.ingress {
+                extra_ingress.push(router);
+            }
+            if let Some(router) = r.internal {
+                extra_internal.push(router);
+            }
+        }
+        crate::ui::check_base_path_with(&ui_cfg.base_path, &reserved)?;
+        let mut auth_with_ext = state.auth().clone();
+        auth_with_ext.extra_caps = crate::ext::compile_caps(declared.clone());
+        let extra_audit = crate::ext::compile_audit(declared);
+        state = state.with_auth(auth_with_ext).with_extensions(
+            extra_ingress,
+            extra_internal,
+            extra_audit,
+            extensions.clone(),
+        );
+        let mut started: Vec<Arc<dyn crate::ext::NodeExtension>> =
+            Vec::with_capacity(extensions.len());
+        for ext in &extensions {
+            if let Err(e) = ext.start(&ctx).await {
+                let _ = ext_shutdown_tx.send(true);
+                crate::ext::shutdown_extensions(&started, SHUTDOWN_STEP).await;
+                return Err(e.into());
+            }
+            started.push(Arc::clone(ext));
+        }
+        Some(ctx)
+    };
+
+    tasks.push(
+        RefreshLoop {
+            deployments,
+            registry,
+            handles: handles.clone(),
+            every: refresh_every,
+            keys: refresh_auth_keys,
+            settings: tenant_settings,
+            captures: handler_stats.captures().clone(),
+            windows: range_windows,
+            wals,
+            session: session.clone(),
+            table: cluster.clone(),
+            etags: deploy_etags,
+            sync: registry_sync,
+            extensions: extensions.clone(),
+            ext_ctx,
+        }
+        .spawn(),
+    );
+
     let (addr, internal_addr) = (ports.addr, ports.internal_addr);
     // Per-tenant usage counting for soft limits: idle while no tenant carries
     // `max-live=`/`max-artifact-bytes=`.
@@ -799,6 +862,8 @@ pub async fn start(cfg: NodeConfig) -> Result<RunningNode, Error> {
         stop_server: Some(stop_server),
         disk_cache: stores.disk_cache().cloned(),
         _local_lock: local_lock,
+        extensions,
+        ext_shutdown: ext_shutdown_tx,
     })
 }
 

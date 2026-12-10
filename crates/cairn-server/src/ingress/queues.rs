@@ -867,7 +867,10 @@ async fn enqueue_inner(
         };
         messages.push(QueueMessage {
             key: m.key,
-            headers: m.headers.map(|h| h.into_iter().collect()).unwrap_or_default(),
+            headers: m
+                .headers
+                .map(|h| h.into_iter().collect())
+                .unwrap_or_default(),
             payload,
             is_json,
         });
@@ -1555,10 +1558,10 @@ impl From<ApiError> for QueueIngressError {
 /// backpressure: sums payload, key, and **all header keys and values** of every item.
 fn in_process_batch_bytes(messages: &[QueueMessage]) -> u64 {
     messages.iter().fold(0u64, |acc, m| {
-        let headers_bytes: u64 = m
-            .headers
-            .iter()
-            .fold(0u64, |h, (k, v)| h.saturating_add(k.len() as u64).saturating_add(v.len() as u64));
+        let headers_bytes: u64 = m.headers.iter().fold(0u64, |h, (k, v)| {
+            h.saturating_add(k.len() as u64)
+                .saturating_add(v.len() as u64)
+        });
         acc.saturating_add(m.payload.len() as u64)
             .saturating_add(m.key.as_deref().map_or(0, |k| k.len() as u64))
             .saturating_add(headers_bytes)
@@ -1590,7 +1593,10 @@ impl QueueIngress {
     }
 
     /// Enqueues a batch of messages into a durable queue without HTTP serialization overhead.
-    pub async fn enqueue(&self, req: QueueEnqueueRequest) -> Result<QueueEnqueueAck, QueueIngressError> {
+    pub async fn enqueue(
+        &self,
+        req: QueueEnqueueRequest,
+    ) -> Result<QueueEnqueueAck, QueueIngressError> {
         self.enqueue_api(req).await.map_err(QueueIngressError::from)
     }
 

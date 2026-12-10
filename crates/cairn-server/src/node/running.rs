@@ -125,6 +125,10 @@ pub struct RunningNode {
     /// node's whole life. Declared **last**: dropped after everything else of
     /// the node.
     pub(super) _local_lock: Option<cairn_store::local::LocalLock>,
+    /// Extensions started on this node.
+    pub(super) extensions: Vec<Arc<dyn crate::ext::NodeExtension>>,
+    /// Shutdown signal observed by extensions via `ExtensionContext::shutdown`.
+    pub(super) ext_shutdown: tokio::sync::watch::Sender<bool>,
 }
 
 /// Wait limit for each shutdown step. Shutdown is cleanup, not a place
@@ -186,6 +190,10 @@ impl RunningNode {
         if let Some(tx) = self.stop_server.take() {
             let _ = tx.send(());
         }
+        // Notify extensions and await all of them concurrently under ONE shared
+        // SHUTDOWN_STEP budget before sealing engines and closing the cluster session.
+        let _ = self.ext_shutdown.send(true);
+        crate::ext::shutdown_extensions(&self.extensions, SHUTDOWN_STEP).await;
         self.tasks.stop().await;
         // Shut every range down **in parallel**: each seal waits for a WAL
         // flush to the object store (tens to hundreds of milliseconds), and

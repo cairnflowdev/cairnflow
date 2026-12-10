@@ -19,6 +19,7 @@ use {
     crate::ctl::{Ctl, CtlError, RepairOptions, RepairReport, TrashTarget, VerifyOptions},
     cairn_store::{ObjectStores, StoreLocation},
     serde::Serialize,
+    std::sync::Arc,
 };
 
 fn usage() -> ! {
@@ -309,7 +310,10 @@ fn parse(argv: &[String]) -> Args {
     a
 }
 
-fn stores(a: &Args) -> Result<ObjectStores, CtlError> {
+fn stores(
+    a: &Args,
+    decorator: Option<&Arc<dyn crate::ext::StoreDecorator>>,
+) -> Result<ObjectStores, CtlError> {
     let uri = a
         .main_store
         .as_deref()
@@ -319,8 +323,12 @@ fn stores(a: &Args) -> Result<ObjectStores, CtlError> {
         Some(w) => ObjectStores::split(main, StoreLocation::parse(w)?)?,
         None => ObjectStores::single(main),
     };
-    Ok(match &a.prefix {
+    let s = match &a.prefix {
         Some(p) => s.at_prefix(p)?,
+        None => s,
+    };
+    Ok(match decorator {
+        Some(dec) => s.map_stores(|tier, store| dec.decorate(tier, store)),
         None => s,
     })
 }
@@ -374,8 +382,12 @@ fn print_repair(json: bool, r: &RepairReport) {
 
 /// Runs the command. `result` receives the JSON of the result (as `--json` prints it) for
 /// commands accepting `--report-to-bucket` ([`crate::ctl::REPORTABLE`]).
-async fn run(a: &Args, result: &mut Option<serde_json::Value>) -> Result<i32, CtlError> {
-    let ctl = Ctl::new(stores(a)?);
+async fn run(
+    a: &Args,
+    result: &mut Option<serde_json::Value>,
+    decorator: Option<&Arc<dyn crate::ext::StoreDecorator>>,
+) -> Result<i32, CtlError> {
+    let ctl = Ctl::new(stores(a, decorator)?);
     let mut keep = |v: serde_json::Result<serde_json::Value>| *result = v.ok();
     let cmd: Vec<&str> = a.rest.iter().map(String::as_str).collect();
     // A separate credential set only makes sense for the backup store; another command
@@ -954,7 +966,11 @@ fn exit_code(r: Result<i32, CtlError>) -> i32 {
 /// has no report yet) **before** running; runs; writes the report — even when the
 /// command fails. A command that finished but whose report could not be written ⇒ a
 /// non-zero exit code: whoever triggered it reads the report, not stdout.
-async fn run_reported(a: &Args, id: &str) -> i32 {
+async fn run_reported(
+    a: &Args,
+    id: &str,
+    decorator: Option<&Arc<dyn crate::ext::StoreDecorator>>,
+) -> i32 {
     let cmd: Vec<&str> = a.rest.iter().map(String::as_str).collect();
     if !crate::ctl::reportable(&cmd) {
         eprintln!(
@@ -963,7 +979,7 @@ async fn run_reported(a: &Args, id: &str) -> i32 {
         );
         return 2;
     }
-    let ctl = match stores(a) {
+    let ctl = match stores(a, decorator) {
         Ok(s) => Ctl::new(s),
         Err(e) => return exit_code(Err(e)),
     };
@@ -972,7 +988,7 @@ async fn run_reported(a: &Args, id: &str) -> i32 {
     }
     let started_ms = cairn_store::entropy::now_ms();
     let mut result = None;
-    let r = run(a, &mut result).await;
+    let r = run(a, &mut result, decorator).await;
     let error = r.as_ref().err().map(|e| match e {
         CtlError::Store(_) => format!("store error: {e}"),
         _ => e.to_string(),
@@ -1009,13 +1025,22 @@ async fn run_reported(a: &Args, id: &str) -> i32 {
     }
 }
 
+/// Runs the `cairn-ctl` CLI with an optional [`crate::ext::StoreDecorator`], returning
+/// the process exit code.
+pub async fn run_with_decorator(
+    argv: Vec<String>,
+    decorator: Option<Arc<dyn crate::ext::StoreDecorator>>,
+) -> i32 {
+    let a = parse(&argv);
+    match a.report_to_bucket.clone() {
+        Some(id) => run_reported(&a, &id, decorator.as_ref()).await,
+        None => exit_code(run(&a, &mut None, decorator.as_ref()).await),
+    }
+}
+
 /// Runs the `cairn-ctl` CLI from `std::env::args()`.
 pub async fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    let a = parse(&argv);
-    let code = match a.report_to_bucket.clone() {
-        Some(id) => run_reported(&a, &id).await,
-        None => exit_code(run(&a, &mut None).await),
-    };
+    let code = run_with_decorator(argv, None).await;
     std::process::exit(code);
 }

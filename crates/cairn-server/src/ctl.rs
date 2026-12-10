@@ -41,8 +41,8 @@ pub use backup::*;
 
 // The `--report-to-bucket` reports.
 mod audit_check;
-mod purge_check;
 pub mod cli;
+mod purge_check;
 mod queue_check;
 mod report;
 mod restore_check;

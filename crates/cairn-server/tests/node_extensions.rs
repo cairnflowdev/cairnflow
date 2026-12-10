@@ -1,0 +1,490 @@
+// Copyright (c) The Cairnflow Authors
+// SPDX-License-Identifier: BUSL-1.1
+//! Integration tests for node extension seams (`cairn_server::ext`), fail-closed auth,
+//! strict mutation-audit enforcement, bounded parallel shutdown & rollback, UI
+//! `runtime_config`, `StoreDecorator`, and in-process `QueueIngress`.
+
+#![allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "integration test outside deterministic simulation"
+)]
+
+mod common;
+
+use {
+    anyhow::{anyhow, ensure, Result},
+    axum::{routing::get, routing::post, Json, Router},
+    bytes::Bytes,
+    cairn_server::{
+        audit::Class,
+        auth::{AuthConfig, Capability, Caps, Need},
+        ext::{
+            BoxFuture, DeclaredRoute, ExtensionContext, ExtensionRoutes, NodeExtension,
+            StoreDecorator,
+        },
+        ingress::{QueueEnqueueRequest, QueueIngress, QueueMessage},
+        node::{self, NodeMode},
+        ui::UiConfig,
+    },
+    cairn_store::{StoreTier, TenantId},
+    sha2::{Digest, Sha256},
+    slatedb::object_store::ObjectStore,
+    std::{
+        sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            Arc, Mutex,
+        },
+        time::{Duration, Instant},
+    },
+};
+
+fn sha256_hex(s: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(s.as_bytes());
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+struct SampleExt {
+    started: AtomicBool,
+    stopped: AtomicBool,
+    refreshes: AtomicUsize,
+    captured_queues: Mutex<Option<QueueIngress>>,
+}
+
+impl SampleExt {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            started: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
+            refreshes: AtomicUsize::new(0),
+            captured_queues: Mutex::new(None),
+        })
+    }
+}
+
+impl NodeExtension for SampleExt {
+    fn name(&self) -> &'static str {
+        "sample"
+    }
+
+    fn routes(&self, _ctx: &ExtensionContext) -> ExtensionRoutes {
+        ExtensionRoutes {
+            ingress: Some(
+                Router::new()
+                    .route(
+                        "/ext-sample/ping",
+                        get(|| async { Json(serde_json::json!({"ok": true})) }),
+                    )
+                    .route(
+                        "/ext-sample/action",
+                        post(|| async { Json(serde_json::json!({"done": true})) }),
+                    ),
+            ),
+            internal: None,
+            declared_routes: vec![
+                DeclaredRoute {
+                    method: "GET",
+                    path: "/ext-sample/ping",
+                    need: Need::Any(Caps::of(&[Capability::Provision])),
+                    audit: None,
+                },
+                DeclaredRoute {
+                    method: "POST",
+                    path: "/ext-sample/action",
+                    need: Need::Any(Caps::of(&[Capability::Provision])),
+                    audit: Some(Class::Object("ext.sample.action")),
+                },
+            ],
+            reserved_prefixes: vec!["ext-sample"],
+        }
+    }
+
+    fn start<'a>(&'a self, ctx: &'a ExtensionContext) -> BoxFuture<'a, Result<(), String>> {
+        self.started.store(true, Ordering::SeqCst);
+        *self.captured_queues.lock().unwrap() = Some(ctx.queues.clone());
+        Box::pin(async { Ok(()) })
+    }
+
+    fn on_registry_refresh<'a>(&'a self, _ctx: &'a ExtensionContext) -> BoxFuture<'a, ()> {
+        self.refreshes.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {})
+    }
+
+    fn shutdown<'a>(&'a self) -> BoxFuture<'a, ()> {
+        self.stopped.store(true, Ordering::SeqCst);
+        Box::pin(async {})
+    }
+
+    fn render_metrics(&self, out: &mut String) {
+        out.push_str("# HELP cairnflow_ext_sample_up Sample extension metric.\n");
+        out.push_str("# TYPE cairnflow_ext_sample_up gauge\n");
+        out.push_str("cairnflow_ext_sample_up 1\n");
+    }
+}
+
+/// Extension routes enforce declared capabilities, render metrics, trigger lifecycle hooks,
+/// and never allow `Role::Metrics` outside `GET /metrics`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn extension_routes_auth_metrics_and_lifecycle() -> Result<()> {
+    let ext = SampleExt::new();
+    let admin_key = "cf_boot_secret_0123456789_00000000000000000000";
+    let provision_key = "cf_prov_secret_0123456789_00000000000000000000";
+    let metrics_key = "cf_metr_secret_0123456789_00000000000000000000";
+
+    let mut cfg = common::test_config(NodeMode::single(1));
+    cfg.auth = AuthConfig {
+        required: true,
+        admin_key: None,
+        cluster_secret: None,
+        metrics_key: Some(metrics_key.into()),
+        admin_key_sha256: Some(sha256_hex(admin_key)),
+        provision_key_sha256: Some(sha256_hex(provision_key)),
+    };
+    cfg.extensions.push(ext.clone());
+    cfg.deploy_refresh = Duration::from_millis(100);
+
+    let running = node::start(cfg).await.map_err(|e| anyhow!("{e}"))?;
+    ensure!(
+        ext.started.load(Ordering::SeqCst),
+        "extension did not start"
+    );
+
+    let client = reqwest::Client::new();
+    let base = running.url();
+
+    // Unauthenticated => 401.
+    let r = client.get(format!("{base}/ext-sample/ping")).send().await?;
+    ensure!(r.status() == 401, "expected 401, got {}", r.status());
+
+    // Metrics token => 403 on extension route, 200 on /metrics with extension metric.
+    let r = client
+        .get(format!("{base}/ext-sample/ping"))
+        .bearer_auth(metrics_key)
+        .send()
+        .await?;
+    ensure!(
+        r.status() == 403,
+        "metrics token must be refused: {}",
+        r.status()
+    );
+
+    let m = client
+        .get(format!("{base}/metrics"))
+        .bearer_auth(metrics_key)
+        .send()
+        .await?
+        .text()
+        .await?;
+    ensure!(
+        m.contains("cairnflow_ext_sample_up 1"),
+        "missing ext metric"
+    );
+
+    // Provision token => 200 on GET and POST extension routes.
+    let r = client
+        .get(format!("{base}/ext-sample/ping"))
+        .bearer_auth(provision_key)
+        .send()
+        .await?;
+    ensure!(
+        r.status() == 200,
+        "provision key expected 200, got {}",
+        r.status()
+    );
+
+    let r = client
+        .post(format!("{base}/ext-sample/action"))
+        .bearer_auth(provision_key)
+        .send()
+        .await?;
+    ensure!(
+        r.status() == 200,
+        "provision key expected 200 on POST, got {}",
+        r.status()
+    );
+
+    // Wait briefly for at least one healthy registry refresh round.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    ensure!(
+        ext.refreshes.load(Ordering::SeqCst) >= 1,
+        "expected refresh callback"
+    );
+
+    running.shutdown().await;
+    ensure!(
+        ext.stopped.load(Ordering::SeqCst),
+        "extension shutdown not called"
+    );
+    Ok(())
+}
+
+/// `node::start` refuses a mutating extension route that omits an audit classification,
+/// and refuses any extension route colliding with a core route.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn node_start_refuses_unaudited_mutation_and_core_collision() -> Result<()> {
+    struct UnauditedMutExt;
+    impl NodeExtension for UnauditedMutExt {
+        fn name(&self) -> &'static str {
+            "unaudited"
+        }
+        fn routes(&self, _ctx: &ExtensionContext) -> ExtensionRoutes {
+            ExtensionRoutes {
+                ingress: Some(Router::new().route("/ext-bad/write", post(|| async { "ok" }))),
+                declared_routes: vec![DeclaredRoute {
+                    method: "POST",
+                    path: "/ext-bad/write",
+                    need: Need::Any(Caps::of(&[Capability::Cluster])),
+                    audit: None,
+                }],
+                ..Default::default()
+            }
+        }
+    }
+
+    let mut cfg = common::test_config(NodeMode::single(1));
+    cfg.extensions.push(Arc::new(UnauditedMutExt));
+    let err = match node::start(cfg).await {
+        Ok(running) => {
+            running.shutdown().await;
+            anyhow::bail!("node::start must reject unaudited mutation route");
+        }
+        Err(e) => e.to_string(),
+    };
+    ensure!(
+        err.contains("audit::Class"),
+        "expected audit::Class error, got: {err}"
+    );
+
+    struct CoreShadowExt;
+    impl NodeExtension for CoreShadowExt {
+        fn name(&self) -> &'static str {
+            "shadow"
+        }
+        fn routes(&self, _ctx: &ExtensionContext) -> ExtensionRoutes {
+            ExtensionRoutes {
+                declared_routes: vec![DeclaredRoute {
+                    method: "GET",
+                    path: "/admin/keys",
+                    need: Need::Open,
+                    audit: None,
+                }],
+                ..Default::default()
+            }
+        }
+    }
+
+    let mut cfg = common::test_config(NodeMode::single(1));
+    cfg.extensions.push(Arc::new(CoreShadowExt));
+    let err = match node::start(cfg).await {
+        Ok(running) => {
+            running.shutdown().await;
+            anyhow::bail!("node::start must reject core route collision");
+        }
+        Err(e) => e.to_string(),
+    };
+    ensure!(
+        err.contains("collides with a core route"),
+        "expected collision error, got: {err}"
+    );
+    Ok(())
+}
+
+/// When extension N+1 fails in `start()`, already-started extensions 1..N receive
+/// `shutdown()` before `node::start` returns the error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn partial_extension_startup_rolls_back_started_extensions() -> Result<()> {
+    struct GoodExt {
+        started: AtomicBool,
+        stopped: AtomicBool,
+    }
+    impl NodeExtension for GoodExt {
+        fn name(&self) -> &'static str {
+            "good"
+        }
+        fn start<'a>(&'a self, _ctx: &'a ExtensionContext) -> BoxFuture<'a, Result<(), String>> {
+            self.started.store(true, Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        }
+        fn shutdown<'a>(&'a self) -> BoxFuture<'a, ()> {
+            self.stopped.store(true, Ordering::SeqCst);
+            Box::pin(async {})
+        }
+    }
+    struct FailingExt;
+    impl NodeExtension for FailingExt {
+        fn name(&self) -> &'static str {
+            "failing"
+        }
+        fn start<'a>(&'a self, _ctx: &'a ExtensionContext) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async { Err("boom".into()) })
+        }
+    }
+
+    let good = Arc::new(GoodExt {
+        started: AtomicBool::new(false),
+        stopped: AtomicBool::new(false),
+    });
+    let mut cfg = common::test_config(NodeMode::single(1));
+    cfg.extensions.push(good.clone());
+    cfg.extensions.push(Arc::new(FailingExt));
+
+    let err = match node::start(cfg).await {
+        Ok(running) => {
+            running.shutdown().await;
+            anyhow::bail!("expected startup failure");
+        }
+        Err(e) => e.to_string(),
+    };
+    ensure!(err.contains("boom"), "unexpected error: {err}");
+    ensure!(
+        good.started.load(Ordering::SeqCst),
+        "good ext should have started"
+    );
+    ensure!(
+        good.stopped.load(Ordering::SeqCst),
+        "good ext must be shut down when a later extension fails to start"
+    );
+    Ok(())
+}
+
+/// Extension shutdowns run concurrently under one shared `SHUTDOWN_STEP` budget rather than
+/// sequentially summing `N * delay`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn extension_shutdowns_run_concurrently() -> Result<()> {
+    struct SlowShutdownExt(&'static str);
+    impl NodeExtension for SlowShutdownExt {
+        fn name(&self) -> &'static str {
+            self.0
+        }
+        fn shutdown<'a>(&'a self) -> BoxFuture<'a, ()> {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+            })
+        }
+    }
+
+    let mut cfg = common::test_config(NodeMode::single(1));
+    cfg.extensions.push(Arc::new(SlowShutdownExt("s1")));
+    cfg.extensions.push(Arc::new(SlowShutdownExt("s2")));
+    cfg.extensions.push(Arc::new(SlowShutdownExt("s3")));
+    let running = node::start(cfg).await.map_err(|e| anyhow!("{e}"))?;
+    let t0 = Instant::now();
+    running.shutdown().await;
+    let elapsed = t0.elapsed();
+    // Sequential would be >= 1200 ms; concurrent should finish well under 1000 ms.
+    ensure!(
+        elapsed < Duration::from_millis(1000),
+        "expected parallel shutdown (< 1 s), took {elapsed:?}"
+    );
+    Ok(())
+}
+
+/// `UiConfig::runtime_config` is served at `GET <base>/config.json` with `no-store`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ui_runtime_config_is_served_at_config_json() -> Result<()> {
+    let mut cfg = common::test_config(NodeMode::single(1));
+    cfg.auth = AuthConfig {
+        required: true,
+        admin_key: None,
+        cluster_secret: None,
+        metrics_key: None,
+        admin_key_sha256: Some(sha256_hex("cf_boot_secret_0123456789_00000000000000000000")),
+        provision_key_sha256: None,
+    };
+    cfg.ui = UiConfig {
+        enabled: true,
+        runtime_config: Some(
+            serde_json::json!({"mode": "cloud", "portal": "https://example.test"}),
+        ),
+        ..Default::default()
+    };
+    let running = node::start(cfg).await.map_err(|e| anyhow!("{e}"))?;
+    let r = reqwest::get(format!("{}/ui/config.json", running.url())).await?;
+    ensure!(r.status() == 200, "expected 200, got {}", r.status());
+    ensure!(
+        r.headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok())
+            == Some("no-store"),
+        "expected Cache-Control: no-store"
+    );
+    let body: serde_json::Value = r.json().await?;
+    ensure!(body["mode"] == "cloud", "unexpected config.json: {body}");
+    running.shutdown().await;
+    Ok(())
+}
+
+/// `StoreDecorator` wraps each tier opened by `node::start`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn store_decorator_wraps_opened_tiers() -> Result<()> {
+    struct CountingDecorator {
+        tiers: Mutex<Vec<StoreTier>>,
+    }
+    impl StoreDecorator for CountingDecorator {
+        fn decorate(&self, tier: StoreTier, store: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
+            self.tiers.lock().unwrap().push(tier);
+            store
+        }
+    }
+
+    let dec = Arc::new(CountingDecorator {
+        tiers: Mutex::new(Vec::new()),
+    });
+    let mut cfg = common::test_config(NodeMode::single(1));
+    cfg.store_decorator = Some(dec.clone());
+    let running = node::start(cfg).await.map_err(|e| anyhow!("{e}"))?;
+    let tiers = dec.tiers.lock().unwrap().clone();
+    ensure!(
+        tiers.contains(&StoreTier::Main),
+        "main tier not decorated: {tiers:?}"
+    );
+    running.shutdown().await;
+    Ok(())
+}
+
+/// In-process `QueueIngress::enqueue` shares validation with HTTP, including counting header
+/// bytes against `max-queue-batch-bytes`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queue_ingress_enforces_header_bytes_in_batch_limit() -> Result<()> {
+    let ext = SampleExt::new();
+    let mut cfg = common::test_config(NodeMode::single(1));
+    cfg.extensions.push(ext.clone());
+    let running = node::start(cfg).await.map_err(|e| anyhow!("{e}"))?;
+
+    let queues = ext
+        .captured_queues
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("QueueIngress captured");
+
+    // A batch whose payload is tiny (2 bytes) but whose headers exceed 2 MiB default cap
+    // must be rejected with 413 PayloadTooLarge before touching any queue.
+    let big_val = "x".repeat(4000);
+    let messages: Vec<QueueMessage> = (0..600)
+        .map(|_| QueueMessage {
+            key: None,
+            headers: vec![("x-pad".into(), big_val.clone())],
+            payload: Bytes::from_static(b"{}"),
+            is_json: true,
+        })
+        .collect();
+    let err = queues
+        .enqueue(QueueEnqueueRequest {
+            tenant: TenantId::default(),
+            scope: None,
+            queue: "events".into(),
+            messages,
+            idempotency_key: None,
+            match_seq: None,
+        })
+        .await
+        .expect_err("oversized header batch must be rejected");
+    ensure!(
+        err.status == reqwest::StatusCode::PAYLOAD_TOO_LARGE,
+        "expected 413 PayloadTooLarge, got {err:?}"
+    );
+    running.shutdown().await;
+    Ok(())
+}

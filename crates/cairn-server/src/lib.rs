@@ -38,6 +38,7 @@ pub mod discovery;
 pub mod drainer;
 pub mod egress;
 pub mod engine_pool;
+pub mod ext;
 pub mod flow;
 pub mod follower;
 pub mod gc;

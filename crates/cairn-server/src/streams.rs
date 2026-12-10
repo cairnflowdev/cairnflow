@@ -2056,20 +2056,10 @@ mod tests {
             traces: Mutex<Vec<Option<TenantId>>>,
         }
         impl crate::otel::TelemetrySink for RecordingSink {
-            fn on_trace(
-                &self,
-                tenant: Option<&TenantId>,
-                _id: &InvocationId,
-                _payload: &[u8],
-            ) {
+            fn on_trace(&self, tenant: Option<&TenantId>, _id: &InvocationId, _payload: &[u8]) {
                 self.traces.lock().unwrap().push(tenant.cloned());
             }
-            fn on_log(
-                &self,
-                tenant: Option<&TenantId>,
-                _id: &InvocationId,
-                _payload: &[u8],
-            ) {
+            fn on_log(&self, tenant: Option<&TenantId>, _id: &InvocationId, _payload: &[u8]) {
                 self.logs.lock().unwrap().push(tenant.cloned());
             }
         }
@@ -2094,10 +2084,7 @@ mod tests {
         hub.bind_tenant(&c_id, &acme, None);
         hub.append(&c_id, append(LOG, vec![rec(1, 0, 0, r#"{"m":"acme"}"#)]));
 
-        assert_eq!(
-            *sink.logs.lock().unwrap(),
-            vec![None, Some(acme)]
-        );
+        assert_eq!(*sink.logs.lock().unwrap(), vec![None, Some(acme)]);
         assert_eq!(
             *sink.traces.lock().unwrap(),
             vec![Some(TenantId::default())]
