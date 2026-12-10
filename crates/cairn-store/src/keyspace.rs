@@ -229,10 +229,32 @@ pub enum Table {
     /// **in the same commit** as the journal entry or [`Table::SegmentedState`] row pointing
     /// at the segment; the segment is PUT before the commit (AP-1). Hot region (small).
     ValueRefs = 0x1E,
+    /// **Durable ingestion queue definitions**: `queue_id[24] → QueueRow` (strict v1).
+    /// Hot region so listing and config reads stay fast; `queue_id` carries `queue_pk`
+    /// (`scope` pk when scoped, else hash of `(tenant, name)`).
+    Queues = 0x1F,
+    /// **Durable ingestion queue head**: `queue_id[24] → encode_due(next_due_ms, QueueHeadRow)`.
+    /// Hot region so [`PartitionWriter::rebuild_derived`] rebuilds [`Index::QueueDue`] via
+    /// [`decode_due`] without decoding `QueueHeadRow` or touching `Region::Bulk`.
+    QueueHead = 0x20,
+    /// **Durable ingestion queue chunks**: `queue_id[24] ‖ queue_epoch(u64 BE) ‖ start_seq(u64 BE)`.
+    /// Bulk region: backlog-proportional rows skipped during derived-index rebuild.
+    QueueChunks = 0x21,
+    /// **Request-level enqueue idempotency**: `queue_id[24] ‖ queue_epoch(u64 BE) ‖ key_hash[16]`.
+    /// Bulk region: bounded by 24h TTL and scrubbed incrementally.
+    QueueIdempotency = 0x22,
+    /// **O(1) segment chunk holder truth**: `queue_id[24] ‖ queue_epoch(u64 BE) ‖ chunk_gen(u64 BE) → start_seq(u64 BE)`.
+    /// Bulk region: committed and deleted atomically with its `Table::QueueChunks` row so
+    /// `DeleteProof::queue_chunk_unreferenced` proves unreferenced chunks in O(1) point GETs.
+    QueueChunkRefs = 0x23,
+    /// **Scoped queue in-flight invocations**: `queue_id[24] ‖ queue_epoch(u64 BE) ‖ invocation_id[24] → empty`.
+    /// Hot region (bounded by `max_in_flight`): atomic per-queue concurrency tracking and
+    /// bounded self-healing reconciliation.
+    QueueInFlight = 0x24,
 }
 
 impl Table {
-    pub const ALL: [Table; 25] = [
+    pub const ALL: [Table; 31] = [
         Table::InvocationStatus,
         Table::Journal,
         Table::State,
@@ -258,6 +280,12 @@ impl Table {
         Table::Audit,
         Table::SegmentedState,
         Table::ValueRefs,
+        Table::Queues,
+        Table::QueueHead,
+        Table::QueueChunks,
+        Table::QueueIdempotency,
+        Table::QueueChunkRefs,
+        Table::QueueInFlight,
     ];
 
     pub fn from_u8(b: u8) -> Option<Self> {
@@ -307,7 +335,13 @@ pub const HOT_AND_DERIVED_END: &[u8] = &[Region::Bulk as u8];
 /// proportional to the number of small rows, not to the data volume.
 pub const fn region_of(table: Table) -> Region {
     match table {
-        Table::Journal | Table::State | Table::SegmentedState | Table::Streams => Region::Bulk,
+        Table::Journal
+        | Table::State
+        | Table::SegmentedState
+        | Table::Streams
+        | Table::QueueChunks
+        | Table::QueueIdempotency
+        | Table::QueueChunkRefs => Region::Bulk,
         _ => Region::Hot,
     }
 }
@@ -364,6 +398,11 @@ pub enum Index {
     /// split/merge like every index. Code `0x80`: `0x0D..=0x7F` is the range of query
     /// indexes (`query_index::QUERY_CODES`).
     Audit = 0x80,
+    /// `due ‖ queue id` — from [`Table::QueueHead`]. Every live queue maintains a row here
+    /// (`due = u64::MAX` when idle, paused, or `in_flight`-saturated; `due = now_ms` while
+    /// `deleting == true`), serving as the feeder schedule, deletion reaper queue, and range
+    /// queue list without scanning the hot region.
+    QueueDue = 0x81,
     /// **Durable progress marks**: a single key (`0x01 ‖ 0xFD`) carrying the scan marks of
     /// the four due-ordered indexes and the three order indexes, stamped with the
     /// `writer_epoch` of the writer that wrote it. Lenient read: absent, broken, or a stamp
@@ -384,7 +423,7 @@ pub enum Index {
 
 impl Index {
     /// Every index ([`Self::REBUILT`] and the three range keys).
-    pub const ALL: [Index; 15] = [
+    pub const ALL: [Index; 16] = [
         Index::Timer,
         Index::Retry,
         Index::Purge,
@@ -397,6 +436,7 @@ impl Index {
         Index::Deployment,
         Index::ScheduleDue,
         Index::Audit,
+        Index::QueueDue,
         Index::Floors,
         Index::SealBarrier,
         Index::Ready,
@@ -407,7 +447,7 @@ impl Index {
     }
 
     /// The indexes rebuildable from the hot region.
-    pub const REBUILT: [Index; 12] = [
+    pub const REBUILT: [Index; 13] = [
         Index::Timer,
         Index::Retry,
         Index::Purge,
@@ -420,6 +460,7 @@ impl Index {
         Index::Deployment,
         Index::ScheduleDue,
         Index::Audit,
+        Index::QueueDue,
     ];
 }
 
@@ -1977,6 +2018,154 @@ pub fn parse_ix_schedule_due(key: &[u8]) -> Option<(u64, InvocationId)> {
     parse_due_id(key, Index::ScheduleDue)
 }
 
+// ─────────────────────────────────────────────────────── durable ingestion queues
+
+/// Queue definition row: `queues | queue_id → QueueRow` (no due prefix).
+pub fn queue(id: &InvocationId) -> Vec<u8> {
+    entity(own(id), Table::Queues, id)
+}
+
+/// `queue_id` from a [`Table::Queues`] key.
+pub fn parse_queue(key: &[u8]) -> Option<InvocationId> {
+    let mut c = Cursor(entity_body(key, Table::Queues)?);
+    let id = c.id()?;
+    c.is_empty().then_some(id)
+}
+
+/// Queue head row: `queue_head | queue_id → encode_due(next_due_ms, QueueHeadRow)`.
+pub fn queue_head(id: &InvocationId) -> Vec<u8> {
+    entity(own(id), Table::QueueHead, id)
+}
+
+/// `queue_id` from a [`Table::QueueHead`] key.
+pub fn parse_queue_head(key: &[u8]) -> Option<InvocationId> {
+    let mut c = Cursor(entity_body(key, Table::QueueHead)?);
+    let id = c.id()?;
+    c.is_empty().then_some(id)
+}
+
+/// Queue chunk row: `queue_chunks | queue_id | queue_epoch(u64 BE) | start_seq(u64 BE)`.
+pub fn queue_chunk(id: &InvocationId, epoch: u64, start_seq: u64) -> Vec<u8> {
+    let mut r = BytesMut::with_capacity(ID_LEN + 16);
+    r.put_slice(id);
+    r.put_u64(epoch);
+    r.put_u64(start_seq);
+    entity(own(id), Table::QueueChunks, &r)
+}
+
+/// Prefix for every chunk row of `(queue_id, queue_epoch)`.
+pub fn queue_chunks_prefix(id: &InvocationId, epoch: u64) -> Vec<u8> {
+    let mut r = BytesMut::with_capacity(ID_LEN + 8);
+    r.put_slice(id);
+    r.put_u64(epoch);
+    entity(own(id), Table::QueueChunks, &r)
+}
+
+/// `(queue_id, queue_epoch, start_seq)` from a [`Table::QueueChunks`] key.
+pub fn parse_queue_chunk(key: &[u8]) -> Option<(InvocationId, u64, u64)> {
+    let mut c = Cursor(entity_body(key, Table::QueueChunks)?);
+    let id = c.id()?;
+    let epoch = c.u64()?;
+    let start_seq = c.u64()?;
+    c.is_empty().then_some((id, epoch, start_seq))
+}
+
+/// Queue idempotency row: `queue_idempotency | queue_id | queue_epoch(u64 BE) | key_hash[16]`.
+pub fn queue_idempotency(id: &InvocationId, epoch: u64, key_hash: &[u8; 16]) -> Vec<u8> {
+    let mut r = BytesMut::with_capacity(ID_LEN + 8 + 16);
+    r.put_slice(id);
+    r.put_u64(epoch);
+    r.put_slice(key_hash);
+    entity(own(id), Table::QueueIdempotency, &r)
+}
+
+/// Prefix for every idempotency row of `(queue_id, queue_epoch)`.
+pub fn queue_idempotency_prefix(id: &InvocationId, epoch: u64) -> Vec<u8> {
+    let mut r = BytesMut::with_capacity(ID_LEN + 8);
+    r.put_slice(id);
+    r.put_u64(epoch);
+    entity(own(id), Table::QueueIdempotency, &r)
+}
+
+/// `(queue_id, queue_epoch, key_hash)` from a [`Table::QueueIdempotency`] key.
+pub fn parse_queue_idempotency(key: &[u8]) -> Option<(InvocationId, u64, [u8; 16])> {
+    let mut c = Cursor(entity_body(key, Table::QueueIdempotency)?);
+    let id = c.id()?;
+    let epoch = c.u64()?;
+    let hash: [u8; 16] = c.take(16)?.try_into().ok()?;
+    c.is_empty().then_some((id, epoch, hash))
+}
+
+/// Queue chunk holder ref: `queue_chunk_refs | queue_id | queue_epoch(u64 BE) | chunk_gen(u64 BE)`.
+pub fn queue_chunk_ref(id: &InvocationId, epoch: u64, chunk_gen: u64) -> Vec<u8> {
+    let mut r = BytesMut::with_capacity(ID_LEN + 16);
+    r.put_slice(id);
+    r.put_u64(epoch);
+    r.put_u64(chunk_gen);
+    entity(own(id), Table::QueueChunkRefs, &r)
+}
+
+/// Prefix for every chunk ref row of `(queue_id, queue_epoch)`.
+pub fn queue_chunk_refs_prefix(id: &InvocationId, epoch: u64) -> Vec<u8> {
+    let mut r = BytesMut::with_capacity(ID_LEN + 8);
+    r.put_slice(id);
+    r.put_u64(epoch);
+    entity(own(id), Table::QueueChunkRefs, &r)
+}
+
+/// `(queue_id, queue_epoch, chunk_gen)` from a [`Table::QueueChunkRefs`] key.
+pub fn parse_queue_chunk_ref(key: &[u8]) -> Option<(InvocationId, u64, u64)> {
+    let mut c = Cursor(entity_body(key, Table::QueueChunkRefs)?);
+    let id = c.id()?;
+    let epoch = c.u64()?;
+    let chunk_gen = c.u64()?;
+    c.is_empty().then_some((id, epoch, chunk_gen))
+}
+
+/// Queue in-flight row: `queue_in_flight | queue_id | queue_epoch(u64 BE) | invocation_id[24]`.
+pub fn queue_in_flight(id: &InvocationId, epoch: u64, inv: &InvocationId) -> Vec<u8> {
+    let mut r = BytesMut::with_capacity(ID_LEN + 8 + ID_LEN);
+    r.put_slice(id);
+    r.put_u64(epoch);
+    r.put_slice(inv);
+    entity(own(id), Table::QueueInFlight, &r)
+}
+
+/// Prefix for every in-flight row of `(queue_id, queue_epoch)`.
+pub fn queue_in_flight_prefix(id: &InvocationId, epoch: u64) -> Vec<u8> {
+    let mut r = BytesMut::with_capacity(ID_LEN + 8);
+    r.put_slice(id);
+    r.put_u64(epoch);
+    entity(own(id), Table::QueueInFlight, &r)
+}
+
+/// `(queue_id, queue_epoch, invocation_id)` from a [`Table::QueueInFlight`] key.
+pub fn parse_queue_in_flight(key: &[u8]) -> Option<(InvocationId, u64, InvocationId)> {
+    let mut c = Cursor(entity_body(key, Table::QueueInFlight)?);
+    let id = c.id()?;
+    let epoch = c.u64()?;
+    let inv = c.id()?;
+    c.is_empty().then_some((id, epoch, inv))
+}
+
+/// Queue due index row: `due_ms(u64 BE) | queue_id[24]`.
+pub fn ix_queue_due(due_ms: u64, id: &InvocationId) -> Vec<u8> {
+    index(Index::QueueDue, &due_id(due_ms, id))
+}
+
+/// Upper bound (exclusive) to scan every queue due at `now_ms`.
+pub fn ix_queue_due_upper_bound(now_ms: u64) -> Vec<u8> {
+    due_upper_bound(Index::QueueDue, now_ms)
+}
+
+/// `(due_ms, queue_id)` from a [`Index::QueueDue`] index key.
+pub fn parse_ix_queue_due(key: &[u8]) -> Option<(u64, InvocationId)> {
+    let mut c = Cursor(index_body(key, Index::QueueDue)?);
+    let due = c.u64()?;
+    let id = c.id()?;
+    c.is_empty().then_some((due, id))
+}
+
 // ─────────────────────────────────────────────────────── signal outbox
 
 /// A signal waiting to be sent: `signal_outbox | sender | entry_index`.
@@ -2387,7 +2576,13 @@ pub fn row_owner(key: &[u8]) -> RowOwner<'_> {
             | Table::Artifacts
             | Table::Schedules
             | Table::InvocationMeta
-            | Table::Audit => by_id(Cursor(body).id()),
+            | Table::Audit
+            | Table::Queues
+            | Table::QueueHead
+            | Table::QueueChunks
+            | Table::QueueIdempotency
+            | Table::QueueChunkRefs
+            | Table::QueueInFlight => by_id(Cursor(body).id()),
         };
     }
     if Region::of_key(key) != Some(Region::Derived) || key.len() < INDEX_HEADER_LEN {
@@ -2414,6 +2609,7 @@ pub fn row_owner(key: &[u8]) -> RowOwner<'_> {
         Index::Purge => id(parse_ix_purge(key).map(|(_, id)| id)),
         Index::Delayed => id(parse_ix_delayed(key).map(|(_, id, _)| id)),
         Index::ScheduleDue => id(parse_ix_schedule_due(key).map(|(_, id)| id)),
+        Index::QueueDue => id(parse_ix_queue_due(key).map(|(_, id)| id)),
         Index::VQueue => id(parse_ix_vqueue(key).map(|(.., id)| id)),
         Index::Invocations => id(parse_ix_invocation(key)),
         Index::Deployment => id(parse_ix_deployment(key).map(|(_, id)| id)),
@@ -2466,6 +2662,12 @@ mod tests {
             stream_chunk(&A, "$log", 0),
             artifact(&A, &[9; 32]),
             schedule(&A),
+            queue(&A),
+            queue_head(&A),
+            queue_chunk(&A, 1, 0),
+            queue_idempotency(&A, 1, &[2; 16]),
+            queue_chunk_ref(&A, 1, 7),
+            queue_in_flight(&A, 1, &B),
             crate::query_index::meta_key(&A),
             audit(&A, 1, 2),
             attachment(&A, &B, 1),
@@ -2487,6 +2689,7 @@ mod tests {
             ix_purge(5, &A),
             ix_delayed(5, &A, 1),
             ix_schedule_due(5, &A),
+            ix_queue_due(5, &A),
             ix_vqueue(b"q", Stage::Inbox, 1, &A),
             ix_invocation(&A),
             ix_deployment("d", &A),
@@ -2615,6 +2818,12 @@ mod tests {
                 &[4; 32],
                 5,
             ),
+            queue(&A),
+            queue_head(&A),
+            queue_chunk(&A, 1, 0),
+            queue_idempotency(&A, 1, &[2; 16]),
+            queue_chunk_ref(&A, 1, 7),
+            queue_in_flight(&A, 1, &B),
         ]
     }
 
@@ -2633,6 +2842,7 @@ mod tests {
             ix_deployment("dp_1", &A),
             ix_schedule_due(9, &A),
             ix_audit(&audit(&A, 1, 2)),
+            ix_queue_due(9, &A),
             derived_ready(),
         ]
     }
@@ -2809,14 +3019,20 @@ mod tests {
         assert_eq!(rest, &object_rest_bytes(&dt(), None, "Chat", "c1")[..]);
     }
 
-    /// The bulk region holds exactly Journal and State; every other entity table is in the
-    /// hot region.
+    /// The bulk region holds Journal, State, SegmentedState, Streams, and the three
+    /// backlog-proportional durable-queue tables; every other entity table is in the hot region.
     #[test]
     fn region_of_puts_journal_and_state_in_bulk() {
         for t in Table::ALL {
             let want = if matches!(
                 t,
-                Table::Journal | Table::State | Table::SegmentedState | Table::Streams
+                Table::Journal
+                    | Table::State
+                    | Table::SegmentedState
+                    | Table::Streams
+                    | Table::QueueChunks
+                    | Table::QueueIdempotency
+                    | Table::QueueChunkRefs
             ) {
                 Region::Bulk
             } else {
@@ -2824,6 +3040,50 @@ mod tests {
             };
             assert_eq!(region_of(t), want, "{t:?}");
         }
+    }
+
+    /// Every durable ingestion queue table and index key round-trips cleanly and rejects
+    /// truncated or trailing bytes.
+    #[test]
+    fn queue_keys_round_trip_and_prefixes_match() {
+        let qk = queue(&A);
+        assert_eq!(parse_queue(&qk), Some(A));
+        assert_eq!(parse_queue(&qk[..qk.len() - 1]), None);
+        let mut qk_extra = qk.clone();
+        qk_extra.push(0);
+        assert_eq!(parse_queue(&qk_extra), None);
+
+        let hk = queue_head(&A);
+        assert_eq!(parse_queue_head(&hk), Some(A));
+        assert_eq!(parse_queue_head(&hk[..hk.len() - 1]), None);
+
+        let ck = queue_chunk(&A, 42, 100);
+        assert_eq!(parse_queue_chunk(&ck), Some((A, 42, 100)));
+        assert!(ck.starts_with(&queue_chunks_prefix(&A, 42)));
+        assert!(!ck.starts_with(&queue_chunks_prefix(&A, 43)));
+        assert_eq!(parse_queue_chunk(&ck[..ck.len() - 1]), None);
+
+        let hash = [0xAB; 16];
+        let ik = queue_idempotency(&A, 42, &hash);
+        assert_eq!(parse_queue_idempotency(&ik), Some((A, 42, hash)));
+        assert!(ik.starts_with(&queue_idempotency_prefix(&A, 42)));
+        assert_eq!(parse_queue_idempotency(&ik[..ik.len() - 1]), None);
+
+        let rk = queue_chunk_ref(&A, 42, 999);
+        assert_eq!(parse_queue_chunk_ref(&rk), Some((A, 42, 999)));
+        assert!(rk.starts_with(&queue_chunk_refs_prefix(&A, 42)));
+        assert_eq!(parse_queue_chunk_ref(&rk[..rk.len() - 1]), None);
+
+        let fk = queue_in_flight(&A, 42, &B);
+        assert_eq!(parse_queue_in_flight(&fk), Some((A, 42, B)));
+        assert!(fk.starts_with(&queue_in_flight_prefix(&A, 42)));
+        assert_eq!(parse_queue_in_flight(&fk[..fk.len() - 1]), None);
+
+        let dk = ix_queue_due(1234, &A);
+        assert_eq!(parse_ix_queue_due(&dk), Some((1234, A)));
+        assert!(dk < ix_queue_due_upper_bound(1234));
+        assert!(ix_queue_due(1235, &A) >= ix_queue_due_upper_bound(1234));
+        assert!(ix_queue_due(u64::MAX, &A) >= ix_queue_due_upper_bound(u64::MAX));
     }
 
     /// The owner goes into the bytes: two different owners ⇒ two different keys, and the

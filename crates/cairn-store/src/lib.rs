@@ -78,9 +78,9 @@ pub mod writer_clock;
 pub use {
     cluster::{
         callee_invocation_id, callee_partition_key, decode_table, encode_table,
-        idempotent_invocation_id, make_invocation_id, partition_key_of, schedule_id,
-        schedule_manual_run_id, schedule_run_id, workflow_invocation_id, ClusterConfig,
-        TableUpdate, MAX_PARTITIONS,
+        idempotent_invocation_id, make_invocation_id, partition_key_of, queue_id, queue_run_id,
+        schedule_id, schedule_manual_run_id, schedule_run_id, workflow_invocation_id,
+        ClusterConfig, TableUpdate, MAX_PARTITIONS,
     },
     config::{
         atomic_put_by_scheme, split_keeps_l0_headroom, verified_gcs_endpoint, verified_s3_endpoint,
@@ -114,9 +114,9 @@ pub use {
         SessionId, WalKind, WalSegment,
     },
     partition_table::{
-        partition_key_for_callee, partition_key_for_callee_prefix, partition_key_for_schedule,
-        partition_key_for_target, PartitionKey, PartitionTable, RangeEntry, RangeId, RangeIntent,
-        CALLEE_PREFIX_MASK,
+        partition_key_for_callee, partition_key_for_callee_prefix, partition_key_for_queue,
+        partition_key_for_schedule, partition_key_for_target, PartitionKey, PartitionTable,
+        RangeEntry, RangeId, RangeIntent, CALLEE_PREFIX_MASK,
     },
     reader::{Freshness, PartitionReader, ReaderHealth, StallDetector},
     rules::{

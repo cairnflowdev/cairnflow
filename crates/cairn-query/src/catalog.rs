@@ -61,6 +61,31 @@ pub const TABLE_COVERAGE: &[(Table, Covered)] = &[
     (Table::SegmentedState, Covered::By(&["sys_state"])),
     // One row per (holder, segment) of the owner.
     (Table::ValueRefs, Covered::By(&["sys_value"])),
+    // Durable ingestion queue tables (RFC 0001; `sys_queue` lands in Milestone 3).
+    (
+        Table::Queues,
+        Covered::Excluded("internal until sys_queue lands (RFC 0001 Milestone 3)"),
+    ),
+    (
+        Table::QueueHead,
+        Covered::Excluded("internal until sys_queue lands (RFC 0001 Milestone 3)"),
+    ),
+    (
+        Table::QueueChunks,
+        Covered::Excluded("bulk queue chunk rows; inspected via queue head/metrics"),
+    ),
+    (
+        Table::QueueIdempotency,
+        Covered::Excluded("internal request-level enqueue deduplication ledger"),
+    ),
+    (
+        Table::QueueChunkRefs,
+        Covered::Excluded("internal O(1) chunk holder truth for DeleteProof"),
+    ),
+    (
+        Table::QueueInFlight,
+        Covered::Excluded("internal per-queue in-flight invocation set"),
+    ),
 ];
 
 /// Column docs of `sys_invocation`, in schema order.
