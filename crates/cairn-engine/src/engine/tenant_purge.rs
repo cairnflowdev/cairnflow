@@ -382,6 +382,16 @@ impl<S: RangeStore> Engine<S> {
                     });
             }
         }
+        if t.is_none() {
+            if let Some(raw) = self.writer.get(&keyspace::queue(id)).await? {
+                t = crate::queue::QueueRow::decode(&raw)
+                    .ok()
+                    .and_then(|row| match row.tenant {
+                        None => Some(TenantId::default()),
+                        Some(t) => TenantId::new(&t).ok(),
+                    });
+            }
+        }
         look.ids.insert(*id, t.clone());
         Ok(t)
     }
@@ -415,7 +425,7 @@ impl<S: RangeStore> Engine<S> {
             }
         }
         if found.is_none() {
-            for table in [Table::InvocationStatus, Table::Schedules] {
+            for table in [Table::InvocationStatus, Table::Schedules, Table::Queues] {
                 let prefix = keyspace::entity(pk, table, &[]);
                 for (k, _) in self.writer.rows_under(&prefix, false, 4).await? {
                     if let RowOwner::Id { id, .. } = keyspace::row_owner(&k) {

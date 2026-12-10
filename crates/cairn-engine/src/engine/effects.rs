@@ -25,6 +25,9 @@ pub(super) struct StepBatch {
     /// The wait tree of the suspension this step writes as `suspended` — the
     /// engine remembers it after the commit.
     pub(super) suspended: Option<pb::SuspensionMessage>,
+    /// Set when a terminal retirement decremented `QueueHeadRow.in_flight` and re-armed
+    /// `Index::QueueDue`; `step` wakes `queue_wake` only after `writer.commit` succeeds.
+    pub(super) wake_queue: bool,
 }
 
 impl StepBatch {
@@ -36,6 +39,7 @@ impl StepBatch {
             ready: Vec::new(),
             finished: None,
             suspended: None,
+            wake_queue: false,
         }
     }
 }
@@ -802,6 +806,16 @@ impl<S: RangeStore> Engine<S> {
             // unpin it in the same commit.
             if let Some(d) = &inv.deployment {
                 b.muts.unpin_deployment(&inv.id, d);
+            }
+            // Scoped queue job finished: remove `Table::QueueInFlight`, decrement
+            // `QueueHeadRow.in_flight`, and re-arm `Index::QueueDue` in this same commit.
+            if let Some(origin) = inv.queue_origin {
+                if self
+                    .stage_queue_inflight_done(&mut b.muts, origin, &inv.id, self.clock.wall_ms())
+                    .await?
+                {
+                    b.wake_queue = true;
+                }
             }
             // Leaves the queue **in the same commit**: previously
             // `dequeue` was a separate commit after `End`, and

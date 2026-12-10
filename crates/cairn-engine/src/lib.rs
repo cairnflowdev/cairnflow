@@ -33,7 +33,7 @@ pub use {
         AdvanceChunkOutcome, AppendChunkOutcome, AppendChunkRequest, CancelOutcome, CreateOptions,
         DeleteStepOutcome, Engine, EngineError, FeedPlan, InboundKey, Invocation, InvocationId,
         InvocationKind, JournalRow, ListFilter, ListScan, Listing, OutboxKey, OutboxRef,
-        PromiseOutcome, PurgeOutcome, QueueFeedCommit, QueueToggleOutcome, QueueUpsert,
+        PromiseOutcome, PurgeOutcome, QueueFeedCommit, QueueStamp, QueueToggleOutcome, QueueUpsert,
         QueueUpsertOutcome, ReplyTo, RestartOutcome, Result, ResumeOutcome, RowWrite,
         ScheduleStamp, ScheduleWrite, SignalRef, Source, StageWrite, Target, VQueueRow, VQueueSlot,
         CANCELLED, HDR_STATE_LOCK, INFRA_STUCK, LIST_SCAN_BUDGET, LIST_SCAN_MAX, LIST_TAG_CHUNK,
