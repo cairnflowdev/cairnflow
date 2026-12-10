@@ -596,6 +596,7 @@ async fn cross_partition_start_call_also_blocks_duplicates() -> Result<()> {
             tenant: None,
             sender: (caller, completion),
             schedule: None,
+            queue: None,
             lineage: Default::default(),
         })
         .encode()

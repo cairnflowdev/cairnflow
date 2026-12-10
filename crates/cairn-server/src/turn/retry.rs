@@ -246,6 +246,7 @@ pub async fn restart<'c>(
             sender: None,
             root_id: None,
             schedule: None,
+            queue_fire: None,
         },
     )
     .await?

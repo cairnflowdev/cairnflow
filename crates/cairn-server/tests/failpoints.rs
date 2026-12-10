@@ -10734,6 +10734,7 @@ async fn late_start_call(
             u32::from(tag),
         ),
         schedule: None,
+        queue: None,
         lineage: Default::default(),
     }))
     .await
@@ -14085,6 +14086,7 @@ async fn shed_inbound_rows_are_not_reread_every_pass() -> Result<()> {
                 tenant: None,
                 sender: (make_invocation_id(PartitionKey(0), [0xEE; 16]), i),
                 schedule: None,
+                queue: None,
                 lineage: Default::default(),
             })
             .encode()

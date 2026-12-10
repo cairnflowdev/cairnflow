@@ -808,9 +808,9 @@ async fn inbound_start_call<'c>(
             input: sc.parameter.clone(),
             log_level: None,
             tags: &sc.lineage.tags,
-            // The sender is the parent — except for a schedule firing, where `sender` is the
-            // schedule id.
-            sender: sc.schedule.is_none().then_some(sc.sender.0),
+            // The sender is the parent — except for a schedule or durable queue firing,
+            // where `sender` is the schedule/queue id.
+            sender: (sc.schedule.is_none() && sc.queue.is_none()).then_some(sc.sender.0),
             root_id: sc.lineage.root_id,
             // A cross-range firing of a schedule: the header goes into entry 0
             // (`ctx.schedule`); the schedule row is in the sending range, not here.
@@ -818,6 +818,13 @@ async fn inbound_start_call<'c>(
                 .schedule
                 .as_deref()
                 .map(|header| cairn_engine::ScheduleStamp { header, row: None }),
+            queue_fire: sc.queue.as_deref().map(|q| cairn_engine::QueueStamp {
+                name: &q.name,
+                seq: &q.seq,
+                origin: None,
+                user_headers: &q.user_headers,
+                commit: None,
+            }),
         },
     )
     .await?;

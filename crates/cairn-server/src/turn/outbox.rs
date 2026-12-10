@@ -24,8 +24,8 @@ pub(super) fn local_lock_target(entry: &OutboxEntry, engine: &Engine) -> Option<
         OutboxEntry::Attach(w) | OutboxEntry::PeekOutput(w) => local(&w.target).then_some(w.caller),
         OutboxEntry::Reply(r) => local(&r.caller).then_some(r.caller),
         OutboxEntry::Cancel(c) => local(&c.target).then_some(c.target),
-        // A schedule firing writes into no invocation on this range.
-        OutboxEntry::Fire(_) => None,
+        // A schedule or durable queue firing writes into no invocation on this range.
+        OutboxEntry::Fire(_) | OutboxEntry::QueueFire(_) => None,
     }
 }
 
@@ -37,7 +37,7 @@ pub(super) fn remote_destination(
     engine: &Engine,
 ) -> Option<cairn_store::PartitionId> {
     let target = match entry {
-        OutboxEntry::Call(_) | OutboxEntry::Fire(_) => return None,
+        OutboxEntry::Call(_) | OutboxEntry::Fire(_) | OutboxEntry::QueueFire(_) => return None,
         OutboxEntry::Attach(w) | OutboxEntry::PeekOutput(w) => &w.target,
         OutboxEntry::Reply(r) => &r.caller,
         OutboxEntry::Cancel(c) => &c.target,
@@ -1033,6 +1033,9 @@ async fn outbox_row<'c>(
     if let OutboxEntry::Fire(f) = entry {
         return outbox_fire(engine, ctx, down, row, f).await;
     }
+    if let OutboxEntry::QueueFire(q) = entry {
+        return outbox_queue_fire(engine, ctx, down, row, *q).await;
+    }
     let remote = remote_destination(&entry, engine);
     let lock_target = local_lock_target(&entry, engine);
     let mut view = lc::drain::RowView {
@@ -1042,7 +1045,9 @@ async fn outbox_row<'c>(
             OutboxEntry::PeekOutput(_) => lc::drain::RowKind::Peek,
             OutboxEntry::Reply(_) => lc::drain::RowKind::Reply,
             OutboxEntry::Cancel(_) => lc::drain::RowKind::Cancel,
-            OutboxEntry::Fire(_) => unreachable!("Fire rows branch off above"),
+            OutboxEntry::Fire(_) | OutboxEntry::QueueFire(_) => {
+                unreachable!("Fire and QueueFire rows branch off above")
+            }
         },
         remote: remote.is_some(),
         dest_down: remote.is_some_and(|d| down.contains(&d)),
@@ -1071,6 +1076,7 @@ async fn outbox_row<'c>(
         let msg = match entry {
             OutboxEntry::Call(_) => unreachable!("Call rows go through decide_call"),
             OutboxEntry::Fire(_) => unreachable!("Fire rows branch off above"),
+            OutboxEntry::QueueFire(_) => unreachable!("QueueFire rows branch off above"),
             // Waiting on / watching the result of another invocation on another
             // partition: forward the message, and only forget the outbox row once
             // the other side confirms it is durable. The message carries the
@@ -1109,6 +1115,7 @@ async fn outbox_row<'c>(
     }
     match entry {
         OutboxEntry::Fire(_) => unreachable!("Fire rows branch off above"),
+        OutboxEntry::QueueFire(_) => unreachable!("QueueFire rows branch off above"),
         OutboxEntry::Call(c) => outbox_call(engine, ctx, down, held, row, c, lock).await,
         // A target on the same partition is resolved locally.
         OutboxEntry::Attach(w) => {
@@ -1225,6 +1232,7 @@ async fn outbox_fire<'c>(
             tenant: f.tenant,
             sender: (f.schedule, f.fire_seq),
             schedule: Some(header),
+            queue: None,
             lineage: Default::default(),
         });
         return Ok(Gathered::Send(Box::new(Pending {
@@ -1254,6 +1262,7 @@ async fn outbox_fire<'c>(
                 header: &header,
                 row: None,
             }),
+            queue_fire: None,
         },
     )
     .await;
@@ -1269,6 +1278,170 @@ async fn outbox_fire<'c>(
         ))) => {
             tracing::warn!(schedule = %hex(&f.schedule), error = %e, "dropping a schedule fire that can never be created");
             crate::metrics::schedules::fire("refused");
+            engine.drop_outbox(row).await?;
+            return Ok(Gathered::Handled);
+        }
+        Err(e) => return Err(e),
+    };
+    use admit::Admission as A;
+    match admission {
+        A::Created { held, .. } => {
+            engine.drop_outbox(row).await?;
+            if held.is_none() {
+                ctx.runner.queue(callee);
+            }
+            Ok(Gathered::Handled)
+        }
+        A::Attached { .. } => {
+            engine.drop_outbox(row).await?;
+            Ok(Gathered::Handled)
+        }
+        A::Shed | A::NotYet => Ok(Gathered::Left),
+        A::Answered(_) | A::Rejected(_) | A::Refused(_) | A::Admitted => {
+            unreachable!("a Call source never gets an ingress/restart reply")
+        }
+    }
+}
+
+/// Dispatches an `OutboxEntry::QueueFire` (RFC 0001 Path B): supports `Service`,
+/// `VirtualObject`, and `WorkflowRun` (`workflow_invocation_id` + `idempotency_key: None`).
+async fn outbox_queue_fire<'c>(
+    engine: &mut Lease,
+    ctx: &Ctx<'c>,
+    down: &mut Down,
+    row: OutboxRef,
+    q: cairn_engine::OutboundQueueFire,
+) -> Result<Gathered> {
+    let Some(tenant) = tenant_of_wire(q.tenant.as_deref(), &q.queue) else {
+        return Ok(Gathered::Left);
+    };
+    let scope = parse_ident(q.scope.as_deref(), "scope", &q.queue, Scope::new);
+    let limit_key = parse_ident(
+        q.limit_key.as_deref(),
+        "limit key",
+        &q.queue,
+        LimitKey::parse,
+    );
+    let target = Target {
+        tenant,
+        scope,
+        service: q.service.clone(),
+        handler: q.handler.clone(),
+        object_key: q.object_key.clone(),
+    };
+    let Some(dep) = deployment_for(ctx.deployments, &target) else {
+        return Ok(Gathered::Left);
+    };
+    if dep.handler(&target.service, &target.handler).is_none() {
+        return Ok(Gathered::Left);
+    }
+
+    let workflow = kind_of(ctx.deployments, &target) == InvocationKind::WorkflowRun;
+    let (key, callee, idem_key) = if workflow {
+        let Some(callee) = workflow_run_id(&target) else {
+            tracing::warn!(
+                queue = %hex(&q.queue),
+                service = %q.service,
+                "dropping queue fire for workflow target without object_key"
+            );
+            engine.drop_outbox(row).await?;
+            return Ok(Gathered::Handled);
+        };
+        (cairn_store::partition_key_of(&callee), callee, None)
+    } else {
+        let Some(key) = cairn_store::partition_key_for_target(
+            &target.tenant,
+            target.scope(),
+            &q.service,
+            &q.object_key,
+            q.idempotency_key.as_deref(),
+        ) else {
+            tracing::warn!(
+                queue = %hex(&q.queue),
+                service = %q.service,
+                "dropping queue fire with no target partition key"
+            );
+            engine.drop_outbox(row).await?;
+            return Ok(Gathered::Handled);
+        };
+        let callee = match q.idempotency_key.as_deref() {
+            Some(idem) => cairn_store::idempotent_invocation_id(
+                key,
+                &target.tenant,
+                target.scope(),
+                &q.service,
+                &q.handler,
+                &q.object_key,
+                idem,
+            ),
+            None => cairn_store::queue_run_id(&q.queue, 0, q.fire_seq as u64),
+        };
+        (key, callee, q.idempotency_key)
+    };
+
+    if !engine.owns_key(key) {
+        let dest = engine.cluster().partition_of_key(key);
+        if down.contains(&dest) {
+            return Ok(Gathered::Left);
+        }
+        let msg = InterPartition::StartCall(StartCall {
+            callee,
+            service: q.service,
+            handler: q.handler,
+            object_key: q.object_key,
+            parameter: q.parameter,
+            reply_to: None,
+            idempotency_key: idem_key,
+            scope: q.scope,
+            limit_key: q.limit_key,
+            tenant: q.tenant,
+            sender: (q.queue, q.fire_seq),
+            schedule: None,
+            queue: Some(Box::new(cairn_engine::QueueHeader {
+                name: q.name,
+                seq: q.seq,
+                user_headers: q.user_headers,
+            })),
+            lineage: Default::default(),
+        });
+        return Ok(Gathered::Send(Box::new(Pending {
+            msg,
+            row: SourceRow::Outbox(row),
+            after: After::Forget,
+        })));
+    }
+
+    let admitted = admit::admit(
+        engine,
+        ctx,
+        admit::Source::Call { reply_to: None },
+        admit::Request {
+            id: callee,
+            target: &target,
+            limit_key: limit_key.as_ref(),
+            idempotency_key: idem_key.as_deref(),
+            input: q.parameter.clone(),
+            log_level: None,
+            tags: &[],
+            sender: None,
+            root_id: None,
+            schedule: None,
+            queue_fire: Some(cairn_engine::QueueStamp {
+                name: &q.name,
+                seq: &q.seq,
+                origin: None,
+                user_headers: &q.user_headers,
+                commit: None,
+            }),
+        },
+    )
+    .await;
+    let admission = match admitted {
+        Ok(a) => a,
+        Err(ActorError::Engine(cairn_engine::EngineError::Store(
+            e @ (cairn_store::StoreError::KeyTooLong { .. } | cairn_store::StoreError::Ident(_)),
+        ))) => {
+            tracing::warn!(queue = %hex(&q.queue), error = %e, "dropping a queue fire that can never be created");
             engine.drop_outbox(row).await?;
             return Ok(Gathered::Handled);
         }
@@ -1400,6 +1573,7 @@ async fn outbox_call<'c>(
                     tenant: c.tenant.clone(),
                     sender: (c.caller, c.id_completion),
                     schedule: None,
+                    queue: None,
                     // Lineage travels along: a callee on another range receives the root and tags.
                     lineage: Box::new(c.lineage.clone()),
                 });

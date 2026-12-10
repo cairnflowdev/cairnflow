@@ -1072,12 +1072,19 @@ pub mod floor {
     }
 
     /// Times an invariant tripwire caught a violation and carried on (not
-    /// sending that round) — bounded `check`: `ir1` (LF-1).
+    /// sending that round) — bounded `check`: `ir1` (LF-1),
+    /// `queue_missing_chunk`, `queue_inflight_drift` (RFC 0001).
     static VIOLATIONS_IR1: AtomicU64 = AtomicU64::new(0);
+    static VIOLATIONS_QUEUE_MISSING_CHUNK: AtomicU64 = AtomicU64::new(0);
+    static VIOLATIONS_QUEUE_INFLIGHT_DRIFT: AtomicU64 = AtomicU64::new(0);
 
     pub fn invariant_violation(check: &'static str) {
         match check {
             "ir1" => VIOLATIONS_IR1.fetch_add(1, Ordering::Relaxed),
+            "queue_missing_chunk" => VIOLATIONS_QUEUE_MISSING_CHUNK.fetch_add(1, Ordering::Relaxed),
+            "queue_inflight_drift" => {
+                VIOLATIONS_QUEUE_INFLIGHT_DRIFT.fetch_add(1, Ordering::Relaxed)
+            }
             _ => 0,
         };
     }
@@ -1115,6 +1122,16 @@ pub mod floor {
             out,
             "{name}{{check=\"ir1\"}} {}",
             VIOLATIONS_IR1.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "{name}{{check=\"queue_missing_chunk\"}} {}",
+            VIOLATIONS_QUEUE_MISSING_CHUNK.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "{name}{{check=\"queue_inflight_drift\"}} {}",
+            VIOLATIONS_QUEUE_INFLIGHT_DRIFT.load(Ordering::Relaxed)
         );
         for (name, help, label, values, cells) in [
             (

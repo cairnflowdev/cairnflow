@@ -61,8 +61,13 @@ const VERSION_FIRE: u8 = 7;
 /// version.
 const VERSION_VALUES: u8 = 8;
 
+/// v9: a durable ingestion queue cross-range fire (`OutboxEntry::QueueFire`, `KIND_QUEUE_FIRE = 7`),
+/// written at its own version so a binary that knows up to v8 rejects it (`UnknownVersion(9)`).
+/// Only written once the `queues/table` gate is on.
+const VERSION_QUEUE: u8 = 9;
+
 /// The highest version that **can be read**.
-const VERSION_MAX: u8 = VERSION_VALUES;
+const VERSION_MAX: u8 = VERSION_QUEUE;
 
 /// The oldest version that can still **be read**.
 ///
@@ -88,6 +93,8 @@ const KIND_PEEK_OUTPUT: u8 = 4;
 const KIND_CANCEL: u8 = 5;
 /// A cross-range fire of a schedule — see [`OutboundFire`].
 const KIND_FIRE: u8 = 6;
+/// A cross-range fire of a durable ingestion queue — see [`OutboundQueueFire`].
+const KIND_QUEUE_FIRE: u8 = 7;
 
 /// The target of a call, and where to return the result.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -215,6 +222,32 @@ pub struct OutboundFire {
     pub idempotency_key: String,
 }
 
+/// A cross-range fire of a durable ingestion queue (unscoped queue targeting a keyed
+/// `Service`, `VirtualObject`, or `WorkflowRun`). Written in the same commit as advancing
+/// `QueueHeadRow` and retiring chunks; the drainer delivers it as a `StartCall` v8.
+///
+/// Row key: `(queue_id, fire_seq)` (seeded from `queue_epoch as u32` to avoid `Inbound`
+/// dedup collisions across delete+recreate).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutboundQueueFire {
+    pub queue: InvocationId,
+    pub fire_seq: u32,
+    pub name: String,
+    /// `"<from>..<to>"` for `cairnflow-queue-seq`.
+    pub seq: String,
+    pub tenant: Option<String>,
+    pub scope: Option<String>,
+    pub service: String,
+    pub handler: String,
+    pub object_key: String,
+    pub parameter: Bytes,
+    pub limit_key: Option<String>,
+    /// `Some("queue/<id>/<epoch>/<from>-<to>")` for Service/VirtualObject; `None` for WorkflowRun.
+    pub idempotency_key: Option<String>,
+    /// Validated per-item user headers (only when `batch_size == 1`; max 32 entries).
+    pub user_headers: Vec<(String, String)>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OutboxEntry {
     Call(OutboundCall),
@@ -227,6 +260,8 @@ pub enum OutboxEntry {
     Cancel(OutboundCancel),
     /// A cross-range fire of a schedule.
     Fire(OutboundFire),
+    /// A cross-range fire of a durable ingestion queue.
+    QueueFire(Box<OutboundQueueFire>),
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -356,6 +391,7 @@ impl OutboxEntry {
                 callee_pk: Some(_), ..
             }) => VERSION,
             Self::Fire(_) => VERSION_FIRE,
+            Self::QueueFire(_) => VERSION_QUEUE,
             Self::Reply(OutboundReply {
                 result: ReplyResult::Segmented(_),
                 ..
@@ -435,6 +471,30 @@ impl OutboxEntry {
                 put_opt_str(&mut b, f.limit_key.as_deref());
                 put_str(&mut b, &f.idempotency_key);
             }
+            Self::QueueFire(q) => {
+                b.put_u8(KIND_QUEUE_FIRE);
+                b.put_slice(&q.queue);
+                b.put_u32(q.fire_seq);
+                put_str(&mut b, &q.name);
+                put_str(&mut b, &q.seq);
+                put_opt_str(&mut b, q.tenant.as_deref());
+                put_opt_str(&mut b, q.scope.as_deref());
+                put_str(&mut b, &q.service);
+                put_str(&mut b, &q.handler);
+                put_str(&mut b, &q.object_key);
+                put_bytes(&mut b, &q.parameter);
+                put_opt_str(&mut b, q.limit_key.as_deref());
+                put_opt_str(&mut b, q.idempotency_key.as_deref());
+                let n = q
+                    .user_headers
+                    .len()
+                    .min(cairn_store::queue_chunk::MAX_ITEM_HEADERS) as u16;
+                b.put_u16(n);
+                for (k, v) in q.user_headers.iter().take(n as usize) {
+                    put_str(&mut b, k);
+                    put_str(&mut b, v);
+                }
+            }
         }
         b.freeze()
     }
@@ -462,6 +522,48 @@ impl OutboxEntry {
                 limit_key: get_opt_str(&mut b)?,
                 idempotency_key: get_str(&mut b)?,
             })),
+            KIND_QUEUE_FIRE if version >= VERSION_QUEUE => {
+                let queue = get_id(&mut b)?;
+                let fire_seq = get_u32(&mut b)?;
+                let name = get_str(&mut b)?;
+                let seq = get_str(&mut b)?;
+                let tenant = get_opt_str(&mut b)?;
+                let scope = get_opt_str(&mut b)?;
+                let service = get_str(&mut b)?;
+                let handler = get_str(&mut b)?;
+                let object_key = get_str(&mut b)?;
+                let parameter = get_bytes(&mut b)?;
+                let limit_key = get_opt_str(&mut b)?;
+                let idempotency_key = get_opt_str(&mut b)?;
+                if b.remaining() < 2 {
+                    return Err(OutboxError::Truncated);
+                }
+                let hdr_count = b.get_u16() as usize;
+                if hdr_count > cairn_store::queue_chunk::MAX_ITEM_HEADERS {
+                    return Err(OutboxError::Truncated);
+                }
+                let mut user_headers = Vec::with_capacity(hdr_count);
+                for _ in 0..hdr_count {
+                    let k = get_str(&mut b)?;
+                    let v = get_str(&mut b)?;
+                    user_headers.push((k, v));
+                }
+                Ok(Self::QueueFire(Box::new(OutboundQueueFire {
+                    queue,
+                    fire_seq,
+                    name,
+                    seq,
+                    tenant,
+                    scope,
+                    service,
+                    handler,
+                    object_key,
+                    parameter,
+                    limit_key,
+                    idempotency_key,
+                    user_headers,
+                })))
+            }
             KIND_CALL => {
                 let caller = get_id(&mut b)?;
                 let id_completion = get_u32(&mut b)?;
@@ -576,6 +678,7 @@ impl OutboxEntry {
             Self::Attach(w) | Self::PeekOutput(w) => w.caller,
             Self::Cancel(c) => c.caller,
             Self::Fire(f) => f.schedule,
+            Self::QueueFire(q) => q.queue,
         }
     }
 }
@@ -894,5 +997,55 @@ mod tests {
             // panic here kills the engine thread with it.
             let _ = OutboxEntry::decode(full.slice(..n));
         }
+    }
+
+    #[test]
+    fn queue_fire_v9_roundtrips_and_rejects_oversized_header_count() {
+        let big_headers: Vec<(String, String)> = (0..32)
+            .map(|i| (format!("x-hdr-{i}"), "v".repeat(4096)))
+            .collect();
+        for idem in [Some("queue/aa/0000000000000001/0-1".to_string()), None] {
+            let entry = OutboxEntry::QueueFire(Box::new(OutboundQueueFire {
+                queue: A,
+                fire_seq: 7,
+                name: "enrich".into(),
+                seq: "0..1".into(),
+                tenant: Some("acme".into()),
+                scope: None,
+                service: "EnrichSvc".into(),
+                handler: "run".into(),
+                object_key: "user-1".into(),
+                parameter: Bytes::from_static(b"{\"k\":1}"),
+                limit_key: Some("tier".into()),
+                idempotency_key: idem,
+                user_headers: big_headers.clone(),
+            }));
+            let raw = entry.encode();
+            assert_eq!(raw[0], VERSION_QUEUE);
+            assert_eq!(raw[1], KIND_QUEUE_FIRE);
+            assert_eq!(OutboxEntry::decode(raw.clone()).unwrap(), entry);
+            assert_eq!(entry.caller(), A);
+        }
+        // Corrupt header count (> 32) is rejected without allocating.
+        let mut tiny = BytesMut::new();
+        tiny.put_u8(VERSION_QUEUE);
+        tiny.put_u8(KIND_QUEUE_FIRE);
+        tiny.put_slice(&A);
+        tiny.put_u32(1);
+        put_str(&mut tiny, "q");
+        put_str(&mut tiny, "0..1");
+        put_opt_str(&mut tiny, None);
+        put_opt_str(&mut tiny, None);
+        put_str(&mut tiny, "S");
+        put_str(&mut tiny, "h");
+        put_str(&mut tiny, "k");
+        put_bytes(&mut tiny, b"");
+        put_opt_str(&mut tiny, None);
+        put_opt_str(&mut tiny, None);
+        tiny.put_u16(999);
+        assert_eq!(
+            OutboxEntry::decode(tiny.freeze()),
+            Err(OutboxError::Truncated)
+        );
     }
 }

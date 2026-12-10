@@ -70,6 +70,12 @@ const VERSION_SCHEDULE: u8 = 6;
 /// other than `default`.
 const VERSION_TENANT: u8 = 7;
 
+/// v8 appends `queue` ([`QueueHeader`]) to `StartCall` — **only** when the message carries
+/// it (a cross-range durable ingestion queue fire, gated by `queues/table`). Encoded
+/// **before** `lineage.encode_tail` so up to 32 × 4 KiB user headers never exceed
+/// `Lineage`'s `u16` TLV length cap. Any non-`KIND_START` message at v8 is rejected.
+const VERSION_QUEUE: u8 = 8;
+
 const KIND_START: u8 = 1;
 const KIND_COMPLETION: u8 = 2;
 const KIND_ATTACH: u8 = 3;
@@ -209,10 +215,22 @@ pub struct StartCall {
     /// `cairnflow-schedule` header of entry 0 on the target side
     /// (`ctx.schedule`). `None` for every ordinary call.
     pub schedule: Option<String>,
+    /// Which durable ingestion queue fire this is (v8, gated by `queues/table`): carries
+    /// `cairnflow-queue`, `cairnflow-queue-seq`, and validated per-item user headers.
+    /// Mutually exclusive with `schedule`. Boxed to keep `InterPartition` compact.
+    pub queue: Option<Box<QueueHeader>>,
     /// The call-tree root and the callee's tags — a leniently read tail block
     /// ([`crate::lineage`]), no version bump. Boxed: keeps `InterPartition`
     /// small.
     pub lineage: Box<crate::lineage::Lineage>,
+}
+
+/// Queue provenance & validated user headers carried by a cross-range `StartCall` v8.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueueHeader {
+    pub name: String,
+    pub seq: String,
+    pub user_headers: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -302,6 +320,7 @@ impl InterPartition {
     pub fn encode(&self) -> Bytes {
         let mut b = BytesMut::with_capacity(256);
         b.put_u8(match self {
+            Self::StartCall(StartCall { queue: Some(_), .. }) => VERSION_QUEUE,
             Self::StartCall(StartCall {
                 schedule: Some(_), ..
             }) => VERSION_SCHEDULE,
@@ -330,8 +349,23 @@ impl InterPartition {
                 b.put_slice(&s.sender.0);
                 b.put_u32(s.sender.1);
                 put_opt_str(&mut b, s.tenant.as_deref());
-                // v6: only when present — a message without it stops here, exactly the v5 layout.
-                if let Some(h) = &s.schedule {
+                // v8: durable queue header before `lineage.encode_tail` (no 64 KiB TLV cap).
+                // v6: schedule header (mutually exclusive with `queue`).
+                if let Some(q) = &s.queue {
+                    debug_assert!(s.schedule.is_none(), "StartCall cannot carry both schedule and queue");
+                    put_str(&mut b, &q.name);
+                    put_str(&mut b, &q.seq);
+                    let n = q
+                        .user_headers
+                        .len()
+                        .min(cairn_store::queue_chunk::MAX_ITEM_HEADERS)
+                        as u16;
+                    b.put_u16(n);
+                    for (k, v) in q.user_headers.iter().take(n as usize) {
+                        put_str(&mut b, k);
+                        put_str(&mut b, v);
+                    }
+                } else if let Some(h) = &s.schedule {
                     put_str(&mut b, h);
                 }
                 // The lineage tail block: an old binary stops at the field above.
@@ -425,14 +459,18 @@ impl InterPartition {
             return Err(OutboxError::Empty);
         }
         let version = b.get_u8();
-        if !(VERSION_MIN..=VERSION_TENANT).contains(&version) {
+        if !(VERSION_MIN..=VERSION_QUEUE).contains(&version) {
             return Err(OutboxError::UnknownVersion(version));
         }
         let kind = b.get_u8();
-        // v7 only exists for the two kinds carrying the caller's tenant.
+        // v7 only exists for the kinds carrying the caller's tenant.
         if version == VERSION_TENANT
             && !matches!(kind, KIND_ATTACH | KIND_PEEK_OUTPUT | KIND_SIGNAL)
         {
+            return Err(OutboxError::UnknownVersion(version));
+        }
+        // v8 only exists for `StartCall` carrying a `QueueHeader`.
+        if version == VERSION_QUEUE && kind != KIND_START {
             return Err(OutboxError::UnknownVersion(version));
         }
         let tenant_tail = |b: &mut Bytes| -> Result<Option<String>, OutboxError> {
@@ -470,8 +508,34 @@ impl InterPartition {
                 } else {
                     None
                 };
-                let schedule = if version >= VERSION_SCHEDULE {
+                // Use exact version equality (`==`, never `>=`): v6 carries `schedule`,
+                // v8 carries `queue` (mutually exclusive).
+                let schedule = if version == VERSION_SCHEDULE {
                     Some(get_str(&mut b)?)
+                } else {
+                    None
+                };
+                let queue = if version == VERSION_QUEUE {
+                    let name = get_str(&mut b)?;
+                    let seq = get_str(&mut b)?;
+                    if b.remaining() < 2 {
+                        return Err(OutboxError::Truncated);
+                    }
+                    let hdr_count = b.get_u16() as usize;
+                    if hdr_count > cairn_store::queue_chunk::MAX_ITEM_HEADERS {
+                        return Err(OutboxError::Truncated);
+                    }
+                    let mut user_headers = Vec::with_capacity(hdr_count);
+                    for _ in 0..hdr_count {
+                        let k = get_str(&mut b)?;
+                        let v = get_str(&mut b)?;
+                        user_headers.push((k, v));
+                    }
+                    Some(Box::new(QueueHeader {
+                        name,
+                        seq,
+                        user_headers,
+                    }))
                 } else {
                     None
                 };
@@ -479,6 +543,7 @@ impl InterPartition {
                 Ok(Self::StartCall(StartCall {
                     tenant,
                     schedule,
+                    queue,
                     lineage,
                     callee,
                     service,
@@ -802,6 +867,7 @@ mod tests {
             // The round trip carries the tenant too (v5).
             tenant: Some("acme-corp".into()),
             schedule: None,
+            queue: None,
             lineage: Default::default(),
         })
     }
@@ -848,6 +914,36 @@ mod tests {
         for n in 0..raw.len() {
             let _ = InterPartition::decode(raw.slice(..n));
         }
+    }
+
+    /// **v8**: `queue` (`QueueHeader`) round-trips with 32 × 4 KiB user headers (> 64 KiB,
+    /// encoded before `lineage.encode_tail`), keeps v5/v6 layouts intact, and rejects v8 on
+    /// non-`StartCall` kinds.
+    #[test]
+    fn queue_start_call_v8_roundtrips_large_headers_and_rejects_other_kinds() {
+        let InterPartition::StartCall(mut s) = start() else {
+            unreachable!()
+        };
+        let big_headers: Vec<(String, String)> = (0..32)
+            .map(|i| (format!("x-hdr-{i}"), "v".repeat(4096)))
+            .collect();
+        s.queue = Some(Box::new(QueueHeader {
+            name: "enrich-users".into(),
+            seq: "100..101".into(),
+            user_headers: big_headers,
+        }));
+        let msg = InterPartition::StartCall(s);
+        let raw = msg.encode();
+        assert_eq!(raw[0], VERSION_QUEUE);
+        assert!(raw.len() > 130_000);
+        assert_eq!(InterPartition::decode(raw).unwrap(), msg);
+
+        // Non-StartCall at v8 must be rejected with UnknownVersion(8).
+        let bad = Bytes::from_static(&[VERSION_QUEUE, KIND_COMPLETION, 0, 0]);
+        assert_eq!(
+            InterPartition::decode(bad),
+            Err(OutboxError::UnknownVersion(VERSION_QUEUE))
+        );
     }
 
     fn completion() -> InterPartition {

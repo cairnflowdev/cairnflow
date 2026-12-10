@@ -50,6 +50,7 @@ fn start_call(callee: [u8; 24], service: &str) -> InterPartition {
         tenant: None,
         sender: (make_invocation_id(PartitionKey(0), [0xEE; 16]), 1),
         schedule: None,
+        queue: None,
         lineage: Default::default(),
     })
 }
