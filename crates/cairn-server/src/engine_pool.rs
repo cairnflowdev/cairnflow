@@ -439,9 +439,19 @@ impl EnginePool {
 
     /// Sets the node's stream RAM cap and temporary-stream release grace for
     /// every engine built on this pool.
-    pub fn with_streams(mut self, cfg: &crate::streams::StreamConfig) -> Self {
-        self.streams =
-            crate::streams::StreamBook::new(cfg.node_ram).with_idle_release(cfg.idle_release);
+    pub fn with_streams(self, cfg: &crate::streams::StreamConfig) -> Self {
+        self.with_streams_and_telemetry(cfg, None)
+    }
+
+    /// Like [`Self::with_streams`], attaching an optional per-node user
+    /// [`crate::otel::TelemetrySink`] at `StreamBook` construction time.
+    pub fn with_streams_and_telemetry(
+        mut self,
+        cfg: &crate::streams::StreamConfig,
+        telemetry: Option<Arc<dyn crate::otel::TelemetrySink>>,
+    ) -> Self {
+        self.streams = crate::streams::StreamBook::with_telemetry(cfg.node_ram, telemetry)
+            .with_idle_release(cfg.idle_release);
         self
     }
 

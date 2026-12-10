@@ -31,7 +31,7 @@
 //! Checked in **three places**, because each one sees only part of the
 //! picture:
 //!
-//! 1. **URL** — [`execute_for_tenant`], *before* the sim's `LocalNet::route`
+//! 1. **URL** — [`TenantHttp::execute_for`], *before* the sim's `LocalNet::route`
 //!    branch: the scheme (`--egress-require-https`) and a host that is an IP
 //!    literal (the resolver is never called for `http://169.254.169.254/`,
 //!    `http://[::ffff:a9fe:a9fe]/`, or `http://2852039166/` — the `url` crate
@@ -136,6 +136,46 @@ const PRIVATE: &[&str] = &[
 #[error("egress_denied: {0}")]
 pub struct Denied(pub String);
 
+/// A `reqwest::Client` constructed through [`EgressPolicy`] so egress defences cannot be
+/// bypassed accidentally by an extension.
+///
+/// Construct one with [`EgressPolicy::build_client`] (enforces all three IP/DNS/peer layers,
+/// `no_proxy()`, `redirect::Policy::none()`, and `check_url`) or
+/// [`EgressPolicy::build_tunnel_client`] (explicit tenant-isolated tunnel proxy: enforces
+/// `check_scheme`, `redirect::Policy::none()`, and routes exclusively through the given proxy).
+#[derive(Clone, Debug)]
+pub struct TenantClient {
+    client: reqwest::Client,
+    /// `true` only when built via [`EgressPolicy::build_tunnel_client`].
+    tunnel: bool,
+}
+
+/// Decision returned by a [`TenantEgressHook`] before an outbound tenant HTTP request is sent.
+#[derive(Clone, Debug)]
+pub enum EgressOverride {
+    /// Proceed with the node's default [`TenantHttp`] client and full [`EgressPolicy`].
+    Default,
+    /// Reject the request immediately with `403 egress_denied`.
+    Deny(Denied),
+    /// Execute the request through a policy-built [`TenantClient`].
+    Client(TenantClient),
+}
+
+/// Per-tenant outbound HTTP routing/policy hook (e.g., mTLS client certificates, private
+/// tunnel proxies, or per-tenant allow/deny rules).
+pub trait TenantEgressHook: Send + Sync {
+    /// Resolves how to send an outbound request on behalf of `tenant` to `url`.
+    /// `tenant` is `Some` for tenant-scoped requests (discovery, turns, replays) and `None`
+    /// for cluster-level requests (e.g., OIDC issuer fetches). `h2c` is `true` for
+    /// HTTP/2 prior-knowledge (`BIDI_STREAM`) connections.
+    fn resolve(
+        &self,
+        tenant: Option<&cairn_store::TenantId>,
+        url: &reqwest::Url,
+        h2c: bool,
+    ) -> EgressOverride;
+}
+
 /// The node's egress policy (`--egress-*` flags). The default lets everything
 /// through: self-hosting behaviour as before the policy existed.
 #[derive(Clone, Default)]
@@ -155,6 +195,8 @@ pub struct EgressPolicy {
     /// `getaddrinfo`. Only tests set it (a fake resolver for DNS rebinding,
     /// `tests/egress_policy.rs`).
     pub resolver: Option<Resolver>,
+    /// Optional extension hook consulted before sending tenant outbound HTTP requests.
+    pub hook: Option<Arc<dyn TenantEgressHook>>,
     /// TLS roots **replacing** the system root store for the tenant client — so
     /// tests can build a fake `https://` edge (`tests/common/tls_edge.rs`).
     /// Empty = the system store (`rustls-platform-verifier`). Only `testkit`
@@ -178,6 +220,7 @@ impl std::fmt::Debug for EgressPolicy {
             .field("allow", &self.allow)
             .field("deny", &self.deny)
             .field("resolver", &self.resolver.as_ref().map(|_| "<custom>"))
+            .field("hook", &self.hook.as_ref().map(|_| "<custom>"))
             .finish_non_exhaustive()
     }
 }
@@ -225,22 +268,25 @@ impl EgressPolicy {
         Ok(())
     }
 
+    /// Checks only the URL scheme against `--egress-require-https`.
+    pub fn check_scheme(&self, url: &reqwest::Url) -> Result<(), Denied> {
+        match url.scheme() {
+            "https" => Ok(()),
+            "http" if !self.require_https => Ok(()),
+            s => Err(Denied(format!(
+                "scheme {s:?} is not allowed{}",
+                if self.require_https {
+                    " (--egress-require-https: https only)"
+                } else {
+                    ""
+                }
+            ))),
+        }
+    }
+
     /// Layer 1: the scheme and literal host of `url`.
     pub fn check_url(&self, url: &reqwest::Url) -> Result<(), Denied> {
-        match url.scheme() {
-            "https" => {}
-            "http" if !self.require_https => {}
-            s => {
-                return Err(Denied(format!(
-                    "scheme {s:?} is not allowed{}",
-                    if self.require_https {
-                        " (--egress-require-https: https only)"
-                    } else {
-                        ""
-                    }
-                )))
-            }
-        }
+        self.check_scheme(url)?;
         match url.host() {
             Some(url::Host::Ipv4(a)) => self.check_ip(IpAddr::V4(a)),
             Some(url::Host::Ipv6(a)) => self.check_ip(IpAddr::V6(a)),
@@ -254,6 +300,91 @@ impl EgressPolicy {
             }
             None => Err(Denied("URL has no host".into())),
         }
+    }
+
+    /// Builds a [`TenantClient`] customized by `configure` (for example, adding an mTLS
+    /// client identity or extra root certificates) while **unconditionally enforcing**
+    /// every [`EgressPolicy`] defence: `.no_proxy()`, `redirect::Policy::none()`,
+    /// [`TENANT_CONNECT_TIMEOUT`], [`PolicyResolver`], [`PeerGuardLayer`], and layer-1
+    /// [`Self::check_url`] at request time.
+    ///
+    /// Policy settings are applied **after** `configure`, so `configure` cannot disable
+    /// redirect blocking, proxy stripping, DNS filtering, or peer IP checks.
+    pub fn build_client(
+        self: &Arc<Self>,
+        h2c: bool,
+        configure: impl FnOnce(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
+    ) -> Result<TenantClient, reqwest::Error> {
+        let mut b = configure(reqwest::Client::builder())
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(TENANT_CONNECT_TIMEOUT);
+        b = if h2c {
+            b.http2_prior_knowledge()
+        } else {
+            b.pool_idle_timeout(crate::invoker::SDK_POOL_IDLE)
+        };
+        if self.filters_ips() || self.resolver.is_some() {
+            let inner = self
+                .resolver
+                .clone()
+                .unwrap_or_else(|| Arc::new(SystemResolver));
+            b = b.dns_resolver(Arc::new(PolicyResolver {
+                inner,
+                policy: Some(Arc::clone(self)),
+            }));
+        }
+        if self.filters_ips() {
+            b = b.connector_layer(PeerGuardLayer(Arc::clone(self)));
+        }
+        #[cfg(feature = "testkit")]
+        if !self.tls_roots.is_empty() {
+            b = b.tls_certs_only(self.tls_roots.iter().cloned());
+        }
+        Ok(TenantClient {
+            client: b.build()?,
+            tunnel: false,
+        })
+    }
+
+    /// Builds a [`TenantClient`] that routes exclusively through a tenant-isolated tunnel
+    /// `proxy` (for example, a PrivateLink or WireGuard egress proxy reaching a tenant's
+    /// private VPC endpoints).
+    ///
+    /// # Trust boundary
+    ///
+    /// Because destinations behind a private tunnel legitimately use RFC 1918 / private
+    /// addresses, this client bypasses `deny_private` and `deny_cidr` on the target URL.
+    /// The caller is responsible for ensuring `proxy` itself isolates the tenant from the
+    /// cell's own network and metadata services.
+    ///
+    /// [`Self::check_scheme`] (`--egress-require-https`), `redirect::Policy::none()`,
+    /// [`TENANT_CONNECT_TIMEOUT`], and ambient-proxy stripping (`.no_proxy()` before
+    /// `.proxy(proxy)`) are still unconditionally enforced.
+    pub fn build_tunnel_client(
+        &self,
+        h2c: bool,
+        proxy: reqwest::Proxy,
+        configure: impl FnOnce(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
+    ) -> Result<TenantClient, reqwest::Error> {
+        let mut b = configure(reqwest::Client::builder())
+            .no_proxy()
+            .proxy(proxy)
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(TENANT_CONNECT_TIMEOUT);
+        b = if h2c {
+            b.http2_prior_knowledge()
+        } else {
+            b.pool_idle_timeout(crate::invoker::SDK_POOL_IDLE)
+        };
+        #[cfg(feature = "testkit")]
+        if !self.tls_roots.is_empty() {
+            b = b.tls_certs_only(self.tls_roots.iter().cloned());
+        }
+        Ok(TenantClient {
+            client: b.build()?,
+            tunnel: true,
+        })
     }
 }
 
@@ -321,6 +452,7 @@ pub fn denied_in<'a>(e: &'a (dyn std::error::Error + 'static)) -> Option<&'a Den
 pub struct TenantHttp {
     client: reqwest::Client,
     policy: Arc<EgressPolicy>,
+    h2c: bool,
 }
 
 /// The tenant client's domain-name resolver. The default is the system's
@@ -389,6 +521,7 @@ impl TenantHttp {
                 .build()
                 .expect("a client without custom TLS has nothing to fail"),
             policy,
+            h2c,
         }
     }
 
@@ -399,25 +532,49 @@ impl TenantHttp {
     pub fn policy(&self) -> &EgressPolicy {
         &self.policy
     }
+
+    /// Executes `req` on behalf of `tenant`, consulting any configured [`TenantEgressHook`]
+    /// and enforcing [`EgressPolicy`].
+    pub async fn execute_for(
+        &self,
+        tenant: Option<&cairn_store::TenantId>,
+        req: reqwest::Request,
+    ) -> Result<reqwest::Response, TenantError> {
+        if let Some(hook) = &self.policy.hook {
+            match hook.resolve(tenant, req.url(), self.h2c) {
+                EgressOverride::Deny(d) => return Err(TenantError::Denied(d)),
+                EgressOverride::Client(tc) => {
+                    if tc.tunnel {
+                        self.policy.check_scheme(req.url())?;
+                    } else {
+                        self.policy.check_url(req.url())?;
+                    }
+                    return Ok(execute(&tc.client, req).await?);
+                }
+                EgressOverride::Default => {}
+            }
+        }
+        self.policy.check_url(req.url())?;
+        Ok(execute(&self.client, req).await?)
+    }
+
+    /// Builds `req` and executes it via [`Self::execute_for`].
+    pub async fn send_for(
+        &self,
+        tenant: Option<&cairn_store::TenantId>,
+        req: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, TenantError> {
+        self.execute_for(tenant, req.build()?).await
+    }
 }
 
-/// Sends a request on behalf of a tenant: layer 1
-/// ([`EgressPolicy::check_url`]), then [`execute`] — checked **before** the
-/// `LocalNet::route` branch so this layer runs under the sim.
-pub(crate) async fn execute_for_tenant(
-    http: &TenantHttp,
-    req: reqwest::Request,
-) -> Result<reqwest::Response, TenantError> {
-    http.policy.check_url(req.url())?;
-    Ok(execute(&http.client, req).await?)
-}
-
-/// Builds `req`, then [`execute_for_tenant`].
+/// Builds `req`, then executes it through [`TenantHttp::execute_for`].
 pub(crate) async fn send_for_tenant(
     http: &TenantHttp,
+    tenant: Option<&cairn_store::TenantId>,
     req: reqwest::RequestBuilder,
 ) -> Result<reqwest::Response, TenantError> {
-    execute_for_tenant(http, req.build()?).await
+    http.send_for(tenant, req).await
 }
 
 /// The system's `getaddrinfo`, like reqwest's default resolver.

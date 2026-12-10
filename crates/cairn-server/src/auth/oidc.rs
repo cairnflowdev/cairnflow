@@ -1649,7 +1649,7 @@ impl Rp {
             .get(url.clone())
             .header(reqwest::header::ACCEPT, "application/json")
             .timeout(ISSUER_TIMEOUT);
-        let resp = crate::egress::send_for_tenant(&self.0.http, req)
+        let resp = crate::egress::send_for_tenant(&self.0.http, None, req)
             .await
             .map_err(|e| IssuerError(format!("GET {url}: {e}")))?;
         if !resp.status().is_success() {
@@ -1806,7 +1806,7 @@ impl Rp {
                     .finish(),
             )
             .timeout(ISSUER_TIMEOUT);
-        let resp = crate::egress::send_for_tenant(&self.0.http, req)
+        let resp = crate::egress::send_for_tenant(&self.0.http, None, req)
             .await
             .map_err(|e| IssuerError(format!("token endpoint: {e}")))?;
         let status = resp.status();
