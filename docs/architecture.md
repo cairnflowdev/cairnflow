@@ -76,6 +76,7 @@ Under the cluster prefix of the main store:
 | `ops/<key>`, `gc-barriers/<id>`, `gc-swept`, `trash/<date>/<id>/…` | Split/merge op ledgers, GC barriers and the trash (sections 6 and 7) |
 | `catalog/<tenant>`, `deployments/…`, `tenants`, `auth/…`, `rules`, `range-windows`, … | Configuration: deployments, tenants, API keys, flow-control rules |
 | `archive/…`, `artifacts/…`, `values/…`, `audit/…`, `metering/…` | Customer data that lives outside range DBs: archived journals, artifacts, large state values, audit export, usage |
+| `ext/cluster/…`, `ext/tenants/<tenant>/…` | Optional state owned by compiled-in node extensions (RFC 0002): core never reads or overwrites it; tenant-scoped objects are reclaimed on tenant purge (`PrefixKind::Ext`) |
 
 Every object cairn writes has a line in `OBJECT_POLICIES` (`crates/cairn-store/src/format.rs`)
 that says how strictly it is read; a test fails when an object is written without one.
