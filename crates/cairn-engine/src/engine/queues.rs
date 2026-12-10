@@ -1088,6 +1088,70 @@ impl<S: RangeStore> Engine<S> {
         Ok(drift)
     }
 
+    /// Stages atomic `Table::QueueInFlight` deletion, `QueueHeadRow.in_flight` decrement,
+    /// and **`Index::QueueDue` re-arm (`u64::MAX → now_ms`)** on terminal retirement
+    /// (`Effect::Finish`, `Engine::fail_in`, `Engine::purge`).
+    ///
+    /// Returns `true` if the caller should call `self.queue_wake.wake_now()` **after**
+    /// committing `muts`.
+    pub(super) async fn stage_queue_inflight_done(
+        &self,
+        muts: &mut Mutations,
+        (queue_id, epoch): (InvocationId, u64),
+        inv_id: &InvocationId,
+        now_ms: u64,
+    ) -> Result<bool> {
+        if !self
+            .writer
+            .queue_in_flight_exists(&queue_id, epoch, inv_id)
+            .await?
+        {
+            return Ok(false);
+        }
+        muts.delete_queue_in_flight(&queue_id, epoch, inv_id);
+        let Some((old_due, mut head)) = self.queue_head(&queue_id).await? else {
+            return Ok(false);
+        };
+        if head.queue_epoch != epoch {
+            return Ok(false);
+        }
+        head.in_flight = head.in_flight.saturating_sub(1);
+        let mut new_due = old_due;
+        if old_due == u64::MAX && head.cursor_seq < head.tail_seq {
+            if let Some(row) = self.queue(&queue_id).await? {
+                if !row.paused
+                    && !row.deleting
+                    && (row.max_in_flight == 0 || head.in_flight < row.max_in_flight)
+                {
+                    new_due = now_ms;
+                }
+            }
+        }
+        muts.put_queue_head(&queue_id, Some(old_due), new_due, &head.encode());
+        Ok(new_due != u64::MAX)
+    }
+
+    /// Stages atomic `Table::QueueInFlight` transfer (`old_inv → new_inv`) during
+    /// `Engine::restart_in` when `old_inv` is still non-terminal (preserves `in_flight`).
+    pub(super) async fn stage_queue_inflight_transfer(
+        &self,
+        muts: &mut Mutations,
+        (queue_id, epoch): (InvocationId, u64),
+        old_inv: &InvocationId,
+        new_inv: &InvocationId,
+    ) -> Result<()> {
+        if !self
+            .writer
+            .queue_in_flight_exists(&queue_id, epoch, old_inv)
+            .await?
+        {
+            return Ok(());
+        }
+        muts.delete_queue_in_flight(&queue_id, epoch, old_inv)
+            .put_queue_in_flight(&queue_id, epoch, new_inv);
+        Ok(())
+    }
+
     /// Queues due at or before `now_ms`, scanning after optional cursor `after` (exclusive).
     /// Cleans stale index rows and updates `queue_wake` with `next_due`.
     pub async fn due_queues_after(

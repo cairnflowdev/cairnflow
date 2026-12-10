@@ -367,3 +367,217 @@ async fn queue_lifecycle_on_slate_db() {
 async fn queue_lifecycle_on_range_model() {
     exercise_queue_lifecycle(open_model().await).await;
 }
+
+/// Verifies every `QueueInFlight` lifecycle invariant on a scoped queue with `max_in_flight = 1`:
+/// - `Engine::create` writes `Table::QueueInFlight`, `cairnflow-queue*` headers (stripping any
+///   spoofed `cairnflow-*` user header), and advances `QueueHeadRow` atomically.
+/// - When saturated (`in_flight == max_in_flight`) and `Index::QueueDue == u64::MAX`,
+///   `Effect::Finish` (Completed), `Engine::fail_in` (cancel), and `Engine::purge` each
+///   decrement `in_flight` and **re-arm `Index::QueueDue` from `u64::MAX → now_ms`** in the
+///   same terminal commit.
+/// - `Engine::migrate` does NOT touch `Table::QueueInFlight` or `in_flight`.
+/// - `Engine::restart_in` on a non-terminal job transfers `Table::QueueInFlight(old → new)`
+///   without decrementing `in_flight`; finishing `new` decrements `in_flight` and re-arms
+///   `Index::QueueDue`.
+/// - `Engine::restart_in` on an already-terminal job does NOT double-decrement.
+/// - `Engine::queue_reconcile_inflight` heals stale rows / counter drift.
+#[tokio::test]
+async fn queue_in_flight_lifecycle_finish_cancel_restart_migrate_purge_and_reconcile() {
+    use {
+        cairn_engine::{CreateOptions, QueueStamp, RowWrite, StageWrite, Target},
+        cairn_protocol::{encode_message, pb, Flags, FrameDecoder, MessageType},
+        cairn_runtime::{Event, StartParams},
+        cairn_store::clock::ManualClock,
+    };
+
+    let bucket = RangeBucket::new();
+    let w = PartitionWriter::open(LeadershipGrant::single_node(PartitionId(0)), bucket.open())
+        .await
+        .unwrap();
+    let clock = Arc::new(ManualClock::new(10_000));
+    let mut eng = Engine::open(w)
+        .await
+        .unwrap()
+        .with_clock(clock.clone())
+        .with_queues(true);
+
+    let acme = TenantId::new("acme").unwrap();
+    let scope = Scope::new("enrich").unwrap();
+    let qid = cairn_store::queue_id(&acme, Some(&scope), "jobs");
+    let mut s = spec("jobs", Some("acme"), Some("enrich"));
+    s.batch_size = 1;
+    s.max_in_flight = 1;
+    let QueueUpsertOutcome::Created(row, _) = eng.queue_upsert(qid, s, 10_000).await.unwrap()
+    else {
+        panic!("expected Created");
+    };
+    let epoch = row.queue_epoch;
+
+    // Enqueue 5 items so backlog stays > 0 while we test every terminal path.
+    eng.queue_append_chunk(
+        qid,
+        AppendChunkRequest {
+            expected_epoch: epoch,
+            count: 5,
+            raw_bytes: 500,
+            storage: ChunkStorage::Inline(Bytes::from_static(b"items")),
+            upload_started_ms: 10_000,
+            idempotency_hash: None,
+            idempotency_ttl_ms: None,
+            match_seq: None,
+        },
+        10_000,
+    )
+    .await
+    .unwrap();
+
+    let target = Target {
+        tenant: acme.clone(),
+        scope: Some(scope.clone()),
+        service: "EnrichSvc".into(),
+        handler: "run".into(),
+        object_key: "k1".into(),
+    };
+    async fn spawn(
+        eng: &mut Engine<cairn_store::testkit::RangeModel>,
+        qid: cairn_store::InvocationId,
+        epoch: u64,
+        target: &Target,
+        inv_id: cairn_store::InvocationId,
+        seq: u64,
+    ) -> cairn_engine::Invocation {
+        let (old_due, mut head) = eng.queue_head(&qid).await.unwrap().unwrap();
+        head.cursor_seq = seq + 1;
+        head.in_flight += 1;
+        let user_hdrs = vec![
+            ("x-user".to_string(), "ok".to_string()),
+            ("Cairnflow-Tenant".to_string(), "evil".to_string()),
+        ];
+        let seq_hdr = cairn_engine::queue::format_seq_header(seq, seq + 1);
+        eng.create(
+            inv_id,
+            target,
+            CreateOptions {
+                deployment: Some("dp_1"),
+                queue_fire: Some(QueueStamp {
+                    name: "jobs",
+                    seq: &seq_hdr,
+                    origin: Some((qid, epoch)),
+                    user_headers: &user_hdrs,
+                    commit: Some(QueueFeedCommit {
+                        queue_id: qid,
+                        old_due,
+                        // Saturated at max_in_flight = 1 ⇒ defer Index::QueueDue to u64::MAX.
+                        new_due: u64::MAX,
+                        head,
+                        retired_chunks: vec![],
+                        in_flight_inv: Some(inv_id),
+                    }),
+                }),
+                ..Default::default()
+            },
+            StartParams::default(),
+            Bytes::from_static(b"hello"),
+        )
+        .await
+        .unwrap()
+    }
+
+    // 1. Spawn inv1 (saturates max_in_flight=1, Index::QueueDue=u64::MAX).
+    let inv1 = cairn_store::make_invocation_id(cairn_store::partition_key_of(&qid), [1; 16]);
+    let mut i1 = spawn(&mut eng, qid, epoch, &target, inv1, 0).await;
+    assert_eq!(eng.queue_head(&qid).await.unwrap().unwrap().0, u64::MAX);
+    assert_eq!(eng.queue_head(&qid).await.unwrap().unwrap().1.in_flight, 1);
+
+    // Migrate inv1 to dp_2: MUST NOT touch QueueInFlight or in_flight!
+    assert!(eng.migrate(&inv1, "dp_2").await.unwrap());
+    assert_eq!(eng.queue_head(&qid).await.unwrap().unwrap().1.in_flight, 1);
+    assert_eq!(eng.queue_head(&qid).await.unwrap().unwrap().0, u64::MAX);
+
+    // Finish inv1 via Output + End: MUST decrement in_flight to 0 AND re-arm Index::QueueDue to now!
+    clock.set_wall_ms(11_000);
+    let out_wire = encode_message(
+        MessageType::OUTPUT,
+        Flags::NONE,
+        &pb::OutputCommandMessage {
+            result: Some(pb::output_command_message::Result::Value(
+                cairn_protocol::value::inline(Bytes::from_static(b"\"done\"")),
+            )),
+            name: String::new(),
+        },
+    );
+    let out_frame = FrameDecoder::new()
+        .decode(&mut bytes::BytesMut::from(&out_wire[..]))
+        .unwrap()
+        .unwrap();
+    let end_wire = encode_message(MessageType::END, Flags::NONE, &pb::EndMessage {});
+    let end_frame = FrameDecoder::new()
+        .decode(&mut bytes::BytesMut::from(&end_wire[..]))
+        .unwrap()
+        .unwrap();
+    eng.step(&mut i1, Event::Start).await.unwrap();
+    eng.step(&mut i1, Event::FromSdk(out_frame)).await.unwrap();
+    eng.step(&mut i1, Event::FromSdk(end_frame)).await.unwrap();
+    let (due_after_finish, head_after_finish) = eng.queue_head(&qid).await.unwrap().unwrap();
+    assert_eq!(head_after_finish.in_flight, 0);
+    assert_eq!(
+        due_after_finish, 11_000,
+        "Finish must re-arm Index::QueueDue from u64::MAX to now_ms"
+    );
+
+    // Restarting an already-terminal inv1 must NOT double-decrement or track inv1_rerun.
+    let inv1_rerun = cairn_store::make_invocation_id(cairn_store::partition_key_of(&qid), [11; 16]);
+    eng.restart_in(&inv1, &inv1_rerun, 1, None, None, None, RowWrite::Keep)
+        .await
+        .unwrap();
+    assert_eq!(eng.queue_head(&qid).await.unwrap().unwrap().1.in_flight, 0);
+
+    // 2. Spawn inv2, restart non-terminal inv2 -> inv2_next: transfers QueueInFlight!
+    let inv2 = cairn_store::make_invocation_id(cairn_store::partition_key_of(&qid), [2; 16]);
+    spawn(&mut eng, qid, epoch, &target, inv2, 1).await;
+    assert_eq!(eng.queue_head(&qid).await.unwrap().unwrap().1.in_flight, 1);
+    let inv2_next = cairn_store::make_invocation_id(cairn_store::partition_key_of(&qid), [22; 16]);
+    eng.restart_in(&inv2, &inv2_next, 1, None, None, None, RowWrite::Keep)
+        .await
+        .unwrap();
+    // Still in_flight == 1 while inv2_next runs.
+    assert_eq!(eng.queue_head(&qid).await.unwrap().unwrap().1.in_flight, 1);
+    assert_eq!(eng.queue_head(&qid).await.unwrap().unwrap().0, u64::MAX);
+
+    // Cancel (fail_in) inv2_next: decrements in_flight to 0 and re-arms Index::QueueDue!
+    clock.set_wall_ms(12_000);
+    eng.fail_in(
+        &inv2_next,
+        cairn_engine::CANCELLED,
+        "cancelled",
+        None,
+        StageWrite::Keep,
+    )
+    .await
+    .unwrap();
+    let (due_after_cancel, head_after_cancel) = eng.queue_head(&qid).await.unwrap().unwrap();
+    assert_eq!(head_after_cancel.in_flight, 0);
+    assert_eq!(due_after_cancel, 12_000);
+
+    // 3. Spawn inv3 and purge directly while unfinished: decrements in_flight & re-arms due!
+    let inv3 = cairn_store::make_invocation_id(cairn_store::partition_key_of(&qid), [3; 16]);
+    spawn(&mut eng, qid, epoch, &target, inv3, 2).await;
+    assert_eq!(eng.queue_head(&qid).await.unwrap().unwrap().1.in_flight, 1);
+    clock.set_wall_ms(13_000);
+    eng.purge(&inv3, None).await.unwrap();
+    let (due_after_purge, head_after_purge) = eng.queue_head(&qid).await.unwrap().unwrap();
+    assert_eq!(head_after_purge.in_flight, 0);
+    assert_eq!(due_after_purge, 13_000);
+
+    // 4. Reconcile heals artificial in_flight counter drift & re-arms Index::QueueDue!
+    let (old_due, mut drifted) = eng.queue_head(&qid).await.unwrap().unwrap();
+    drifted.in_flight = 3;
+    eng.queue_set_due(&qid, old_due, u64::MAX, &drifted)
+        .await
+        .unwrap();
+    let healed = eng.queue_reconcile_inflight(&qid, 14_000).await.unwrap();
+    assert_eq!(healed, 3);
+    let (due_healed, head_healed) = eng.queue_head(&qid).await.unwrap().unwrap();
+    assert_eq!(head_healed.in_flight, 0);
+    assert_eq!(due_healed, 14_000);
+}

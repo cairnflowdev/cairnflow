@@ -55,10 +55,20 @@ impl<S: RangeStore> Engine<S> {
         let first = rows
             .first()
             .and_then(|(_, raw)| JournalEntry::decode(raw.clone()).ok());
-        // Purging an unfinished invocation (manual purge) must also unpin it.
+        // Purging an unfinished invocation (manual purge) must also unpin it and release
+        // any scoped queue `Table::QueueInFlight` row.
+        let mut wake_queue = false;
         if let Some(first) = &first {
             if let Some(d) = self.pinned_of(id, first).await? {
                 muts.unpin_deployment(id, &d);
+            }
+            if let Some(origin) = queue_origin_of(first) {
+                if self
+                    .stage_queue_inflight_done(&mut muts, origin, id, self.clock.wall_ms())
+                    .await?
+                {
+                    wake_queue = true;
+                }
             }
         }
         if let Some(first) = &first {
@@ -122,6 +132,9 @@ impl<S: RangeStore> Engine<S> {
         muts.clear_chain(id);
         muts.clear_last_failure(id);
         self.writer.commit(muts).await?;
+        if wake_queue {
+            self.queue_wake.wake_now();
+        }
         Ok(())
     }
 
@@ -433,6 +446,13 @@ impl<S: RangeStore> Engine<S> {
         // copy's ids under either rule; copying the mark keeps the rule from
         // depending on that.
         msg.headers.retain(|h| h.key != HDR_RESTARTED_FROM);
+        // When restarting an already-terminal invocation, drop `cairnflow-queue-origin` so
+        // the rerun is not tracked against the queue's `max_in_flight` (and pays zero
+        // point-GETs on finish).
+        if status.is_terminal() {
+            msg.headers
+                .retain(|h| h.key != crate::queue::HDR_QUEUE_ORIGIN);
+        }
         msg.headers.push(pb::Header {
             key: HDR_RESTARTED_FROM.to_string(),
             value: hex(old),
@@ -524,6 +544,12 @@ impl<S: RangeStore> Engine<S> {
             }
             if let Some(d) = &pinned_old {
                 muts.unpin_deployment(old, d);
+            }
+            // Transfer scoped queue in-flight ownership atomically from old → new without
+            // decrementing `in_flight`, preserving `max_in_flight` while `new` runs.
+            if let Some(origin) = queue_origin_of(&first) {
+                self.stage_queue_inflight_transfer(&mut muts, origin, old, new)
+                    .await?;
             }
             if let Some(slot) = self.vqueue_of(old).await? {
                 muts.pop_vqueue(&slot.queue, slot.stage, slot.seq, old);
@@ -703,6 +729,15 @@ impl<S: RangeStore> Engine<S> {
         if let Some(d) = &pinned {
             muts.unpin_deployment(id, d);
         }
+        let mut wake_queue = false;
+        if let Some(origin) = first.as_ref().and_then(queue_origin_of) {
+            if self
+                .stage_queue_inflight_done(&mut muts, origin, id, self.clock.wall_ms())
+                .await?
+            {
+                wake_queue = true;
+            }
+        }
         if let Some(r) = reply_to {
             let entry = OutboxEntry::Reply(OutboundReply {
                 caller: r.caller,
@@ -760,6 +795,9 @@ impl<S: RangeStore> Engine<S> {
             .await?;
         }
         self.writer.commit(muts).await?;
+        if wake_queue {
+            self.queue_wake.wake_now();
+        }
         #[cfg(feature = "lifecycle-check")]
         if stage != StageWrite::Keep {
             // Only when this commit is the whole ending (stage removed in the

@@ -687,6 +687,7 @@ impl<S: RangeStore> Engine<S> {
             self.call_rules(),
             opts.log_level,
             opts.schedule.as_ref().map(|s| s.header),
+            opts.queue_fire.as_ref(),
             input,
         );
         let mut meta = meta::meta_of(target, &opts);
@@ -753,7 +754,16 @@ impl<S: RangeStore> Engine<S> {
         if let Some(w) = opts.schedule.as_ref().and_then(|s| s.row.as_ref()) {
             self.stage_schedule(&mut muts, w);
         }
+        let mut queue_next_due = u64::MAX;
+        if let Some(c) = opts.queue_fire.as_ref().and_then(|q| q.commit.as_ref()) {
+            self.stage_queue_feed(&mut muts, c);
+            queue_next_due = c.new_due;
+        }
+        let queue_origin = opts.queue_fire.as_ref().and_then(|q| q.origin);
         self.writer.commit(muts).await?;
+        if queue_next_due != u64::MAX {
+            self.queue_wake.offer(queue_next_due);
+        }
 
         Ok(Invocation {
             id,
@@ -761,6 +771,7 @@ impl<S: RangeStore> Engine<S> {
             reply_to: opts.reply_to.cloned(),
             kind: opts.kind,
             deployment: opts.deployment.map(str::to_string),
+            queue_origin,
             machine: InvocationMachine::resume(id, params, Journal::from_entries(vec![entry])),
             outcome: None,
             chain,

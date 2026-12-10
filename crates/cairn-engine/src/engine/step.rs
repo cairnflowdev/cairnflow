@@ -47,6 +47,7 @@ impl<S: RangeStore> Engine<S> {
         let kind = kind_of(first);
         let calls = call_rules_of(first);
         let state_lock = state_lock_of(first);
+        let queue_origin = queue_origin_of(first);
         let deployment = self.pinned_of(&id, first).await?;
         let params = self
             .with_eager_state(with_key(params, &target, kind), &target)
@@ -62,6 +63,7 @@ impl<S: RangeStore> Engine<S> {
             reply_to,
             kind,
             deployment,
+            queue_origin,
             machine: InvocationMachine::resume(id, params, Journal::from_entries(entries)),
             outcome: None,
             chain,
@@ -361,6 +363,9 @@ impl<S: RangeStore> Engine<S> {
             // ── Durable FIRST. This is the contract, not an ordering optimisation.
             if !batch.muts.is_empty() {
                 self.writer.commit(batch.muts).await?;
+            }
+            if batch.wake_queue {
+                self.queue_wake.wake_now();
             }
             // The suspension is committed: remember the wait tree for the drainer.
             if let Some(s) = batch.suspended.take() {

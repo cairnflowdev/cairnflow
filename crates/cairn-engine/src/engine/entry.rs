@@ -128,6 +128,7 @@ pub(super) fn input_entry(
     calls: CallRules,
     log_level: Option<&str>,
     schedule: Option<&str>,
+    queue_fire: Option<&QueueStamp<'_>>,
     input: Bytes,
 ) -> JournalEntry {
     use cairn_protocol::{pb, Flags, MessageType};
@@ -175,6 +176,23 @@ pub(super) fn input_entry(
     }
     if let Some(s) = schedule {
         headers.push(hdr(crate::schedule::HDR_SCHEDULE, s));
+    }
+    if let Some(q) = queue_fire {
+        headers.push(hdr(crate::queue::HDR_QUEUE, q.name));
+        headers.push(hdr(crate::queue::HDR_QUEUE_SEQ, q.seq));
+        if let Some((qid, epoch)) = q.origin {
+            headers.push(hdr(
+                crate::queue::HDR_QUEUE_ORIGIN,
+                &crate::queue::format_origin_header(&qid, epoch),
+            ));
+        }
+        for (k, v) in q.user_headers {
+            // Defense-in-depth: never let stored user headers collide with internal headers.
+            if k.len() >= 10 && k[..10].eq_ignore_ascii_case("cairnflow-") {
+                continue;
+            }
+            headers.push(hdr(k, v));
+        }
     }
     let msg = Message::Input(pb::InputCommandMessage {
         headers,
@@ -243,6 +261,14 @@ pub(super) fn deployment_of(entry: &JournalEntry) -> Option<String> {
         .into_iter()
         .find(|h| h.key == HDR_DEPLOYMENT)
         .map(|h| h.value)
+}
+
+/// The scoped durable queue origin `(queue_id, queue_epoch)` recorded in entry 0, if any.
+pub(super) fn queue_origin_of(entry: &JournalEntry) -> Option<(InvocationId, u64)> {
+    input_headers(entry)?
+        .into_iter()
+        .find(|h| h.key == crate::queue::HDR_QUEUE_ORIGIN)
+        .and_then(|h| crate::queue::parse_origin_header(&h.value))
 }
 
 /// The [`HDR_CALL_PREFIX`] and [`HDR_CALL_PLACEMENT`] marks of entry 0. Absent

@@ -207,6 +207,10 @@ pub struct CreateOptions<'a> {
     /// 0, and — in the schedule's range — the schedule row moves `next_at`
     /// **in the same commit** as the creation (CG-12).
     pub schedule: Option<ScheduleStamp<'a>>,
+    /// A run fired by a **durable ingestion queue**: entry-0 queue headers +
+    /// validated user headers, and — on Path A (same range) — atomic queue head /
+    /// chunk retirement / `Table::QueueInFlight` commit.
+    pub queue_fire: Option<QueueStamp<'a>>,
     /// User tags: go into the metadata and the `ByAttr` index, immutable. The
     /// call site has already checked the caps (`query_index::check_tag`).
     pub tags: &'a [(&'a str, &'a str)],
@@ -233,6 +237,22 @@ pub struct ScheduleWrite<'a> {
     pub old_due: Option<u64>,
     pub due: u64,
     pub row: &'a crate::schedule::ScheduleRow,
+}
+
+/// The durable-queue mark of a creation — see [`CreateOptions::queue_fire`].
+pub struct QueueStamp<'a> {
+    /// Queue name (`cairnflow-queue`).
+    pub name: &'a str,
+    /// Sequence span `"<from>..<to>"` (`cairnflow-queue-seq`).
+    pub seq: &'a str,
+    /// Scoped queue origin `(queue_id, queue_epoch)` when `max_in_flight > 0`
+    /// (`cairnflow-queue-origin`); `None` on unscoped or untracked queues.
+    pub origin: Option<(InvocationId, u64)>,
+    /// Validated per-item user headers (attached when `batch_size == 1`).
+    pub user_headers: &'a [(String, String)],
+    /// Atomic queue head / chunk retirement / `QueueInFlight` commit on Path A;
+    /// `None` on the target range of a cross-range `Outbox::QueueFire`.
+    pub commit: Option<crate::QueueFeedCommit>,
 }
 
 /// Where to return the result of an invocation called by `ctx.call`.
@@ -282,6 +302,9 @@ pub struct Invocation {
     pub kind: InvocationKind,
     /// The deployment pinned at creation, read back from entry 0. See [`CreateOptions::deployment`].
     pub deployment: Option<String>,
+    /// Cached `(queue_id, queue_epoch)` parsed once from `cairnflow-queue-origin` in entry 0
+    /// (zero extra DB reads on `Effect::Finish`).
+    pub(super) queue_origin: Option<(InvocationId, u64)>,
     pub(super) machine: InvocationMachine,
     pub(super) outcome: Option<Outcome>,
     /// The hash-chain head: `(number of entries covered, hash of the last

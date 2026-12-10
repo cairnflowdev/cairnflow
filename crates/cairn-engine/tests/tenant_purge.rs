@@ -337,7 +337,6 @@ async fn find_tenant_rows_sees_rows_and_deletes_nothing() {
 /// `Table::Queues` during tenant purge with zero unattributed rows, leaving other tenants'
 /// queues completely untouched.
 #[tokio::test]
-#[ignore = "red until queue tenant_purge wiring"]
 async fn tenant_purge_removes_all_queue_tables_without_unattributed_rows() {
     use cairn_engine::{
         queue::{enqueue_idempotency_hash, ChunkStorage, RateUnit},
