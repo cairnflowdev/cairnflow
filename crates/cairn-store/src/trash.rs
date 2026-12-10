@@ -110,6 +110,11 @@ pub enum Subject {
     /// rebuilt at that moment; the general purge loop skips it. Restoring = removing the
     /// entry.
     Value(crate::value::Segment),
+    /// A chunk object of a durable ingestion queue: **held in place** like [`Subject::Value`].
+    /// The queue sweep (at the leader of `pk`) deletes for real with [`Trash::purge_in_place`]
+    /// and a [`crate::proof::DeleteProof::queue_chunk_unreferenced`] rebuilt at that moment
+    /// (checking `GcBarrier` before permanent purge); the general purge loop skips it.
+    QueueChunk(crate::queue_chunk::QueueChunkRef),
 }
 
 impl Subject {
@@ -117,7 +122,10 @@ impl Subject {
     pub fn in_place(&self) -> bool {
         matches!(
             self,
-            Subject::Artifacts(_) | Subject::TenantPrefix { .. } | Subject::Value(_)
+            Subject::Artifacts(_)
+                | Subject::TenantPrefix { .. }
+                | Subject::Value(_)
+                | Subject::QueueChunk(_)
         )
     }
 }
@@ -146,6 +154,15 @@ impl fmt::Display for Subject {
                 s.owner.hex(),
                 crate::artifact::sha_hex(&s.sha),
                 s.gen
+            ),
+            Subject::QueueChunk(c) => write!(
+                f,
+                "queue-chunk {}/{:016x}/{}/{:016x}/{:016x}",
+                c.tenant,
+                c.pk.0,
+                crate::ids::id_hex(&c.queue_id),
+                c.epoch,
+                c.chunk_gen
             ),
         }
     }
@@ -217,6 +234,14 @@ fn encode_entry(subject: &Subject, reason: &str) -> Bytes {
             s.owner.hex(),
             crate::artifact::sha_hex(&s.sha),
             s.gen
+        ),
+        Subject::QueueChunk(c) => format!(
+            "kind=queue-chunk\ntenant={}\npk={:016x}\nqueue={}\nepoch={:016x}\ngen={:016x}\n",
+            c.tenant,
+            c.pk.0,
+            crate::ids::id_hex(&c.queue_id),
+            c.epoch,
+            c.chunk_gen
         ),
     };
     let reason = reason.replace('\n', " ");
@@ -298,6 +323,25 @@ fn decode_entry(raw: &[u8]) -> std::result::Result<(Subject, String), String> {
                 owner: crate::value::Owner(sha32("owner")?),
                 sha: sha32("sha")?,
                 gen: hex16("gen")?,
+            })
+        }
+        Some("queue-chunk") => {
+            let hex16 = |k: &str| {
+                fields
+                    .get(k)
+                    .filter(|v| v.len() == 16)
+                    .and_then(|v| u64::from_str_radix(v, 16).ok())
+                    .ok_or(format!("missing {k}"))
+            };
+            Subject::QueueChunk(crate::queue_chunk::QueueChunkRef {
+                tenant: fields.get("tenant").ok_or("missing tenant")?.to_string(),
+                pk: crate::PartitionKey(hex16("pk")?),
+                queue_id: fields
+                    .get("queue")
+                    .and_then(|h| crate::ids::id_from_hex(h))
+                    .ok_or("missing queue")?,
+                epoch: hex16("epoch")?,
+                chunk_gen: hex16("gen")?,
             })
         }
         other => return Err(format!("unknown kind: {other:?}")),
@@ -1094,6 +1138,7 @@ pub fn verdict(subject: Option<&Subject>, facts: &Facts) -> Verdict {
         // Held in place: only the subject's own loop (at the id's leader) can recheck it.
         Subject::Artifacts(_) => Verdict::Unsure("artifact: the artifact sweep deletes".into()),
         Subject::Value(_) => Verdict::Unsure("segment: the values sweep deletes".into()),
+        Subject::QueueChunk(_) => Verdict::Unsure("queue chunk: the queues sweep deletes".into()),
         Subject::TenantPrefix { .. } => {
             Verdict::Unsure("tenant prefix: the tenant purge deletes".into())
         }
@@ -1306,11 +1351,20 @@ mod tests {
             sha: [8; 32],
             gen: u64::MAX,
         });
+        let qchunk = Subject::QueueChunk(crate::queue_chunk::QueueChunkRef {
+            tenant: "acme".into(),
+            pk: crate::PartitionKey(0xbeef),
+            queue_id: [5u8; crate::ID_LEN],
+            epoch: 42,
+            chunk_gen: u64::MAX,
+        });
+        assert!(qchunk.in_place());
         for s in [
             Subject::RangeDb(4),
             Subject::Owner(9),
             Subject::WalLog(log),
             seg,
+            qchunk,
         ] {
             let raw = encode_entry(&s, "why\nso");
             assert_eq!(decode_entry(&raw), Ok((s, "why so".to_string())));

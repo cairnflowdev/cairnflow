@@ -325,7 +325,11 @@ impl CacheBudget {
         self.used.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    fn reserve(&self, n: u64) -> bool {
+    pub(crate) fn cap(&self) -> u64 {
+        self.cap
+    }
+
+    pub(crate) fn reserve(&self, n: u64) -> bool {
         use std::sync::atomic::Ordering;
         self.used
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |u| {
@@ -334,7 +338,7 @@ impl CacheBudget {
             .is_ok()
     }
 
-    fn release(&self, n: u64) {
+    pub(crate) fn release(&self, n: u64) {
         self.used.fetch_sub(n, std::sync::atomic::Ordering::AcqRel);
     }
 }

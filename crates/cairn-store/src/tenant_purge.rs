@@ -39,6 +39,8 @@ pub enum PrefixKind {
     Artifacts,
     /// `values/<t>/` — segments of segmented values.
     Values,
+    /// `queues/<t>/` — chunks of durable ingestion queues.
+    Queues,
     /// `audit/tenant/<t>/` (deleted together with the purge).
     Audit,
     /// `deployments/<t>/`.
@@ -64,10 +66,11 @@ pub enum PrefixKind {
 }
 
 impl PrefixKind {
-    pub const ALL: [PrefixKind; 13] = [
+    pub const ALL: [PrefixKind; 14] = [
         PrefixKind::Archive,
         PrefixKind::Artifacts,
         PrefixKind::Values,
+        PrefixKind::Queues,
         PrefixKind::Audit,
         PrefixKind::Deployments,
         PrefixKind::Metering,
@@ -86,6 +89,7 @@ impl PrefixKind {
             PrefixKind::Archive => "archive",
             PrefixKind::Artifacts => "artifacts",
             PrefixKind::Values => "values",
+            PrefixKind::Queues => "queues",
             PrefixKind::Audit => "audit",
             PrefixKind::Deployments => "deployments",
             PrefixKind::Metering => "metering",
@@ -795,6 +799,7 @@ mod tests {
                 "cell/archive/acme",
                 "cell/artifacts/acme",
                 "cell/values/acme",
+                "cell/queues/acme",
                 "cell/audit/tenant/acme",
                 "cell/deployments/acme",
                 "cell/metering/acme",

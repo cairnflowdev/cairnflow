@@ -166,6 +166,96 @@ pub async fn values_referenced<S: crate::RangeStore>(
     }))
 }
 
+/// The first half of [`DeleteProof::queue_chunk_unreferenced`]: the leader has checked a
+/// batch of candidate `chunk_gen` values via O(1) point-GETs on `Table::QueueChunkRefs`
+/// (never scanning `Table::QueueChunks`). Can only be built by [`queue_chunks_referenced`].
+#[derive(Debug)]
+#[must_use = "only meaningful when passed to DeleteProof::queue_chunk_unreferenced"]
+pub struct QueueChunksChecked {
+    tenant: String,
+    pk: crate::PartitionKey,
+    queue_id: crate::InvocationId,
+    queue_epoch: u64,
+    referenced: std::collections::BTreeSet<u64>,
+    unreferenced: std::collections::BTreeSet<u64>,
+}
+
+impl QueueChunksChecked {
+    /// Candidate `chunk_gen` values proven to still hold a `Table::QueueChunkRefs` row.
+    pub fn referenced(&self) -> &std::collections::BTreeSet<u64> {
+        &self.referenced
+    }
+
+    /// Candidate `chunk_gen` values proven absent from `Table::QueueChunkRefs`.
+    pub fn unreferenced(&self) -> &std::collections::BTreeSet<u64> {
+        &self.unreferenced
+    }
+
+    pub fn queue(&self) -> (&str, crate::PartitionKey, crate::InvocationId, u64) {
+        (&self.tenant, self.pk, self.queue_id, self.queue_epoch)
+    }
+}
+
+/// Reads under the range's engine (no network I/O outside the Db): verifies `writer` leads
+/// `partition_key_of(&queue_id)` with no split/merge intent, then executes one O(1) point
+/// GET on `Table::QueueChunkRefs` per candidate `chunk_gen`. Any unreadable holder row,
+/// invalid tenant, wrong range, or split/merge intent returns `Ok(Err(why))` (keep, rule 5).
+pub async fn queue_chunks_referenced<S: crate::RangeStore>(
+    writer: &crate::PartitionWriter<S>,
+    cluster: &ClusterConfig,
+    tenant: &str,
+    queue_id: crate::InvocationId,
+    queue_epoch: u64,
+    candidates: &[u64],
+) -> Result<std::result::Result<QueueChunksChecked, String>> {
+    let pk = crate::partition_key_of(&queue_id);
+    let table = cluster.table();
+    let entry = table.range_of_key(pk);
+    if entry.id.0 != writer.partition().0 {
+        return Ok(Err(format!(
+            "range {} does not hold queue pk {:016x} (the table says range {})",
+            writer.partition().0,
+            pk.0,
+            entry.id.0
+        )));
+    }
+    if entry.intent.is_some() {
+        return Ok(Err(format!("range {} is splitting/merging", entry.id.0)));
+    }
+    if crate::scope::TenantId::new(tenant).is_err() {
+        return Ok(Err(format!("tenant {tenant:?} is not valid")));
+    }
+    let mut referenced = std::collections::BTreeSet::new();
+    let mut unreferenced = std::collections::BTreeSet::new();
+    for &chunk_gen in candidates {
+        match writer
+            .queue_chunk_ref(&queue_id, queue_epoch, chunk_gen)
+            .await?
+        {
+            Some(raw) => {
+                if raw.len() != 8 {
+                    return Ok(Err(format!(
+                        "unreadable queue chunk ref row for gen {chunk_gen:016x}: len {}",
+                        raw.len()
+                    )));
+                }
+                referenced.insert(chunk_gen);
+            }
+            None => {
+                unreferenced.insert(chunk_gen);
+            }
+        }
+    }
+    Ok(Ok(QueueChunksChecked {
+        tenant: tenant.to_string(),
+        pk,
+        queue_id,
+        queue_epoch,
+        referenced,
+        unreferenced,
+    }))
+}
+
 /// The `tenants/purge` gate is on (`cluster-version` read fresh) — condition 1 of every
 /// tenant purge proof.
 async fn purge_gate(
@@ -811,6 +901,58 @@ impl DeleteProof {
         }
         Ok(Ok(DeleteProof {
             subject: Subject::Value(seg.clone()),
+            basis: Basis::Permanent,
+        }))
+    }
+
+    /// **A durable queue chunk with no holder ref left**: `queues/<t>/<pk>/<queue>/<epoch>/<gen>`
+    /// is held in place, then permanently deleted. Two halves (D16):
+    ///
+    /// 1. [`queue_chunks_referenced`] — on the leader of `pk`: O(1) point-GET on
+    ///    `Table::QueueChunkRefs` proves `chunk_gen` has no holder row.
+    /// 2. this function — `chunk`'s object exists on S3 and its `Last-Modified` age is
+    ///    `>= min_age_ms` (`DEFAULT_MIN_AGE = 1 h`, paired with the leader's
+    ///    `DEFAULT_MIN_AGE / 2` upload freshness guard so an in-flight chunk that has not
+    ///    committed yet can never be proven unreferenced).
+    ///
+    /// **Permanent**: `chunk_gen` is freshly allocated from `entropy` per upload attempt and
+    /// retired chunk refs are never re-added.
+    pub async fn queue_chunk_unreferenced(
+        checked: &QueueChunksChecked,
+        chunks: &crate::queue_chunk::QueueChunkStore,
+        chunk: &crate::queue_chunk::QueueChunkRef,
+        min_age_ms: u64,
+        now_ms: u64,
+    ) -> Result<Proven> {
+        if chunk.tenant != checked.tenant
+            || chunk.pk != checked.pk
+            || chunk.queue_id != checked.queue_id
+            || chunk.epoch != checked.queue_epoch
+        {
+            return Ok(Err(
+                "chunk does not belong to the checked queue epoch".into()
+            ));
+        }
+        if checked.referenced.contains(&chunk.chunk_gen) {
+            return Ok(Err("the queue chunk is still referenced".into()));
+        }
+        if !checked.unreferenced.contains(&chunk.chunk_gen) {
+            return Ok(Err(
+                "the queue chunk was not in the checked candidate batch".into(),
+            ));
+        }
+        let Some(meta) = chunks.head(chunk).await? else {
+            return Ok(Err("the queue chunk object is absent".into()));
+        };
+        if (meta.last_modified.timestamp_millis().max(0) as u64).saturating_add(min_age_ms) > now_ms
+        {
+            return Ok(Err(format!(
+                "{} is younger than {} ms",
+                meta.location, min_age_ms
+            )));
+        }
+        Ok(Ok(DeleteProof {
+            subject: Subject::QueueChunk(chunk.clone()),
             basis: Basis::Permanent,
         }))
     }

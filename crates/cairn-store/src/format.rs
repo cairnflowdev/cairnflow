@@ -295,6 +295,13 @@ pub const OBJECT_POLICIES: &[ObjectPolicy] = &[
               (a dangling ref is a `verify` finding)",
     },
     ObjectPolicy {
+        object: "queues/<tenant>/<pk>/<queue>/<epoch>/<gen>",
+        header: "cairnflow-qchunk/1",
+        read: ReadMode::Strict,
+        why: "immutable chunk of a durable ingestion queue (RFC 0001): each object carries \
+              its own versioned `cairnflow-qchunk/1` header; absent ≡ no chunk",
+    },
+    ObjectPolicy {
         object: "pricing",
         header: "cairnflow-pricing/1",
         read: ReadMode::Lenient,
@@ -911,6 +918,10 @@ mod tests {
                 "tenant-purge/<tenant>/<range>",
                 crate::tenant_purge::PROGRESS_HEADER,
             ),
+            (
+                "queues/<tenant>/<pk>/<queue>/<epoch>/<gen>",
+                crate::queue_chunk::HEADER,
+            ),
         ] {
             assert_eq!(
                 object_policy(object).map(|p| p.header),
@@ -978,6 +989,20 @@ mod tests {
             crate::ops_report::report_path(&Path::from(""), "op-1")
                 .as_ref()
                 .to_string(),
+            // `queue_chunk.rs`.
+            crate::queue_chunk::QueueChunkStore::new(
+                Arc::new(slatedb::object_store::memory::InMemory::new()),
+                &Path::from(""),
+            )
+            .path(&crate::queue_chunk::QueueChunkRef {
+                tenant: "acme".into(),
+                pk: crate::partition_key_of(&id),
+                queue_id: id,
+                epoch: 3,
+                chunk_gen: 17,
+            })
+            .as_ref()
+            .to_string(),
             // `audit.rs`: rows in the range, intents/outcomes on objects.
             crate::audit::object_path(&Path::from(""), "acme", 0, "r-00ff.json")
                 .as_ref()
