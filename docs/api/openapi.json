@@ -3948,6 +3948,516 @@
           }
         }
       }
+    },
+    "/queues": {
+      "get": {
+        "summary": "List durable ingestion queues of the tenant across the cluster (fan-out). ?tenant= for cluster-admin only",
+        "parameters": [
+          {
+            "name": "tenant",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueList"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/queues/{name}": {
+      "put": {
+        "summary": "Create or update a durable ingestion queue (Operate/admin). Gate queues/table off ⇒ 409 queues_disabled",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/queueName"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/QueueSpec"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Queue"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "get": {
+        "summary": "Inspect a durable ingestion queue: config, tailSeq, cursorSeq, backlog, inFlight, backlogBytes, chunkCount",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/queueName"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Queue"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "delete": {
+        "summary": "Delete a durable ingestion queue (200 if finished inline, 202 while background deletion reaps remaining rows)",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/queueName"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueDeleted"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Accepted — background deletion in progress",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueDeleted"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/queues/{name}/pause": {
+      "post": {
+        "summary": "Pause feeding on a queue (enqueue continues absorbing bursts)",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/queueName"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Queue"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/queues/{name}/resume": {
+      "post": {
+        "summary": "Resume feeding on a queue and clear lastError",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/queueName"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Queue"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/queues/{name}/messages": {
+      "post": {
+        "summary": "Bulk enqueue 1..=1000 messages into a durable ingestion queue (Invoke). Replies only after Committed",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/queueName"
+          },
+          {
+            "$ref": "#/components/parameters/idempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/QueueEnqueueRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueEnqueueResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/queues/{name}/advance": {
+      "post": {
+        "summary": "Operator recovery: dry-run or skip past a missing/corrupt active chunk (Operate/admin)",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/queueName"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/QueueAdvanceRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueAdvanceResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/scope/{scope}/queues": {
+      "get": {
+        "summary": "List durable ingestion queues of the tenant across the cluster (fan-out). ?tenant= for cluster-admin only",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/scope"
+          },
+          {
+            "name": "tenant",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueList"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/scope/{scope}/queues/{name}": {
+      "put": {
+        "summary": "Create or update a durable ingestion queue (Operate/admin). Gate queues/table off ⇒ 409 queues_disabled",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/scope"
+          },
+          {
+            "$ref": "#/components/parameters/queueName"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/QueueSpec"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Queue"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "get": {
+        "summary": "Inspect a durable ingestion queue: config, tailSeq, cursorSeq, backlog, inFlight, backlogBytes, chunkCount",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/scope"
+          },
+          {
+            "$ref": "#/components/parameters/queueName"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Queue"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "delete": {
+        "summary": "Delete a durable ingestion queue (200 if finished inline, 202 while background deletion reaps remaining rows)",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/scope"
+          },
+          {
+            "$ref": "#/components/parameters/queueName"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueDeleted"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Accepted — background deletion in progress",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueDeleted"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/scope/{scope}/queues/{name}/pause": {
+      "post": {
+        "summary": "Pause feeding on a queue (enqueue continues absorbing bursts)",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/scope"
+          },
+          {
+            "$ref": "#/components/parameters/queueName"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Queue"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/scope/{scope}/queues/{name}/resume": {
+      "post": {
+        "summary": "Resume feeding on a queue and clear lastError",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/scope"
+          },
+          {
+            "$ref": "#/components/parameters/queueName"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Queue"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/scope/{scope}/queues/{name}/messages": {
+      "post": {
+        "summary": "Bulk enqueue 1..=1000 messages into a durable ingestion queue (Invoke). Replies only after Committed",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/scope"
+          },
+          {
+            "$ref": "#/components/parameters/queueName"
+          },
+          {
+            "$ref": "#/components/parameters/idempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/QueueEnqueueRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueEnqueueResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/scope/{scope}/queues/{name}/advance": {
+      "post": {
+        "summary": "Operator recovery: dry-run or skip past a missing/corrupt active chunk (Operate/admin)",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/scope"
+          },
+          {
+            "$ref": "#/components/parameters/queueName"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/QueueAdvanceRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueAdvanceResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -4091,6 +4601,15 @@
         "schema": {
           "type": "string",
           "pattern": "^[^=]+=.*$"
+        }
+      },
+      "queueName": {
+        "name": "name",
+        "in": "path",
+        "required": true,
+        "description": "Queue name: 1–128 characters [A-Za-z0-9._-], unique within (tenant, scope)",
+        "schema": {
+          "type": "string"
         }
       }
     },
@@ -4663,7 +5182,13 @@
           "tenant_purging",
           "tenant_purged",
           "store_unavailable",
-          "keys_busy"
+          "keys_busy",
+          "queues_disabled",
+          "queue_deleting",
+          "queues_limit",
+          "queue_bytes_limit",
+          "queue_overloaded",
+          "seq_mismatch"
         ]
       },
       "ErrorBody": {
@@ -7660,7 +8185,8 @@
         "description": "The cluster version and migration gates",
         "type": "object",
         "required": [
-          "version"
+          "version",
+          "queues"
         ],
         "additionalProperties": true,
         "properties": {
@@ -7761,6 +8287,10 @@
                 }
               }
             }
+          },
+          "queues": {
+            "description": "An enabled migration gate: the `queues/table` gate (durable ingestion queues)",
+            "type": "boolean"
           }
         }
       },
@@ -7825,7 +8355,10 @@
           "maxStateKeys",
           "maxArtifactBytes",
           "maxJournalBytes",
-          "maxValueBytes"
+          "maxValueBytes",
+          "maxQueues",
+          "maxQueueBytes",
+          "maxQueueBatchBytes"
         ],
         "additionalProperties": false,
         "properties": {
@@ -7934,6 +8467,30 @@
           },
           "maxValueBytes": {
             "description": "the most logical bytes of one value the SDK writes into the journal; over it ⇒ the invocation failed 579 value_bytes_limit; maxPayload only applies to the inline part",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1
+          },
+          "maxQueues": {
+            "description": "the most durable ingestion queues of the tenant; reached ⇒ 409 queues_limit when PUTting a new queue",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1
+          },
+          "maxQueueBytes": {
+            "description": "the most total durable ingestion queue backlog bytes of the tenant; reached ⇒ 429 queue_bytes_limit",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1
+          },
+          "maxQueueBatchBytes": {
+            "description": "the most bytes of one POST .../queues/{name}/messages request body (default 2 MiB); exceeded ⇒ 413 payload_too_large",
             "type": [
               "integer",
               "null"
@@ -8612,6 +9169,356 @@
           },
           "lastRound": {
             "description": "The runner's most recent round, if the answering node is the runner; null otherwise"
+          }
+        }
+      },
+      "QueueTarget": {
+        "type": "object",
+        "required": [
+          "service",
+          "handler"
+        ],
+        "properties": {
+          "service": {
+            "type": "string"
+          },
+          "handler": {
+            "type": "string"
+          },
+          "key": {
+            "description": "Optional default object/workflow key",
+            "type": "string"
+          }
+        }
+      },
+      "QueueSpec": {
+        "type": "object",
+        "required": [
+          "target"
+        ],
+        "properties": {
+          "target": {
+            "$ref": "#/components/schemas/QueueTarget"
+          },
+          "limitKey": {
+            "type": "string"
+          },
+          "ratePerSec": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "burst": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "rateUnit": {
+            "type": "string",
+            "enum": [
+              "invocations",
+              "messages"
+            ]
+          },
+          "batchSize": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "batchWindowMs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "maxInFlight": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "maxBacklogBytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "paused": {
+            "type": "boolean"
+          }
+        }
+      },
+      "Queue": {
+        "type": "object",
+        "required": [
+          "name",
+          "id",
+          "target",
+          "ratePerSec",
+          "burst",
+          "rateUnit",
+          "batchSize",
+          "batchWindowMs",
+          "maxInFlight",
+          "maxBacklogBytes",
+          "paused",
+          "deleting",
+          "tailSeq",
+          "cursorSeq",
+          "backlog",
+          "inFlight",
+          "backlogBytes",
+          "chunkCount",
+          "createdAt",
+          "updatedAt"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "id": {
+            "description": "Queue id (48 hex)",
+            "type": "string"
+          },
+          "scope": {
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/components/schemas/QueueTarget"
+          },
+          "limitKey": {
+            "type": "string"
+          },
+          "ratePerSec": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "burst": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "rateUnit": {
+            "type": "string",
+            "enum": [
+              "invocations",
+              "messages"
+            ]
+          },
+          "batchSize": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "batchWindowMs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "maxInFlight": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "maxBacklogBytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "paused": {
+            "type": "boolean"
+          },
+          "deleting": {
+            "type": "boolean"
+          },
+          "lastError": {
+            "type": "string"
+          },
+          "tailSeq": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "cursorSeq": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "backlog": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "inFlight": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "backlogBytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "chunkCount": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "createdAt": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "updatedAt": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "QueueList": {
+        "type": "object",
+        "required": [
+          "queues",
+          "partial",
+          "missing",
+          "missingRanges",
+          "truncatedRanges"
+        ],
+        "properties": {
+          "queues": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Queue"
+            }
+          },
+          "partial": {
+            "type": "boolean"
+          },
+          "missing": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "missingRanges": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "truncatedRanges": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          }
+        }
+      },
+      "QueueDeleted": {
+        "type": "object",
+        "required": [
+          "deleted",
+          "deleting"
+        ],
+        "properties": {
+          "deleted": {
+            "type": "boolean"
+          },
+          "deleting": {
+            "type": "boolean"
+          }
+        }
+      },
+      "QueueMessage": {
+        "type": "object",
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "headers": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "body": {},
+          "bodyBase64": {
+            "type": "string"
+          }
+        }
+      },
+      "QueueEnqueueRequest": {
+        "type": "object",
+        "required": [
+          "messages"
+        ],
+        "properties": {
+          "idempotencyKey": {
+            "type": "string"
+          },
+          "matchSeq": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "messages": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/QueueMessage"
+            }
+          }
+        }
+      },
+      "QueueEnqueueResponse": {
+        "type": "object",
+        "required": [
+          "startSeq",
+          "endSeq",
+          "tailSeq",
+          "deduplicated"
+        ],
+        "properties": {
+          "startSeq": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "endSeq": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "tailSeq": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "deduplicated": {
+            "type": "boolean"
+          }
+        }
+      },
+      "QueueAdvanceRequest": {
+        "type": "object",
+        "required": [
+          "pastChunk"
+        ],
+        "properties": {
+          "pastChunk": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "apply": {
+            "type": "boolean"
+          }
+        }
+      },
+      "QueueAdvanceResponse": {
+        "type": "object",
+        "required": [
+          "applied",
+          "startSeq",
+          "endSeq",
+          "count",
+          "nextCursorChunkStart"
+        ],
+        "properties": {
+          "applied": {
+            "type": "boolean"
+          },
+          "startSeq": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "endSeq": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "nextCursorChunkStart": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
           }
         }
       }

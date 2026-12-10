@@ -905,32 +905,33 @@ impl Ctl {
                 },
             ));
         }
-        // Cairn objects: everything under the prefix except `skip_reason`. Vanishing
-        // between LIST and GET (replaced by a new version, cleaned) ⇒ skipped.
-        let listed: Vec<_> = src
-            .list(Some(main.prefix()))
-            .try_collect()
-            .await
-            .map_err(store_err)?;
-        let wanted: Vec<(Path, String)> = listed
-            .into_iter()
-            .filter_map(|meta| {
-                let rel = rel_of(main.prefix(), &meta.location)?;
-                // `cluster.conf` is written from snapshot V below, not from the live copy.
-                (skip_reason(&rel).is_none() && rel != CLUSTER_CONF).then_some((meta.location, rel))
+        // Cairn objects: stream everything under the prefix except `skip_reason` with
+        // bounded concurrency (`BACKUP_COPY_CONCURRENCY`) so large `queues/` chunk backlogs
+        // do not buffer hundreds of thousands of object paths in memory. Vanishing between
+        // LIST and GET (replaced by a new version, cleaned) ⇒ skipped.
+        let main_prefix = main.prefix().clone();
+        let copy_data = data.clone();
+        let mut copies = src
+            .list(Some(&main_prefix))
+            .map(move |item| {
+                let src = Arc::clone(src);
+                let dst = Arc::clone(dst);
+                let data = copy_data.clone();
+                let probe = probe.clone();
+                let main_prefix = main_prefix.clone();
+                async move {
+                    let meta = item.map_err(store_err)?;
+                    let Some(rel) = rel_of(&main_prefix, &meta.location) else {
+                        return Ok(None);
+                    };
+                    // `cluster.conf` is written from snapshot V below, not from the live copy.
+                    if skip_reason(&rel).is_some() || rel == CLUSTER_CONF {
+                        return Ok(None);
+                    }
+                    copy_owned(src, dst, meta.location, data, rel, probe).await
+                }
             })
-            .collect();
-        let mut copies = futures::stream::iter(wanted.into_iter().map(|(from, rel)| {
-            copy_owned(
-                Arc::clone(src),
-                Arc::clone(dst),
-                from,
-                data.clone(),
-                rel,
-                probe.clone(),
-            )
-        }))
-        .buffer_unordered(BACKUP_COPY_CONCURRENCY);
+            .buffer_unordered(BACKUP_COPY_CONCURRENCY);
         while let Some(done) = copies.next().await {
             if let Some(o) = done? {
                 objects.push(o);
