@@ -2184,5 +2184,5 @@ of a code may appear bare.
 | `G1`, `G2` | `crates/cairn-server/src/node/http.rs`, `crates/cairn-server/tests/http_limits.rs` | HTTP accept-loop limits (header timeout, slowloris); reword. Bare `G1`, `G2` are SlateDB assumptions |
 | `F4`, `F5`, `F8`, `F10`, `F12` | `crates/cairn-query/src/invocation.rs` | column groups of the query layer; reword. Bare `F<n>` are fork patches |
 | `I1`–`I6` | `harness/chaos/workloads/billing.ts`, `harness/chaos/chaos.ts`, `scripts/check.sh` | invariants local to the billing workload, defined at the top of that file |
-| `I7` | `crates/cairn-server/src/main.rs`, `crates/cairn-server/tests/profile_saas.rs` | planning history; drop |
+| `I7` | `crates/cairn-server/src/cli.rs`, `crates/cairn-server/tests/profile_saas.rs` | planning history; drop |
 | Model test names `d1_…`, `d2_…`, `d5_…`, `r1i_…`, `r1f_…`, `r631_…`, `r636_…`, `l1_…`, `l3_l4_…`, `l13_…`, `before_3g_c_…`, `before_w5r_…`, `before_w6q_…`, `f023_…` | `crates/cairn-model/tests/{m1,m2,m4}.rs` | rename after the regression they pin (`rd1_…` or a descriptive name) |

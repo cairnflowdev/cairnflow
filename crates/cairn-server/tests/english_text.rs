@@ -65,6 +65,7 @@ const SCOPE: &[&str] = &[
     "crates/cairn-store/src/scope.rs",
     "crates/cairn-store/src/error.rs",
     // `cairnflow --help`, the startup lines, store refusals at startup.
+    "crates/cairn-server/src/cli.rs",
     "crates/cairn-server/src/main.rs",
     "crates/cairn-server/src/store_check.rs",
     "crates/cairn-server/src/node/setup.rs",
