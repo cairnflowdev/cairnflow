@@ -438,11 +438,20 @@ async fn queue_in_flight_lifecycle_finish_cancel_restart_migrate_purge_and_recon
         handler: "run".into(),
         object_key: "k1".into(),
     };
+    let vq = cairn_store::QueueName {
+        tenant: acme.clone(),
+        scope: Some(scope.clone()),
+        limit: None,
+        exclusive: false,
+        service: "EnrichSvc".into(),
+        object_key: "k1".into(),
+    };
     async fn spawn(
         eng: &mut Engine<cairn_store::testkit::RangeModel>,
         qid: cairn_store::InvocationId,
         epoch: u64,
         target: &Target,
+        vq: &cairn_store::QueueName,
         inv_id: cairn_store::InvocationId,
         seq: u64,
     ) -> cairn_engine::Invocation {
@@ -459,6 +468,7 @@ async fn queue_in_flight_lifecycle_finish_cancel_restart_migrate_purge_and_recon
             target,
             CreateOptions {
                 deployment: Some("dp_1"),
+                queue: Some((vq, seq + 1)),
                 queue_fire: Some(QueueStamp {
                     name: "jobs",
                     seq: &seq_hdr,
@@ -485,7 +495,7 @@ async fn queue_in_flight_lifecycle_finish_cancel_restart_migrate_purge_and_recon
 
     // 1. Spawn inv1 (saturates max_in_flight=1, Index::QueueDue=u64::MAX).
     let inv1 = cairn_store::make_invocation_id(cairn_store::partition_key_of(&qid), [1; 16]);
-    let mut i1 = spawn(&mut eng, qid, epoch, &target, inv1, 0).await;
+    let mut i1 = spawn(&mut eng, qid, epoch, &target, &vq, inv1, 0).await;
     assert_eq!(eng.queue_head(&qid).await.unwrap().unwrap().0, u64::MAX);
     assert_eq!(eng.queue_head(&qid).await.unwrap().unwrap().1.in_flight, 1);
 
@@ -527,19 +537,35 @@ async fn queue_in_flight_lifecycle_finish_cancel_restart_migrate_purge_and_recon
 
     // Restarting an already-terminal inv1 must NOT double-decrement or track inv1_rerun.
     let inv1_rerun = cairn_store::make_invocation_id(cairn_store::partition_key_of(&qid), [11; 16]);
-    eng.restart_in(&inv1, &inv1_rerun, 1, None, None, None, RowWrite::Keep)
-        .await
-        .unwrap();
+    eng.restart_in(
+        &inv1,
+        &inv1_rerun,
+        1,
+        None,
+        None,
+        Some((&vq, 100)),
+        RowWrite::Keep,
+    )
+    .await
+    .unwrap();
     assert_eq!(eng.queue_head(&qid).await.unwrap().unwrap().1.in_flight, 0);
 
     // 2. Spawn inv2, restart non-terminal inv2 -> inv2_next: transfers QueueInFlight!
     let inv2 = cairn_store::make_invocation_id(cairn_store::partition_key_of(&qid), [2; 16]);
-    spawn(&mut eng, qid, epoch, &target, inv2, 1).await;
+    spawn(&mut eng, qid, epoch, &target, &vq, inv2, 1).await;
     assert_eq!(eng.queue_head(&qid).await.unwrap().unwrap().1.in_flight, 1);
     let inv2_next = cairn_store::make_invocation_id(cairn_store::partition_key_of(&qid), [22; 16]);
-    eng.restart_in(&inv2, &inv2_next, 1, None, None, None, RowWrite::Keep)
-        .await
-        .unwrap();
+    eng.restart_in(
+        &inv2,
+        &inv2_next,
+        1,
+        None,
+        None,
+        Some((&vq, 101)),
+        RowWrite::Keep,
+    )
+    .await
+    .unwrap();
     // Still in_flight == 1 while inv2_next runs.
     assert_eq!(eng.queue_head(&qid).await.unwrap().unwrap().1.in_flight, 1);
     assert_eq!(eng.queue_head(&qid).await.unwrap().unwrap().0, u64::MAX);
@@ -551,7 +577,7 @@ async fn queue_in_flight_lifecycle_finish_cancel_restart_migrate_purge_and_recon
         cairn_engine::CANCELLED,
         "cancelled",
         None,
-        StageWrite::Keep,
+        StageWrite::Remove,
     )
     .await
     .unwrap();
@@ -561,7 +587,7 @@ async fn queue_in_flight_lifecycle_finish_cancel_restart_migrate_purge_and_recon
 
     // 3. Spawn inv3 and purge directly while unfinished: decrements in_flight & re-arms due!
     let inv3 = cairn_store::make_invocation_id(cairn_store::partition_key_of(&qid), [3; 16]);
-    spawn(&mut eng, qid, epoch, &target, inv3, 2).await;
+    spawn(&mut eng, qid, epoch, &target, &vq, inv3, 2).await;
     assert_eq!(eng.queue_head(&qid).await.unwrap().unwrap().1.in_flight, 1);
     clock.set_wall_ms(13_000);
     eng.purge(&inv3, None).await.unwrap();
