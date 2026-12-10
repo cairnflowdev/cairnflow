@@ -960,7 +960,11 @@ class QueuesClient:
         paused: bool | None = None,
         scope: str | None = None,
     ) -> QueueView:
-        """Creates or updates a durable ingestion queue (idempotent)."""
+        """Creates or updates a durable ingestion queue (idempotent).
+
+        Omitting ``paused`` (``None``) defaults to ``False`` on creation and preserves
+        the existing pause state (and ``lastError``) on update.
+        """
         if isinstance(target, QueueTarget):
             t: dict[str, str] = {"service": target.service, "handler": target.handler}
             if target.key is not None:

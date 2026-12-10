@@ -605,7 +605,7 @@ step "cargo test --features failpoints" fatal "$STEP_S" \
 step "cargo test --features testkit" fatal "$STEP_S" \
   rust_tests -p cairn-server --features testkit --no-fail-fast --lib --test net_partition --test store_profile \
   --test sim_cluster --test dead_destination --test registry_gen --test forward --test transport_tls \
-  --test values
+  --test values --test queues
 # OTLP (the `otel` feature): the default release build does not pull in the OTLP
 # tree, so the `--workspace` row does not build the exporting part of `otel.rs`;
 # this row builds the lib + binary with the feature and runs its tests (an

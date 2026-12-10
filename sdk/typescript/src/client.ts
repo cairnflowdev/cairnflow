@@ -617,6 +617,7 @@ export interface QueueDefinition {
   readonly maxInFlight?: number;
   /** Per-queue backlog byte cap (0 = unlimited). */
   readonly maxBacklogBytes?: number;
+  /** When omitted on update, preserves the current pause state (and `lastError`); defaults to `false` on creation. */
   readonly paused?: boolean;
 }
 
