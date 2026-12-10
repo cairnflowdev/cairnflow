@@ -393,6 +393,7 @@ async fn projection_keeps_every_owned_row() -> Result<()> {
             tenant: None,
             sender: (r, 2),
             schedule: None,
+            queue: None,
             lineage: Default::default(),
         }),
         InterPartition::Completion(DeliverCompletion {

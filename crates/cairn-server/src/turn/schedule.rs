@@ -249,6 +249,7 @@ async fn fire_one(
                 header: &header,
                 row: Some(write(&next)),
             }),
+            queue_fire: None,
         },
     )
     .await?;
@@ -428,6 +429,7 @@ pub async fn trigger(
                     row: &next,
                 }),
             }),
+            queue_fire: None,
         },
     )
     .await?;

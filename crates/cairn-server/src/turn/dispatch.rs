@@ -169,6 +169,7 @@ pub(super) async fn dispatch_workflow_run(
                 // Lineage of the call.
                 tags: &c.lineage.tags,
                 schedule: None,
+                queue_fire: None,
                 sender: Some(c.caller),
                 root_id: c.lineage.root_id,
             },
@@ -339,6 +340,7 @@ pub(super) async fn dispatch_call(
                 // Lineage of the call.
                 tags: &c.lineage.tags,
                 schedule: None,
+                queue_fire: None,
                 sender: Some(c.caller),
                 root_id: c.lineage.root_id,
             },

@@ -390,6 +390,7 @@ async fn on_new(
             input: new.input,
             log_level: new.log_level.as_deref(),
             schedule: None,
+            queue_fire: None,
             tags: &new.tags,
             sender: None,
             root_id: None,

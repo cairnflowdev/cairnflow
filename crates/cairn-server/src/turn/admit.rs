@@ -84,6 +84,14 @@ pub enum Source<'a> {
     /// again after a crash, or a duplicate manual firing) ⇒ nothing created. No lock (new
     /// id, only the range's background loop creates it).
     Schedule,
+    /// A **same-range** firing of a durable ingestion queue (RFC 0001 Path A): either a
+    /// scoped queue (`D-F1` guarantees `target_pk == queue_pk`) or an unscoped unkeyed queue
+    /// (`queue_run_id`, `idempotency_key: None`).
+    ///
+    /// Checks `tenant_refusal`, `l0.defer_dispatch`, target deployment + handler existence
+    /// (`NotYet` until deployed, §10.3), non-blocking invocation lock (`NotYet` if busy),
+    /// and deduplicates via workflow id, `holder_of`, or `status(id)`.
+    Queue,
 }
 
 impl Source<'static> {
@@ -117,6 +125,9 @@ pub struct Request<'a> {
     /// A run fired by a schedule: the `cairnflow-schedule` header and — same range — the
     /// schedule row written in the creating commit (CG-12).
     pub schedule: Option<cairn_engine::ScheduleStamp<'a>>,
+    /// A run fired by a durable ingestion queue: queue headers, validated user headers, and
+    /// — on Path A — the atomic `QueueFeedCommit` written in the creating commit.
+    pub queue_fire: Option<cairn_engine::QueueStamp<'a>>,
     /// Checked user tags — ingress and schedule sources only; go into the metadata and
     /// `ByAttr`. Call sources: the SDK's tags.
     pub tags: &'a [(String, String)],
@@ -173,7 +184,7 @@ pub async fn admit<'c>(
     // endlessly.
     if matches!(
         source,
-        Source::Ingress { .. } | Source::Restart { .. } | Source::Schedule
+        Source::Ingress { .. } | Source::Restart { .. } | Source::Schedule | Source::Queue
     ) {
         if let Some(why) = engine.tenant_refusal(&req.target.tenant) {
             return Ok(Admission::Refused(why));
@@ -201,6 +212,45 @@ pub async fn admit<'c>(
                 });
             }
             create(engine, ctx, None, None, req, false).await
+        }
+        Source::Queue => {
+            if ctx.l0.defer_dispatch() {
+                return Ok(Admission::Shed);
+            }
+            // Hold until the target service and handler are deployed (RFC 0001 §10.3).
+            let Some(dep) = deployment_for(ctx.deployments, req.target) else {
+                return Ok(Admission::NotYet);
+            };
+            if dep.handler(&req.target.service, &req.target.handler).is_none() {
+                return Ok(Admission::NotYet);
+            }
+            let Some(g) = ctx.locks.try_invocation(req.id) else {
+                return Ok(Admission::NotYet);
+            };
+            if workflow {
+                if engine.status(&req.id).await?.is_some() {
+                    return Ok(Admission::Attached {
+                        id: req.id,
+                        guard: Some(g),
+                    });
+                }
+                return create(engine, ctx, Some(g), None, req, true).await;
+            }
+            if let Some(idem) = req.idempotency_key {
+                if let Some((holder, _)) = holder_of(engine, req.target, idem).await? {
+                    return Ok(Admission::Attached {
+                        id: holder,
+                        guard: Some(g),
+                    });
+                }
+            }
+            if engine.status(&req.id).await?.is_some() {
+                return Ok(Admission::Attached {
+                    id: req.id,
+                    guard: Some(g),
+                });
+            }
+            create(engine, ctx, Some(g), None, req, false).await
         }
         Source::Call { reply_to } => {
             if workflow {
@@ -530,6 +580,7 @@ async fn create<'c>(
         req.input,
         req.log_level,
         req.schedule,
+        req.queue_fire,
         req.tags,
         (req.sender, req.root_id),
     )
@@ -570,6 +621,7 @@ async fn start_invocation(
     input: Bytes,
     log_level: Option<&str>,
     schedule: Option<cairn_engine::ScheduleStamp<'_>>,
+    queue_fire: Option<cairn_engine::QueueStamp<'_>>,
     tags: &[(String, String)],
     (sender, root_id): (Option<InvocationId>, Option<InvocationId>),
 ) -> Result<Option<InvokeOutcome>> {
@@ -614,6 +666,7 @@ async fn start_invocation(
                 paused: held.as_deref().map(|m| (cairn_engine::QUARANTINED, m)),
                 log_level,
                 schedule,
+                queue_fire,
                 tags: &tags,
                 sender,
                 root_id,

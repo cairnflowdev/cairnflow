@@ -72,6 +72,7 @@ pub use sdk::*;
 mod timers;
 pub use timers::*;
 mod inbound;
+pub mod queue;
 pub mod schedule;
 pub use inbound::*;
 mod control;
@@ -304,6 +305,11 @@ async fn audit_tenant_of(engine: &mut Lease, entity: &InvocationId) -> String {
         return target.tenant.as_str().to_string();
     }
     if let Ok(Some((_, row))) = engine.schedule(entity).await {
+        if let Some(t) = row.tenant {
+            return t;
+        }
+    }
+    if let Ok(Some(row)) = engine.queue(entity).await {
         if let Some(t) = row.tenant {
             return t;
         }

@@ -674,6 +674,33 @@ impl<S: RangeStore> Engine<S> {
         Ok(())
     }
 
+    /// Commits a Path B cross-range fire: writes `OutboxEntry::QueueFire` (v9) and advances
+    /// `QueueHeadRow` / retires chunks / updates `Index::QueueDue` in **one** atomic commit.
+    pub async fn queue_commit_remote_fire(
+        &mut self,
+        mut commit: QueueFeedCommit,
+        fire: crate::outbox::OutboundQueueFire,
+    ) -> Result<()> {
+        commit.in_flight_inv = None;
+        let new_due = commit.new_due;
+        let key = (fire.queue, fire.fire_seq);
+        let owner_pk = partition_key_of(&fire.queue);
+        let mut muts = Mutations::new();
+        self.stage_outbox(
+            &mut muts,
+            owner_pk,
+            key,
+            &OutboxEntry::QueueFire(Box::new(fire)).encode(),
+        )
+        .await?;
+        self.stage_queue_feed(&mut muts, &commit);
+        self.writer.commit(muts).await?;
+        if new_due != u64::MAX {
+            self.queue_wake.offer(new_due);
+        }
+        Ok(())
+    }
+
     /// Updates `Index::QueueDue` and `QueueHeadRow` without advancing `cursor_seq` (used for
     /// `NeedRefill`, `BatchWindowWait`, `Paused`/`Empty`/`SaturatedInFlight` deferrals).
     pub async fn queue_set_due(

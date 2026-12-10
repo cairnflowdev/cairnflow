@@ -62,6 +62,7 @@ pub fn start_call(
             seq,
         ),
         schedule: None,
+        queue: None,
         lineage: Default::default(),
     })
 }
