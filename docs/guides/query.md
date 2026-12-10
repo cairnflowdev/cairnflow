@@ -234,7 +234,7 @@ The query layer has two halves:
   suite in child mode), `view.rs::only_view_paths_are_accepted`, `worker::tests::sandbox_blocks_escapes`
   (Linux), `query_isolation.rs::{node_as_pid_1_answers_queries, workers_are_sandboxed}` (Linux),
   `profile_saas.rs::{refuses_to_start_without_its_conditions, running_node_has_every_safe_default}`,
-  `main.rs::{query_isolation_flags, saas_profile_caps_query_workers_at_256_mib}`,
+  `cli.rs::{query_isolation_flags, saas_profile_caps_query_workers_at_256_mib}`,
   `profile_saas.rs::saas_node_environ_is_not_readable_by_its_user` (Linux: `--profile saas` makes
   the node non-dumpable).
 

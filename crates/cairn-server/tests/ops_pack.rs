@@ -449,10 +449,10 @@ fn runbooks_name_only_real_metrics() {
 
 /// The deployment samples (`deploy/docker-compose.yml`, the Helm chart `deploy/helm/cairnflow`)
 /// pass only `cairnflow` flags that exist — renaming a flag and forgetting the samples means the
-/// node in the sample does not start. Checked against `main.rs`'s flag table (`name: "--…"`).
+/// node in the sample does not start. Checked against `cli.rs`'s flag table (`name: "--…"`).
 #[test]
 fn deploy_templates_pass_only_real_flags() {
-    let main = read("crates/cairn-server/src/main.rs");
+    let main = read("crates/cairn-server/src/cli.rs");
     let mut errors = Vec::new();
     let mut seen = 0;
     for file in [

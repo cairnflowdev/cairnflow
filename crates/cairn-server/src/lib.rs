@@ -30,6 +30,7 @@ pub mod autosplit;
 pub mod balance;
 pub mod boot;
 pub mod capture;
+pub mod cli;
 pub(crate) mod clock_rate;
 pub mod control;
 pub mod ctl;
