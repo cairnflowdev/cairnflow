@@ -307,6 +307,7 @@ async fn views_match_rest() -> Result<()> {
         "quarantineRule",
         "slow",
         "p99PutMs",
+        "lastError",
     ];
     let fx = fixture(|_| {}).await?;
     let r = common::within(Duration::from_secs(60), "views match REST", async {
@@ -346,6 +347,18 @@ async fn views_match_rest() -> Result<()> {
         )
         .await?;
         ensure!(code == 200, "schedule: {code} {v}");
+        let (code, v) = call(
+            &fx.http,
+            ADMIN,
+            fx.http
+                .put(format!("{}/queues/nightly", fx.url))
+                .json(&json!({
+                    "paused": true,
+                    "target": { "service": "Echo", "handler": "run" },
+                })),
+        )
+        .await?;
+        ensure!(code == 200, "queue: {code} {v}");
         // Tenant settings, range 0's flush window (before the split) and an archive
         // of the default tenant (an invocation completed then purged) for `sys_tenant`,
         // `sys_range_window`, `sys_archive`.
@@ -855,6 +868,10 @@ const QUERY_ENDPOINTS: &[(&str, &str)] = &[
     ("/schedules/{name}", "sys_schedule"),
     ("/scope/{scope}/schedules", "sys_schedule"),
     ("/scope/{scope}/schedules/{name}", "sys_schedule"),
+    ("/queues", "sys_queue"),
+    ("/queues/{name}", "sys_queue"),
+    ("/scope/{scope}/queues", "sys_queue"),
+    ("/scope/{scope}/queues/{name}", "sys_queue"),
     ("/metering", "sys_metering"),
     ("/audit", "sys_audit"),
     (

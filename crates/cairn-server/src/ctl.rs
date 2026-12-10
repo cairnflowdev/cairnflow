@@ -42,6 +42,7 @@ pub use backup::*;
 // The `--report-to-bucket` reports.
 mod audit_check;
 mod purge_check;
+mod queue_check;
 mod report;
 mod restore_check;
 // `table restore`.
@@ -260,7 +261,7 @@ impl Finding {
 }
 
 /// Every check name of `verify` — the `check` label of the scrubber's metric.
-pub const CHECKS: [&str; 16] = [
+pub const CHECKS: [&str; 19] = [
     "table",
     "db",
     "external_db",
@@ -276,6 +277,9 @@ pub const CHECKS: [&str; 16] = [
     purge_check::CHECK,
     value_check::ORPHAN,
     value_check::DANGLING,
+    queue_check::ORPHAN,
+    queue_check::DANGLING,
+    queue_check::INFLIGHT_DRIFT,
     SST_MISSING,
 ];
 
@@ -499,6 +503,8 @@ pub struct ForkReport {
     pub artifacts: usize,
     /// Segments of segmented values copied.
     pub values: usize,
+    /// Queue chunk objects copied.
+    pub queues: usize,
     pub ranges: Vec<u32>,
     /// The GC fence set on the source cluster. `None` = no range was cloned, the copy
     /// stands on nothing of the source.
@@ -953,6 +959,7 @@ impl Ctl {
         let mut restore_facts = BTreeMap::new();
         // (m), (n) — holder rows and refs of every range.
         let mut value_facts = value_check::Facts::default();
+        let mut queue_facts = queue_check::Facts::default();
         // (l) — the tenants registry and purged tenants.
         let tenant_book = if opts.open_dbs {
             let main = self.stores.main();
@@ -1071,6 +1078,13 @@ impl Ctl {
                                 format!("cannot read the Db for the value check: {e}"),
                             ));
                         }
+                        if let Err(e) = queue_check::collect(&reader, r.0, &mut queue_facts).await {
+                            rep.findings.push(Finding::new(
+                                queue_check::DANGLING,
+                                Some(r.0),
+                                format!("cannot read the Db for the queue check: {e}"),
+                            ));
+                        }
                         let _ = reader.close().await;
                     }
                     Err(e) => rep.findings.push(Finding::new(
@@ -1160,6 +1174,15 @@ impl Ctl {
                 main.store(),
                 main.prefix(),
                 &value_facts,
+                &deleting,
+                cairn_store::entropy::now_ms(),
+                &mut rep,
+            )
+            .await?;
+            queue_check::findings(
+                main.store(),
+                main.prefix(),
+                &queue_facts,
                 &deleting,
                 cairn_store::entropy::now_ms(),
                 &mut rep,
@@ -3338,6 +3361,7 @@ impl Ctl {
             to: to.to_string(),
             artifacts: 0,
             values: 0,
+            queues: 0,
             ranges: Vec::new(),
             barrier: None,
             owners: Vec::new(),
@@ -3437,6 +3461,7 @@ impl Ctl {
         }
         rep.artifacts = self.fork_artifacts(&dst, artifacts).await?;
         rep.values = self.fork_values(&dst).await?;
+        rep.queues = self.fork_queues(&dst).await?;
         let scrubbed = SessionId {
             node: "cairn-ctl-fork".into(),
             inc: 0,
@@ -3618,6 +3643,62 @@ impl Ctl {
                         main.store().as_ref(),
                         &src.path(&seg),
                         &to.path(&seg),
+                    )
+                    .await
+                    .map_err(|e| CtlError::Refused(e.to_string()))?;
+                    n += 1;
+                }
+            }
+            match next {
+                Some(p) => after = Some(p),
+                None => return Ok(n),
+            }
+        }
+    }
+
+    /// Copies the source's live queue chunk objects (`queues/`) to `dst` (never shared across
+    /// clusters because each cluster runs its own `queue_sweep`). Skips objects already held
+    /// in place in the trash.
+    async fn fork_queues(&self, dst: &ObjectStores) -> CtlResult<usize> {
+        let main = self.stores.main();
+        let src = cairn_store::queue_chunk::QueueChunkStore::new(
+            std::sync::Arc::clone(main.store()),
+            main.prefix(),
+        );
+        let to = cairn_store::queue_chunk::QueueChunkStore::new(
+            std::sync::Arc::clone(dst.main().store()),
+            dst.main().prefix(),
+        );
+        let dead: BTreeSet<cairn_store::queue_chunk::QueueChunkRef> =
+            cairn_store::trash::Trash::new(std::sync::Arc::clone(main.store()), main.prefix())
+                .entries()
+                .await?
+                .into_iter()
+                .filter_map(|e| match e.subject {
+                    Some(cairn_store::trash::Subject::QueueChunk(c)) => Some(c),
+                    _ => None,
+                })
+                .collect();
+        let mut n = 0;
+        let mut after = None;
+        loop {
+            let (dirs, next) = src.list_page(after.as_ref(), 1000).await?;
+            for d in dirs {
+                for (chunk_gen, _) in d.chunks {
+                    let r = cairn_store::queue_chunk::QueueChunkRef {
+                        tenant: d.tenant.clone(),
+                        pk: d.pk,
+                        queue_id: d.queue_id,
+                        epoch: d.epoch,
+                        chunk_gen,
+                    };
+                    if dead.contains(&r) {
+                        continue;
+                    }
+                    slatedb::object_store::ObjectStoreExt::copy(
+                        main.store().as_ref(),
+                        &src.path(&r),
+                        &to.path(&r),
                     )
                     .await
                     .map_err(|e| CtlError::Refused(e.to_string()))?;

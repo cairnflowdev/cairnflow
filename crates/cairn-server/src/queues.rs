@@ -274,7 +274,7 @@ async fn run_op(
             let id = cairn_store::queue_id(&p.tenant, p.scope.as_ref(), &p.name);
             let spec = QueueUpsert {
                 name: p.name,
-                tenant: cairn_engine::wire_tenant(Some(&p.tenant)),
+                tenant: (!p.tenant.is_default()).then(|| p.tenant.as_str().to_string()),
                 scope: p.scope.map(|s| s.as_str().to_string()),
                 service: p.service,
                 handler: p.handler,

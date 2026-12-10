@@ -61,18 +61,12 @@ pub const TABLE_COVERAGE: &[(Table, Covered)] = &[
     (Table::SegmentedState, Covered::By(&["sys_state"])),
     // One row per (holder, segment) of the owner.
     (Table::ValueRefs, Covered::By(&["sys_value"])),
-    // Durable ingestion queue tables (RFC 0001; `sys_queue` lands in Milestone 3).
-    (
-        Table::Queues,
-        Covered::Excluded("internal until sys_queue lands (RFC 0001 Milestone 3)"),
-    ),
-    (
-        Table::QueueHead,
-        Covered::Excluded("internal until sys_queue lands (RFC 0001 Milestone 3)"),
-    ),
+    // Durable ingestion queue tables (RFC 0001).
+    (Table::Queues, Covered::By(&["sys_queue"])),
+    (Table::QueueHead, Covered::By(&["sys_queue"])),
     (
         Table::QueueChunks,
-        Covered::Excluded("bulk queue chunk rows; inspected via queue head/metrics"),
+        Covered::Excluded("bulk queue chunk rows; inspected via sys_queue backlog/chunk_count"),
     ),
     (
         Table::QueueIdempotency,
@@ -586,4 +580,5 @@ pub const FEATURES: &[Feature] = &[
         &["sys_audit"],
         "last 24 hours; other ranges: `GET /audit?from&to`",
     ),
+    f("F52", "Durable ingestion queues", &["sys_queue"], ""),
 ];

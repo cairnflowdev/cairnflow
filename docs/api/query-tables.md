@@ -537,6 +537,32 @@ Server-side schedules of the tenant (`GET /schedules`, ranges this node leads).
 | `created_at` | int | time created, ms |
 | `updated_at` | int | time modified, ms |
 
+## `sys_queue`
+
+Durable ingestion queues of the tenant (`GET /queues`, ranges this node leads).
+
+| Column | Type | Meaning |
+|---|---|---|
+| `name` | text | queue name |
+| `id` | text | queue id |
+| `scope` | text | scope (NULL when unscoped) |
+| `service` | text | target service |
+| `handler` | text | target handler |
+| `paused` | bool | feeder paused |
+| `deleting` | bool | background deletion in progress |
+| `last_error` | text | last fail-closed feeder error (NULL when healthy) |
+| `tail_seq` | int | next enqueue sequence |
+| `cursor_seq` | int | next drain sequence |
+| `backlog` | int | undrained messages (`tail_seq - cursor_seq`) |
+| `in_flight` | int | live invocations spawned by this queue |
+| `backlog_bytes` | int | uncompressed backlog bytes |
+| `chunk_count` | int | live chunk rows |
+| `rate_per_sec` | int | configured drain rate per second (0 = unlimited) |
+| `batch_size` | int | messages per invocation (1..=1000) |
+| `max_in_flight` | int | max concurrent live invocations (0 = unlimited) |
+| `created_at` | int | time created, ms |
+| `updated_at` | int | time modified, ms |
+
 ## `sys_range_op`
 
 Split/merge operations this node coordinates (`GET /ranges/ops`, cluster-admin).
@@ -824,9 +850,9 @@ Data-plane audit log of the tenant (`GET /audit`, last 24 hours): every action b
 | `Chain` | `sys_invocation` |
 | `SegmentedState` | `sys_state` |
 | `ValueRefs` | `sys_value` |
-| `Queues` | — internal until sys_queue lands (RFC 0001 Milestone 3) |
-| `QueueHead` | — internal until sys_queue lands (RFC 0001 Milestone 3) |
-| `QueueChunks` | — bulk queue chunk rows; inspected via queue head/metrics |
+| `Queues` | `sys_queue` |
+| `QueueHead` | `sys_queue` |
+| `QueueChunks` | — bulk queue chunk rows; inspected via sys_queue backlog/chunk_count |
 | `QueueIdempotency` | — internal request-level enqueue deduplication ledger |
 | `QueueChunkRefs` | — internal O(1) chunk holder truth for DeleteProof |
 | `QueueInFlight` | — internal per-queue in-flight invocation set |
@@ -888,3 +914,4 @@ Every cairn feature → how to see it through `POST /query`. **REST** = an actio
 | F49 | Trash (GC) | `sys_trash` |
 | F50 | Scrubber / `verify` | `sys_scrub` |
 | F51 | Data-plane audit log | `sys_audit` — last 24 hours; other ranges: `GET /audit?from&to` |
+| F52 | Durable ingestion queues | `sys_queue` |
