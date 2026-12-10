@@ -85,6 +85,13 @@ impl NextDue {
         self.0.at.store(NONE, Ordering::Release);
     }
 
+    /// Forces an immediate wakeup regardless of the currently cached deadline
+    /// (used when a queue resumes, finishes an in-flight job, or tenant state changes).
+    pub fn wake_now(&self) {
+        self.0.at.store(0, Ordering::Release);
+        self.0.lowered.notify_one();
+    }
+
     /// Waits until the next time the deadline is lowered.
     pub async fn lowered(&self) {
         self.0.lowered.notified().await;
