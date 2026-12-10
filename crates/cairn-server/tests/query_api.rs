@@ -807,6 +807,54 @@ async fn ui_question_44() -> Result<()> {
     r
 }
 
+/// Question 45: durable ingestion queues and backlog health (`sys_queue`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ui_question_45() -> Result<()> {
+    let fx = fixture(|_| {}).await?;
+    let r = common::within(Duration::from_secs(60), "question 45", async {
+        let (_, acme, _) = &fx.keys[0];
+        let (code, v) = call(
+            &fx.http,
+            acme,
+            fx.http
+                .put(format!("{}/queues/ingest", fx.url))
+                .json(&json!({
+                    "target": { "service": "Echo", "handler": "run" },
+                    "paused": true,
+                    "ratePerSec": 50,
+                    "batchSize": 10
+                })),
+        )
+        .await?;
+        ensure!(code == 200, "{code} {v}");
+        let (code, v) = call(
+            &fx.http,
+            acme,
+            fx.http
+                .post(format!("{}/queues/ingest/messages", fx.url))
+                .json(&json!({ "messages": [{ "body": 1 }, { "body": 2 }] })),
+        )
+        .await?;
+        ensure!(code == 200, "{code} {v}");
+        let (code, v) = fx
+            .query(
+                acme,
+                "SELECT name, service, handler, paused, backlog, in_flight, chunk_count \
+                 FROM sys_queue ORDER BY backlog DESC, name",
+            )
+            .await?;
+        ensure!(
+            code == 200
+                && v["rows"] == json!([["ingest", "Echo", "run", true, 2, 0, 1]]),
+            "{code} {v}"
+        );
+        Ok(())
+    })
+    .await;
+    fx.node.shutdown().await;
+    r
+}
+
 /// Each read endpoint of ingress and the query table answering the same question — or the reason
 /// there is none. A `—` row is a deliberate exclusion or work
 /// still to do.

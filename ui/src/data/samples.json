@@ -170,5 +170,9 @@
   {
     "pq": 44,
     "sql": "SELECT pattern, concurrency, rate, burst, disabled FROM sys_rule ORDER BY pattern"
+  },
+  {
+    "pq": 45,
+    "sql": "SELECT name, service, handler, paused, backlog, in_flight, backlog_bytes, chunk_count, last_error FROM sys_queue ORDER BY backlog DESC, name"
   }
 ]

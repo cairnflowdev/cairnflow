@@ -19,6 +19,7 @@ import { Route as AppFlowRouteImport } from './routes/_app/flow'
 import { Route as AppObjectsRouteImport } from './routes/_app/objects'
 import { Route as AppQueryRouteImport } from './routes/_app/query'
 import { Route as AppQueryStatsRouteImport } from './routes/_app/query-stats'
+import { Route as AppQueuesRouteImport } from './routes/_app/queues'
 import { Route as AppSchedulesRouteImport } from './routes/_app/schedules'
 import { Route as AppServicesRouteImport } from './routes/_app/services'
 import { Route as AppSettingsRouteImport } from './routes/_app/settings'
@@ -79,6 +80,11 @@ const AppQueryRoute = AppQueryRouteImport.update({
 const AppQueryStatsRoute = AppQueryStatsRouteImport.update({
   id: '/query-stats',
   path: '/query-stats',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppQueuesRoute = AppQueuesRouteImport.update({
+  id: '/queues',
+  path: '/queues',
   getParentRoute: () => AppRoute,
 } as any)
 const AppSchedulesRoute = AppSchedulesRouteImport.update({
@@ -152,6 +158,7 @@ export interface FileRoutesByFullPath {
   '/objects': typeof AppObjectsRoute
   '/query': typeof AppQueryRoute
   '/query-stats': typeof AppQueryStatsRoute
+  '/queues': typeof AppQueuesRoute
   '/schedules': typeof AppSchedulesRoute
   '/services': typeof AppServicesRoute
   '/settings': typeof AppSettingsRoute
@@ -174,6 +181,7 @@ export interface FileRoutesByTo {
   '/objects': typeof AppObjectsRoute
   '/query': typeof AppQueryRoute
   '/query-stats': typeof AppQueryStatsRoute
+  '/queues': typeof AppQueuesRoute
   '/schedules': typeof AppSchedulesRoute
   '/services': typeof AppServicesRoute
   '/settings': typeof AppSettingsRoute
@@ -199,6 +207,7 @@ export interface FileRoutesById {
   '/_app/objects': typeof AppObjectsRoute
   '/_app/query': typeof AppQueryRoute
   '/_app/query-stats': typeof AppQueryStatsRoute
+  '/_app/queues': typeof AppQueuesRoute
   '/_app/schedules': typeof AppSchedulesRoute
   '/_app/services': typeof AppServicesRoute
   '/_app/settings': typeof AppSettingsRoute
@@ -225,6 +234,7 @@ export interface FileRouteTypes {
     | '/objects'
     | '/query'
     | '/query-stats'
+    | '/queues'
     | '/schedules'
     | '/services'
     | '/settings'
@@ -247,6 +257,7 @@ export interface FileRouteTypes {
     | '/objects'
     | '/query'
     | '/query-stats'
+    | '/queues'
     | '/schedules'
     | '/services'
     | '/settings'
@@ -271,6 +282,7 @@ export interface FileRouteTypes {
     | '/_app/objects'
     | '/_app/query'
     | '/_app/query-stats'
+    | '/_app/queues'
     | '/_app/schedules'
     | '/_app/services'
     | '/_app/settings'
@@ -361,6 +373,13 @@ declare module '@tanstack/react-router' {
       path: '/query-stats'
       fullPath: '/query-stats'
       preLoaderRoute: typeof AppQueryStatsRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/queues': {
+      id: '/_app/queues'
+      path: '/queues'
+      fullPath: '/queues'
+      preLoaderRoute: typeof AppQueuesRouteImport
       parentRoute: typeof AppRoute
     }
     '/_app/schedules': {
@@ -458,6 +477,7 @@ interface AppRouteChildren {
   AppObjectsRoute: typeof AppObjectsRoute
   AppQueryRoute: typeof AppQueryRoute
   AppQueryStatsRoute: typeof AppQueryStatsRoute
+  AppQueuesRoute: typeof AppQueuesRoute
   AppSchedulesRoute: typeof AppSchedulesRoute
   AppServicesRoute: typeof AppServicesRoute
   AppSettingsRoute: typeof AppSettingsRoute
@@ -481,6 +501,7 @@ const AppRouteChildren: AppRouteChildren = {
   AppObjectsRoute: AppObjectsRoute,
   AppQueryRoute: AppQueryRoute,
   AppQueryStatsRoute: AppQueryStatsRoute,
+  AppQueuesRoute: AppQueuesRoute,
   AppSchedulesRoute: AppSchedulesRoute,
   AppServicesRoute: AppServicesRoute,
   AppSettingsRoute: AppSettingsRoute,

@@ -1571,6 +1571,107 @@ export const TABLES: Table[] = [
     ]
   },
   {
+    "name": "sys_queue",
+    "doc": "Durable ingestion queues of the tenant (GET /queues, ranges this node leads).",
+    "columns": [
+      {
+        "name": "name",
+        "type": "text",
+        "doc": "queue name"
+      },
+      {
+        "name": "id",
+        "type": "text",
+        "doc": "queue id"
+      },
+      {
+        "name": "scope",
+        "type": "text",
+        "doc": "scope (NULL when unscoped)"
+      },
+      {
+        "name": "service",
+        "type": "text",
+        "doc": "target service"
+      },
+      {
+        "name": "handler",
+        "type": "text",
+        "doc": "target handler"
+      },
+      {
+        "name": "paused",
+        "type": "bool",
+        "doc": "feeder paused"
+      },
+      {
+        "name": "deleting",
+        "type": "bool",
+        "doc": "background deletion in progress"
+      },
+      {
+        "name": "last_error",
+        "type": "text",
+        "doc": "last fail-closed feeder error (NULL when healthy)"
+      },
+      {
+        "name": "tail_seq",
+        "type": "int",
+        "doc": "next enqueue sequence"
+      },
+      {
+        "name": "cursor_seq",
+        "type": "int",
+        "doc": "next drain sequence"
+      },
+      {
+        "name": "backlog",
+        "type": "int",
+        "doc": "undrained messages (tail_seq - cursor_seq)"
+      },
+      {
+        "name": "in_flight",
+        "type": "int",
+        "doc": "live invocations spawned by this queue"
+      },
+      {
+        "name": "backlog_bytes",
+        "type": "int",
+        "doc": "uncompressed backlog bytes"
+      },
+      {
+        "name": "chunk_count",
+        "type": "int",
+        "doc": "live chunk rows"
+      },
+      {
+        "name": "rate_per_sec",
+        "type": "int",
+        "doc": "configured drain rate per second (0 = unlimited)"
+      },
+      {
+        "name": "batch_size",
+        "type": "int",
+        "doc": "messages per invocation (1..=1000)"
+      },
+      {
+        "name": "max_in_flight",
+        "type": "int",
+        "doc": "max concurrent live invocations (0 = unlimited)"
+      },
+      {
+        "name": "created_at",
+        "type": "int",
+        "doc": "time created, ms"
+      },
+      {
+        "name": "updated_at",
+        "type": "int",
+        "doc": "time modified, ms"
+      }
+    ]
+  },
+  {
     "name": "sys_range_op",
     "doc": "Split/merge operations this node coordinates (GET /ranges/ops, cluster-admin).",
     "columns": [
