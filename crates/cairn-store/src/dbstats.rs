@@ -82,7 +82,7 @@ pub struct DbStats {
 
 /// Who holds a range's engine, by task (the `holder` label of
 /// `cairnflow_range_engine_hold_ms_total`). The index is the position in the array.
-pub const HOLDERS: [&str; 11] = [
+pub const HOLDERS: [&str; 12] = [
     "turn",
     "tick",
     "drain",
@@ -95,6 +95,8 @@ pub const HOLDERS: [&str; 11] = [
     // `restore_flow` on becoming leader — in chunks, inside the serve loop (before that it was
     // counted under `other`).
     "restore",
+    // Durable ingestion queue feeder loop (RFC 0001).
+    "queue_feeder",
     "other",
 ];
 

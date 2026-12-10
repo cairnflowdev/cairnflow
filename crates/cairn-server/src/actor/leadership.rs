@@ -205,6 +205,7 @@ pub(super) async fn leadership_loop(
         // A new engine each term ⇒ the nearest deadline is new too (empty): the serve loop's
         // first tick runs right away and its scan rebuilds the deadline.
         let next_due = engine.next_due().clone();
+        let queue_wake = engine.queue_wake().clone();
         let clock = Arc::clone(engine.clock());
         // Tenant state: the scheduler reads the same source as the engine.
         let tenant_src = engine.tenant_limits_source();
@@ -221,6 +222,8 @@ pub(super) async fn leadership_loop(
         };
         let shared = Shared {
             next_due,
+            queue_wake,
+            tenant_limits: tenant_src.clone(),
             clock,
             engine: engine_lock(engine),
             locks: Rc::new(Locks::default()),

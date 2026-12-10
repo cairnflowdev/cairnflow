@@ -1125,6 +1125,297 @@ async fn hint_sweep(sh: &Shared) {
     }
 }
 
+/// Durable ingestion queue feeder loop (RFC 0001 §5.2): one per leader term, registered in
+/// `TermTasks`. Drains `Index::QueueDue`, drives crash-safe deletion reaping, enforces
+/// `FL-24` in-RAM deferral without head-of-line blocking across tenants, runs periodic
+/// `QueueInFlight` self-healing reconciliation, and scrubs expired `QueueIdempotency` rows.
+pub(super) async fn queue_feeder_loop(sh: Shared) {
+    use {
+        crate::turn::queue::{fire_one_queue, QueueFireOutcome},
+        cairn_engine::queue::IDEMP_SCRUB_LIMIT,
+        std::collections::BTreeMap,
+    };
+
+    const DEFER_INITIAL: Duration = Duration::from_secs(1);
+    const DEFER_MAX: Duration = Duration::from_secs(30);
+    const SCAN_PAGE: usize = 32;
+    const MAX_FIRES_PER_PASS: usize = 64;
+    const HOUSEKEEPING_EVERY: Duration = Duration::from_secs(60);
+    const RECONCILE_STUCK_AFTER: Duration = Duration::from_secs(60);
+    const IDEMP_SCRUB_EVERY_TICKS: u32 = 5;
+
+    let mut deferred: BTreeMap<InvocationId, (tokio::time::Instant, Duration)> = BTreeMap::new();
+    let mut reconcile_seen: BTreeMap<InvocationId, tokio::time::Instant> = BTreeMap::new();
+    let mut idemp_cursors: BTreeMap<InvocationId, Option<[u8; 16]>> = BTreeMap::new();
+    let mut maint_cursor: Option<(u64, InvocationId)> = None;
+    let mut maint_ticks: u32 = 0;
+    let mut next_housekeeping = sh.clock.now().mono + HOUSEKEEPING_EVERY;
+
+    // Wait for `tenant_limits` change notification if a source is attached; otherwise pend forever.
+    async fn tenant_changed(src: Option<&cairn_engine::TenantLimitsSource>) {
+        match src {
+            Some(s) => s.changed().notified().await,
+            None => std::future::pending().await,
+        }
+    }
+
+    loop {
+        let now = sh.clock.now();
+        let now_ms = now.wall_ms();
+        let now_mono = now.mono;
+        deferred.retain(|_, (until, _)| *until > now_mono);
+
+        // Clear the cached wakeup deadline BEFORE scanning so any concurrent commit/resume/
+        // completion during or after this scan re-arms `queue_wake` without a lost wakeup.
+        sh.queue_wake.clear();
+
+        let queues_enabled = {
+            let engine = Lease::acquire(&sh.engine).await;
+            engine.queues()
+        };
+
+        if queues_enabled {
+            let mut cursor: Option<(u64, InvocationId)> = None;
+            let mut fired_in_pass = 0usize;
+
+            while fired_in_pass < MAX_FIRES_PER_PASS {
+                let due_batch = {
+                    let mut engine = Lease::acquire(&sh.engine).await;
+                    match engine.due_queues_after(now_ms, cursor, SCAN_PAGE).await {
+                        Ok(rows) => rows,
+                        Err(e) => {
+                            let ae = ActorError::from(e);
+                            if ae.is_fenced() {
+                                sh.fenced.notify_one();
+                                return;
+                            }
+                            tracing::warn!(error = %ae, "queue_feeder: due scan failed");
+                            break;
+                        }
+                    }
+                };
+                if due_batch.is_empty() {
+                    break;
+                }
+                let full_page = due_batch.len() == SCAN_PAGE;
+                if let Some(&(due, id, _)) = due_batch.last() {
+                    cursor = Some((due, id));
+                }
+
+                for (_, id, _) in due_batch {
+                    if deferred.get(&id).is_some_and(|(until, _)| *until > now_mono) {
+                        continue;
+                    }
+                    let outcome = {
+                        let mut engine = Lease::acquire(&sh.engine).await;
+                        let deployments = sh.registry.snapshot();
+                        fire_one_queue(&mut engine, &sh.ctx(&deployments), sh.clock.as_ref(), id)
+                            .await
+                    };
+                    match outcome {
+                        Ok(QueueFireOutcome::Fired {
+                            items,
+                            more_due_now,
+                        }) => {
+                            deferred.remove(&id);
+                            crate::metrics::queues::fire("fired", items as u64);
+                            if more_due_now {
+                                sh.queue_wake.wake_now();
+                            }
+                            fired_in_pass += 1;
+                        }
+                        Ok(QueueFireOutcome::DeletedStep { finished }) => {
+                            deferred.remove(&id);
+                            reconcile_seen.remove(&id);
+                            idemp_cursors.remove(&id);
+                            if !finished {
+                                sh.queue_wake.wake_now();
+                            }
+                            fired_in_pass += 1;
+                        }
+                        Ok(QueueFireOutcome::DeferredDb) => {
+                            deferred.remove(&id);
+                        }
+                        Ok(QueueFireOutcome::HoldInRam) => {
+                            let prev = deferred.get(&id).map(|(_, d)| *d);
+                            let wait = prev.map_or(DEFER_INITIAL, |d| (d * 2).min(DEFER_MAX));
+                            deferred.insert(id, (now_mono + wait, wait));
+                            crate::metrics::queues::fire("held", 0);
+                        }
+                        Ok(QueueFireOutcome::RetryNow) => {
+                            sh.queue_wake.wake_now();
+                        }
+                        Ok(QueueFireOutcome::PausedError) => {
+                            deferred.remove(&id);
+                            crate::metrics::queues::fire("error", 0);
+                        }
+                        Err(e) if e.is_fenced() => {
+                            sh.fenced.notify_one();
+                            return;
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                queue = %cairn_store::id_hex(&id),
+                                error = %e,
+                                "queue fire failed; backing off"
+                            );
+                            let prev = deferred.get(&id).map(|(_, d)| *d);
+                            let wait = prev.map_or(DEFER_INITIAL, |d| (d * 2).min(DEFER_MAX));
+                            deferred.insert(id, (now_mono + wait, wait));
+                        }
+                    }
+                    if fired_in_pass >= MAX_FIRES_PER_PASS {
+                        sh.queue_wake.wake_now();
+                        break;
+                    }
+                }
+                if !full_page {
+                    break;
+                }
+            }
+
+            // Periodic bounded housekeeping: self-healing `QueueInFlight` reconciliation for
+            // queues saturated at `max_in_flight`, plus expired `QueueIdempotency` scrub.
+            let now_after = sh.clock.now();
+            if now_after.mono >= next_housekeeping {
+                next_housekeeping = now_after.mono + HOUSEKEEPING_EVERY;
+                maint_ticks = maint_ticks.wrapping_add(1);
+                let do_idemp_scrub = maint_ticks.is_multiple_of(IDEMP_SCRUB_EVERY_TICKS);
+
+                let page = {
+                    let engine = Lease::acquire(&sh.engine).await;
+                    match engine.list_queues_page(maint_cursor, SCAN_PAGE).await {
+                        Ok(p) => Some(p),
+                        Err(e) => {
+                            let ae = ActorError::from(e);
+                            if ae.is_fenced() {
+                                sh.fenced.notify_one();
+                                return;
+                            }
+                            tracing::warn!(error = %ae, "queue_feeder: housekeeping page failed");
+                            None
+                        }
+                    }
+                };
+                if let Some((rows, next)) = page {
+                    maint_cursor = next;
+                    for (_, id, row, head) in rows {
+                        if row.deleting {
+                            reconcile_seen.remove(&id);
+                            idemp_cursors.remove(&id);
+                            continue;
+                        }
+                        if row.max_in_flight > 0 && head.in_flight >= row.max_in_flight {
+                            let first = *reconcile_seen.entry(id).or_insert(now_after.mono);
+                            if now_after.mono.saturating_duration_since(first)
+                                >= RECONCILE_STUCK_AFTER
+                            {
+                                let r = {
+                                    let mut engine = Lease::acquire(&sh.engine).await;
+                                    engine
+                                        .queue_reconcile_inflight(&id, now_after.wall_ms())
+                                        .await
+                                };
+                                match r {
+                                    Ok(healed) if healed > 0 => {
+                                        crate::metrics::floor::invariant_violation(
+                                            "queue_inflight_drift",
+                                        );
+                                        tracing::warn!(
+                                            queue = %cairn_store::id_hex(&id),
+                                            healed,
+                                            "queue_feeder: healed drifted QueueInFlight rows"
+                                        );
+                                        reconcile_seen.remove(&id);
+                                    }
+                                    Ok(_) => {
+                                        // Still genuinely saturated: reset timer for next safety interval.
+                                        reconcile_seen.insert(id, now_after.mono);
+                                    }
+                                    Err(e) => {
+                                        let ae = ActorError::from(e);
+                                        if ae.is_fenced() {
+                                            sh.fenced.notify_one();
+                                            return;
+                                        }
+                                        tracing::warn!(
+                                            queue = %cairn_store::id_hex(&id),
+                                            error = %ae,
+                                            "queue_feeder: inflight reconciliation failed"
+                                        );
+                                    }
+                                }
+                            }
+                        } else {
+                            reconcile_seen.remove(&id);
+                        }
+
+                        if do_idemp_scrub {
+                            let cur = idemp_cursors.get(&id).copied().flatten();
+                            let r = {
+                                let mut engine = Lease::acquire(&sh.engine).await;
+                                engine
+                                    .queue_scrub_idempotency(
+                                        &id,
+                                        head.queue_epoch,
+                                        cur,
+                                        now_after.wall_ms(),
+                                        IDEMP_SCRUB_LIMIT,
+                                    )
+                                    .await
+                            };
+                            match r {
+                                Ok((_, next_cur)) => {
+                                    if idemp_cursors.len() >= 256 && !idemp_cursors.contains_key(&id)
+                                    {
+                                        idemp_cursors.pop_first();
+                                    }
+                                    idemp_cursors.insert(id, next_cur);
+                                }
+                                Err(e) => {
+                                    let ae = ActorError::from(e);
+                                    if ae.is_fenced() {
+                                        sh.fenced.notify_one();
+                                        return;
+                                    }
+                                    tracing::debug!(
+                                        queue = %cairn_store::id_hex(&id),
+                                        error = %ae,
+                                        "queue_feeder: idempotency scrub failed"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Compute the earliest wakeup instant across DB due, in-RAM deferrals, and housekeeping.
+        let now_wait = sh.clock.now();
+        let mut wake = next_housekeeping;
+        if let Some(due_ms) = sh.queue_wake.get() {
+            wake = wake_at(wake, Some(due_ms), now_wait);
+        }
+        if let Some(&earliest_defer) = deferred.values().map(|(u, _)| u).min() {
+            wake = wake.min(earliest_defer);
+        }
+
+        if wake <= now_wait.mono {
+            tokio::task::yield_now().await;
+            continue;
+        }
+
+        tokio::select! {
+            () = sh.queue_wake.lowered() => {}
+            () = tenant_changed(sh.tenant_limits.as_ref()) => {
+                deferred.clear();
+            }
+            () = tokio::time::sleep_until(wake) => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// Chunked `recover` replaced at every chunk boundary (the deployment registry changes

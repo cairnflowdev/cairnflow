@@ -733,6 +733,7 @@ pub async fn fire_one_queue(
         .and_then(|k| LimitKey::parse(k).ok());
 
     // ── Path A (same range): scoped queue OR unscoped + unkeyed target ──────
+    cairn_store::failpoint!("turn::queue::before_fire", err);
     let is_path_a = row.scope.is_some() || target.object_key.is_empty();
     if is_path_a {
         let (run_id, idem_key) = if row.scope.is_some() {
@@ -815,6 +816,7 @@ pub async fn fire_one_queue(
                 if held.is_none() {
                     ctx.runner.queue(run_id);
                 }
+                cairn_store::failpoint!("turn::queue::after_fire", err);
                 Ok(QueueFireOutcome::Fired {
                     items: taken,
                     more_due_now: create_due <= now_ms,
@@ -833,6 +835,7 @@ pub async fn fire_one_queue(
                         in_flight_inv: None,
                     })
                     .await?;
+                cairn_store::failpoint!("turn::queue::after_fire", err);
                 Ok(QueueFireOutcome::Fired {
                     items: taken,
                     more_due_now: attached_due <= now_ms,
@@ -886,6 +889,7 @@ pub async fn fire_one_queue(
         )
         .await?;
     ctx.drainer.nudge();
+    cairn_store::failpoint!("turn::queue::after_fire", err);
     Ok(QueueFireOutcome::Fired {
         items: taken,
         more_due_now: new_due <= now_ms,

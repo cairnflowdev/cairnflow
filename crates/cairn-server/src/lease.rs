@@ -264,7 +264,7 @@ pub const YIELD_MAX: u64 = 16;
 
 /// The holder label ([`holding_as`]) of **background work** — term tasks
 /// nobody is waiting on for an answer ([`Precedence`]).
-pub const BACKGROUND: [&str; 7] = [
+pub const BACKGROUND: [&str; 8] = [
     "tick",
     "drain",
     "query_build",
@@ -272,6 +272,7 @@ pub const BACKGROUND: [&str; 7] = [
     "recover",
     "rescue",
     "restore",
+    "queue_feeder",
 ];
 
 /// The current task's class in front of the engine lock ([`Precedence`]).

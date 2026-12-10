@@ -75,6 +75,11 @@ pub(super) struct Shared {
     /// The nearest deadline of the reschedule table — the engine's handle, read outside the
     /// engine lock so the serve loop sleeps until exactly the deadline.
     pub(super) next_due: NextDue,
+    /// Dedicated wakeup bell for durable ingestion queues (`Index::QueueDue`).
+    pub(super) queue_wake: NextDue,
+    /// Tenant limits & state source — watched by `queue_feeder_loop` to clear `FL-24`
+    /// in-RAM deferrals immediately when a tenant is unblocked or usage drops.
+    pub(super) tenant_limits: Option<cairn_engine::TenantLimitsSource>,
     /// The range's clock — the engine's own clock: the wall time of the background tick and
     /// the wake-up at the deadline are read from here.
     pub(super) clock: Arc<dyn cairn_store::clock::Clock>,
@@ -284,6 +289,7 @@ struct TermTasks {
     drain: tokio::task::AbortHandle,
     rate: tokio::task::AbortHandle,
     rescue: tokio::task::AbortHandle,
+    queue_feeder: tokio::task::AbortHandle,
     /// The chunked VO lock rebuild, if it runs within the serve loop: dying mid-way means
     /// the term never grants a slot — step down.
     restore: Option<tokio::task::AbortHandle>,
@@ -291,7 +297,13 @@ struct TermTasks {
 
 impl TermTasks {
     fn contains(&self, id: tokio::task::Id) -> bool {
-        [self.drain.id(), self.rate.id(), self.rescue.id()].contains(&id)
+        [
+            self.drain.id(),
+            self.rate.id(),
+            self.rescue.id(),
+            self.queue_feeder.id(),
+        ]
+        .contains(&id)
             || self.restore.as_ref().is_some_and(|r| r.id() == id)
     }
 
@@ -299,6 +311,7 @@ impl TermTasks {
         self.drain.abort();
         self.rate.abort();
         self.rescue.abort();
+        self.queue_feeder.abort();
         if let Some(r) = &self.restore {
             r.abort();
         }
@@ -558,6 +571,14 @@ fn spawn_term_tasks(
             rescue_loop(sh).await
         }))
     };
+    // Durable ingestion queue feeder loop (RFC 0001): drains `Index::QueueDue`, drives
+    // crash-safe deletion reaping, and reconciles drifted `QueueInFlight` counts.
+    let queue_feeder = {
+        let sh = sh.clone();
+        tasks.spawn_local(crate::lease::holding_as("queue_feeder", async move {
+            queue_feeder_loop(sh).await
+        }))
+    };
     // **Every becoming-leader must recover again** (see [`recover`]) — but in a task, not
     // before this loop: the scan may be long, and the serve loop must answer commands
     // (`Resign`, `DeploymentsChanged`, reads) meanwhile. It only hands work over, so running
@@ -596,6 +617,7 @@ fn spawn_term_tasks(
         drain,
         rate,
         rescue,
+        queue_feeder,
         restore,
     }
 }

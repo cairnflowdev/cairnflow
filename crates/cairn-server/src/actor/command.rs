@@ -134,6 +134,15 @@ pub(super) enum Command {
         owner: cairn_store::value::Owner,
         reply: oneshot::Sender<Result<ReferencedValues>>,
     },
+    /// The first half of the queue chunk deletion proof for a bounded batch of candidate
+    /// `chunk_gen` values (`queue_sweep.rs`): O(1) point GETs on `Table::QueueChunkRefs`.
+    QueueChunksReferenced {
+        tenant: String,
+        queue_id: InvocationId,
+        queue_epoch: u64,
+        candidates: Vec<u64>,
+        reply: oneshot::Sender<Result<CheckedQueueChunks>>,
+    },
     /// Commit a batch directly under the engine of the range holding `pk` — only for tests
     /// building state that product paths do not build yet (holder rows from before the
     /// sealing path existed).
@@ -233,6 +242,12 @@ pub(super) enum Command {
     Schedule {
         op: crate::schedules::ScheduleOp,
         reply: oneshot::Sender<Result<crate::schedules::ScheduleAnswer>>,
+    },
+    /// Managing durable ingestion queues — see [`crate::queues`]. Routed by the queue's pk;
+    /// `Page` and `Counts` have no key (ask every range).
+    Queue {
+        op: crate::queues::QueueOp,
+        reply: oneshot::Sender<Result<crate::queues::QueueAnswer>>,
     },
     /// Number of unfinished invocations by the deployment they are bound to.
     PinnedCounts {
@@ -381,6 +396,7 @@ impl Command {
             } => of_object(tenant, scope, service, object_key),
             Self::ArtifactsUnreferenced { owner, .. } => of_id(&owner.id),
             Self::ValuesReferenced { pk, .. } => Some(*pk),
+            Self::QueueChunksReferenced { queue_id, .. } => of_id(queue_id),
             #[cfg(feature = "testkit")]
             Self::RawCommit { pk, .. } => Some(*pk),
             Self::Schedule { op, .. } => {
@@ -397,6 +413,24 @@ impl Command {
                     | O::Resume(id)
                     | O::Trigger { id, .. } => of_id(id),
                     O::List { .. } | O::Page { .. } | O::Counts { .. } => None,
+                }
+            }
+            Self::Queue { op, .. } => {
+                use crate::queues::QueueOp as O;
+                match op {
+                    O::Put(p) => Some(cairn_store::partition_key_for_queue(
+                        &p.tenant,
+                        p.scope.as_ref(),
+                        &p.name,
+                    )),
+                    O::Get(id)
+                    | O::Delete(id)
+                    | O::Pause(id)
+                    | O::Resume(id)
+                    | O::CheckIdempotency { id, .. }
+                    | O::AppendChunk { id, .. }
+                    | O::Advance { id, .. } => of_id(id),
+                    O::Page { .. } | O::Counts { .. } => None,
                 }
             }
             Self::Inbound { msg, .. } => of_id(msg.destination_id()),
@@ -479,6 +513,9 @@ impl Command {
             Self::ValuesReferenced { reply, .. } => {
                 let _ = reply.send(Err(err()));
             }
+            Self::QueueChunksReferenced { reply, .. } => {
+                let _ = reply.send(Err(err()));
+            }
             #[cfg(feature = "testkit")]
             Self::RawCommit { reply, .. } => {
                 let _ = reply.send(Err(err()));
@@ -526,6 +563,9 @@ impl Command {
                 let _ = reply.send(Err(err()));
             }
             Self::Schedule { reply, .. } => {
+                let _ = reply.send(Err(err()));
+            }
+            Self::Queue { reply, .. } => {
                 let _ = reply.send(Err(err()));
             }
             // Handing over something we do not hold is already done.

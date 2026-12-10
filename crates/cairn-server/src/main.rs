@@ -222,6 +222,21 @@ struct Args {
     /// `--value-min-age-s N`: the minimum age of a segment before the sweep touches it
     /// (default 3600; ≥ 2 × T_PUT = 600 — AP-9).
     value_min_age_s: u64,
+    /// `--queue-sweep-every-s N`: interval of the orphan/retired queue chunk sweep (default 3600;
+    /// 0 = off, queue chunks are never deleted).
+    queue_sweep_every_s: u64,
+    /// `--queue-min-age-s N`: minimum age of a queue chunk before the sweep touches it
+    /// (default 3600; ≥ 2 × UPLOAD_FRESHNESS_MS = 3600).
+    queue_min_age_s: u64,
+    /// `--queue-trash-keep-s N`: optional separate trash retention for queue chunks (default
+    /// inherits `--trash-keep-s`, floored at 3600 s when non-zero; disabled when `--trash-keep-s 0`).
+    queue_trash_keep_s: Option<u64>,
+    /// `--max-queue-inflight-bytes N`: node-wide cap on buffered in-flight enqueue bytes
+    /// (default 64 MiB; 0 = no cap).
+    max_queue_inflight_bytes: u64,
+    /// `--max-queue-inflight-bytes-per-tenant N`: per-tenant cap on buffered in-flight enqueue
+    /// bytes (default 0 = no cap; `--profile saas` defaults to ¼ of `--max-queue-inflight-bytes`).
+    max_queue_inflight_bytes_per_tenant: u64,
     /// `--tenant-purge-keep-s N`: a `deleting` tenant stays reversible for N seconds
     /// before the runner really deletes (default 7 days; 0 = the purge loop is off — the
     /// tenant stays `deleting` forever, nothing deleted).
@@ -445,6 +460,11 @@ impl Parsing {
                 trash_keep_s: cairn_store::trash::DEFAULT_KEEP.as_secs(),
                 value_sweep_every_s: cairn_server::value_sweep::DEFAULT_EVERY.as_secs(),
                 value_min_age_s: cairn_server::value_sweep::DEFAULT_MIN_AGE.as_secs(),
+                queue_sweep_every_s: cairn_server::queue_sweep::DEFAULT_EVERY.as_secs(),
+                queue_min_age_s: cairn_server::queue_sweep::DEFAULT_MIN_AGE.as_secs(),
+                queue_trash_keep_s: None,
+                max_queue_inflight_bytes: 64 << 20,
+                max_queue_inflight_bytes_per_tenant: 0,
                 tenant_purge_keep_s: cairn_store::tenant_purge::KEEP.as_secs(),
                 no_archive: false,
                 no_rr_delta_replay: false,
@@ -609,6 +629,9 @@ fn saas_tenant_defaults() -> cairn_engine::TenantLimit {
         max_journal_bytes: Some(32 << 20),
         // The per-value logical cap of the hosted beta plan.
         max_value_bytes: Some(64 << 20),
+        max_queues: Some(50),
+        max_queue_bytes: Some(1 << 30),
+        max_queue_batch_bytes: Some(2 << 20),
         ..Default::default()
     }
 }
@@ -699,6 +722,9 @@ fn apply_saas(a: &mut Args) -> Result<(), String> {
     // endpoint or long model step does not block other tenants.
     if a.max_turns_per_tenant == 0 {
         a.max_turns_per_tenant = (a.max_concurrent_turns / 4).max(1);
+    }
+    if a.max_queue_inflight_bytes_per_tenant == 0 && a.max_queue_inflight_bytes > 0 {
+        a.max_queue_inflight_bytes_per_tenant = (a.max_queue_inflight_bytes / 4).max(1);
     }
     // The upper cap of the `inactivityTimeout` a contract declares: 15 minutes instead of
     // 1 hour — the SDK declares 15 minutes when the user declares nothing.
@@ -1437,6 +1463,55 @@ const FLAGS: &[Flag] = &[
         }),
     },
     Flag {
+        name: "--queue-sweep-every-s",
+        apply: Apply::Value(|p, f, v| {
+            p.args.queue_sweep_every_s = number(f, v)?;
+            Ok(())
+        }),
+    },
+    Flag {
+        name: "--queue-min-age-s",
+        apply: Apply::Value(|p, f, v| {
+            let s: u64 = number(f, v)?;
+            let floor = (cairn_engine::queue::UPLOAD_FRESHNESS_MS * 2) / 1_000;
+            if s < floor {
+                return Err(format!(
+                    "{f}: {s} is below {floor} (2 × the upload freshness guard): an in-flight queue chunk could be swept before commit"
+                ));
+            }
+            p.args.queue_min_age_s = s;
+            Ok(())
+        }),
+    },
+    Flag {
+        name: "--queue-trash-keep-s",
+        apply: Apply::Value(|p, f, v| {
+            let s: u64 = number(f, v)?;
+            let floor = cairn_server::queue_sweep::MIN_TRASH_KEEP.as_secs();
+            if s > 0 && s < floor {
+                return Err(format!(
+                    "{f}: {s} is below {floor} (minimum 1 hour retention for safe rollback; use --trash-keep-s 0 to disable deletion)"
+                ));
+            }
+            p.args.queue_trash_keep_s = (s > 0).then_some(s);
+            Ok(())
+        }),
+    },
+    Flag {
+        name: "--max-queue-inflight-bytes",
+        apply: Apply::Value(|p, f, v| {
+            p.args.max_queue_inflight_bytes = number(f, v)?;
+            Ok(())
+        }),
+    },
+    Flag {
+        name: "--max-queue-inflight-bytes-per-tenant",
+        apply: Apply::Value(|p, f, v| {
+            p.args.max_queue_inflight_bytes_per_tenant = number(f, v)?;
+            Ok(())
+        }),
+    },
+    Flag {
         name: "--tenant-purge-keep-s",
         apply: Apply::Value(|p, f, v| {
             p.args.tenant_purge_keep_s = number(f, v)?;
@@ -1988,6 +2063,18 @@ fn print_help() {
          objects without a holder to the trash (default 3600; 0 = off).\n\
          --value-min-age-s N a segment younger than N seconds is never touched\n\
          (default 3600, at least 600).\n\
+         --queue-sweep-every-s N interval of the sweep that moves unreferenced\n\
+         queue chunk objects to the trash (default 3600; 0 = off).\n\
+         --queue-min-age-s N a queue chunk younger than N seconds is never\n\
+         touched (default 3600, at least 3600).\n\
+         --queue-trash-keep-s N separate trash retention in seconds for queue\n\
+         chunks (default inherits --trash-keep-s, floored at 3600; disabled\n\
+         when --trash-keep-s 0).\n\
+         --max-queue-inflight-bytes N node-wide cap on buffered in-flight queue\n\
+         enqueue bytes (default 67108864 = 64 MiB; 0 = no cap).\n\
+         --max-queue-inflight-bytes-per-tenant N per-tenant cap on buffered\n\
+         in-flight queue enqueue bytes (default 0 = no cap; --profile saas:\n\
+         a quarter of --max-queue-inflight-bytes).\n\
          --tenant-purge-keep-s N a tenant in deleting (PUT /admin/tenants/{{t}}/state)\n\
          stays reversible for N seconds, then the D-d runner deletes its rows, objects\n\
          and configuration for real (default 604800 = 7 days; 0 = never delete).\n\
@@ -2451,6 +2538,12 @@ async fn run(args: Result<Args, String>) -> Result<(), node::Error> {
         value_sweep: (args.value_sweep_every_s > 0)
             .then(|| Duration::from_secs(args.value_sweep_every_s)),
         value_min_age: Duration::from_secs(args.value_min_age_s),
+        queue_sweep: (args.queue_sweep_every_s > 0)
+            .then(|| Duration::from_secs(args.queue_sweep_every_s)),
+        queue_min_age: Duration::from_secs(args.queue_min_age_s),
+        queue_trash_keep: args.queue_trash_keep_s.map(Duration::from_secs),
+        max_queue_inflight_bytes: args.max_queue_inflight_bytes,
+        max_queue_inflight_bytes_per_tenant: args.max_queue_inflight_bytes_per_tenant,
         artifact_put_deadline: cairn_store::artifact::T_PUT,
         flush_interval: Some(Duration::from_millis(args.flush_interval_ms)),
         engine_threads: (args.engine_threads > 0).then_some(args.engine_threads),

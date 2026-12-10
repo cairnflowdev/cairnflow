@@ -181,6 +181,19 @@ pub struct NodeConfig {
     pub value_sweep: Option<Duration>,
     /// Minimum age of a segment before the sweep touches it.
     pub value_min_age: Duration,
+    /// Interval of the queue chunk sweep ([`crate::queue_sweep`]). `None` = off —
+    /// queue chunks are never deleted. Also off when `trash_keep` is `None`.
+    pub queue_sweep: Option<Duration>,
+    /// Minimum age of a queue chunk object before the sweep touches it.
+    pub queue_min_age: Duration,
+    /// Optional separate trash retention for queue chunks (defaults to `trash_keep`, floored
+    /// at [`crate::queue_sweep::MIN_TRASH_KEEP`] when non-zero; disabled when `trash_keep` is `None`).
+    pub queue_trash_keep: Option<Duration>,
+    /// Node-wide cap on buffered in-flight `POST .../messages` enqueue payload bytes (0 = no cap).
+    pub max_queue_inflight_bytes: u64,
+    /// Per-tenant cap on buffered in-flight `POST .../messages` enqueue bytes (0 = no cap;
+    /// `--profile saas` defaults to ¼ of `max_queue_inflight_bytes`).
+    pub max_queue_inflight_bytes_per_tenant: u64,
     /// `T_put` (AP-9): the time limit from an artifact PUT to the commit of its
     /// row; past it, PUT again. Must be ≤ `artifact_min_age / 2`.
     pub artifact_put_deadline: Duration,
@@ -337,6 +350,11 @@ impl NodeConfig {
             artifact_min_age: crate::artifact_sweep::DEFAULT_MIN_AGE,
             value_sweep: Some(crate::value_sweep::DEFAULT_EVERY),
             value_min_age: crate::value_sweep::DEFAULT_MIN_AGE,
+            queue_sweep: Some(crate::queue_sweep::DEFAULT_EVERY),
+            queue_min_age: crate::queue_sweep::DEFAULT_MIN_AGE,
+            queue_trash_keep: None,
+            max_queue_inflight_bytes: 64 << 20,
+            max_queue_inflight_bytes_per_tenant: 0,
             artifact_put_deadline: cairn_store::artifact::T_PUT,
             flush_interval: None,
             engine_threads: None,

@@ -432,6 +432,25 @@ impl EngineHandle {
         .await
     }
 
+    /// First half of [`cairn_store::proof::DeleteProof::queue_chunk_unreferenced`]: bounded
+    /// O(1) point GETs on `Table::QueueChunkRefs`.
+    pub async fn queue_chunks_referenced(
+        &self,
+        tenant: String,
+        queue_id: InvocationId,
+        queue_epoch: u64,
+        candidates: Vec<u64>,
+    ) -> Result<super::CheckedQueueChunks> {
+        self.ask(|reply| Command::QueueChunksReferenced {
+            tenant,
+            queue_id,
+            queue_epoch,
+            candidates,
+            reply,
+        })
+        .await
+    }
+
     /// Commit `muts` directly under the engine of the range holding `pk` (`testkit` only).
     #[cfg(feature = "testkit")]
     pub async fn raw_commit(
@@ -562,6 +581,14 @@ impl EngineHandle {
         op: crate::schedules::ScheduleOp,
     ) -> Result<crate::schedules::ScheduleAnswer> {
         self.ask(|reply| Command::Schedule { op, reply }).await
+    }
+
+    /// A durable ingestion queue command on this range.
+    pub async fn queue(
+        &self,
+        op: crate::queues::QueueOp,
+    ) -> Result<crate::queues::QueueAnswer> {
+        self.ask(|reply| Command::Queue { op, reply }).await
     }
 
     /// Read a promise. `None` = no result yet.
@@ -874,6 +901,13 @@ impl Audited<'_> {
         op: crate::schedules::ScheduleOp,
     ) -> Result<crate::schedules::ScheduleAnswer> {
         self.ask(|reply| Command::Schedule { op, reply }).await
+    }
+
+    pub async fn queue(
+        self,
+        op: crate::queues::QueueOp,
+    ) -> Result<crate::queues::QueueAnswer> {
+        self.ask(|reply| Command::Queue { op, reply }).await
     }
 
     pub async fn external_signal(
