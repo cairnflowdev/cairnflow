@@ -798,6 +798,58 @@ pub const CLASSES: &[(&str, &str, Class)] = &[
         "/scope/{scope}/schedules/{name}/trigger",
         Class::InRange("schedule.trigger"),
     ),
+    ("PUT", "/queues/{name}", Class::InRange("queue.put")),
+    ("DELETE", "/queues/{name}", Class::InRange("queue.delete")),
+    (
+        "POST",
+        "/queues/{name}/pause",
+        Class::InRange("queue.pause"),
+    ),
+    (
+        "POST",
+        "/queues/{name}/resume",
+        Class::InRange("queue.resume"),
+    ),
+    (
+        "POST",
+        "/queues/{name}/advance",
+        Class::InRange("queue.advance"),
+    ),
+    (
+        "POST",
+        "/queues/{name}/messages",
+        Class::Exempt("data-plane bulk enqueue, like /send"),
+    ),
+    (
+        "PUT",
+        "/scope/{scope}/queues/{name}",
+        Class::InRange("queue.put"),
+    ),
+    (
+        "DELETE",
+        "/scope/{scope}/queues/{name}",
+        Class::InRange("queue.delete"),
+    ),
+    (
+        "POST",
+        "/scope/{scope}/queues/{name}/pause",
+        Class::InRange("queue.pause"),
+    ),
+    (
+        "POST",
+        "/scope/{scope}/queues/{name}/resume",
+        Class::InRange("queue.resume"),
+    ),
+    (
+        "POST",
+        "/scope/{scope}/queues/{name}/advance",
+        Class::InRange("queue.advance"),
+    ),
+    (
+        "POST",
+        "/scope/{scope}/queues/{name}/messages",
+        Class::Exempt("data-plane bulk enqueue, like /send"),
+    ),
     (
         "PUT",
         "/ranges/{id}/window",

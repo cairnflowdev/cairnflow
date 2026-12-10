@@ -48,6 +48,7 @@ pub const RESERVED: &[&str] = &[
     "metrics",
     "promises",
     "query",
+    "queues",
     "ranges",
     "rules",
     "schedules",

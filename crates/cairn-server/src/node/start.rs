@@ -51,8 +51,8 @@ pub async fn start(cfg: NodeConfig) -> Result<RunningNode, Error> {
         queue_sweep,
         queue_min_age,
         queue_trash_keep,
-        max_queue_inflight_bytes: _max_queue_inflight_bytes,
-        max_queue_inflight_bytes_per_tenant: _max_queue_inflight_bytes_per_tenant,
+        max_queue_inflight_bytes,
+        max_queue_inflight_bytes_per_tenant,
         flush_interval,
         engine_threads,
         mut node_wal,
@@ -713,6 +713,11 @@ pub async fn start(cfg: NodeConfig) -> Result<RunningNode, Error> {
         stores.main().prefix().clone(),
     )
     .with_value_cache(value_cache.clone())
+    .with_queue_cache(queue_cache.clone())
+    .with_queue_inflight(
+        max_queue_inflight_bytes,
+        max_queue_inflight_bytes_per_tenant,
+    )
     .with_history_flush(metering_flush)
     .with_windows(range_windows.clone())
     .with_auth(auth)

@@ -64,7 +64,12 @@ pub async fn run(st: crate::ingress::AppState, every: Duration) {
             .filter(|(_, l)| l.max_schedules.is_some())
             .map(|(t, _)| t.clone())
             .collect();
-        if live.is_empty() && bytes.is_empty() && scheds.is_empty() {
+        let queues: Vec<TenantId> = snap
+            .limited()
+            .filter(|(_, l)| l.max_queues.is_some() || l.max_queue_bytes.is_some())
+            .map(|(t, _)| t.clone())
+            .collect();
+        if live.is_empty() && bytes.is_empty() && scheds.is_empty() && queues.is_empty() {
             settings.limits().replace_usage(BTreeMap::new());
             continue;
         }
@@ -122,9 +127,34 @@ pub async fn run(st: crate::ingress::AppState, every: Duration) {
                 }
             }
         }
+        let mut counted_queues = false;
+        if !queues.is_empty() {
+            match crate::ingress::queue_counts(&st).await {
+                Ok(counts) => {
+                    for t in &queues {
+                        let (q, b) = counts.get(t).copied().unwrap_or((0, 0));
+                        let e = usage.entry(t.clone()).or_default();
+                        e.queues = q;
+                        e.queue_bytes = b;
+                    }
+                    counted_queues = true;
+                }
+                Err(e) => {
+                    tracing::debug!(error = %e, "cannot count queues — keeping the old numbers");
+                    for t in &queues {
+                        let e = usage.entry(t.clone()).or_default();
+                        e.queues = snap.usage(t).queues;
+                        e.queue_bytes = snap.usage(t).queue_bytes;
+                    }
+                }
+            }
+        }
         settings.limits().replace_usage(usage);
         if counted_schedules {
             st.reset_schedule_pending();
+        }
+        if counted_queues {
+            st.reset_queue_pending();
         }
     }
 }

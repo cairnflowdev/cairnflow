@@ -98,6 +98,9 @@ const MAX_JOURNAL: &str = "max-journal=";
 const DEPLOY_RATE: &str = "deploy-rate=";
 const STATE: &str = "state=";
 const MAX_LIVE: &str = "max-live=";
+const MAX_QUEUES: &str = "max-queues=";
+const MAX_QUEUE_BYTES: &str = "max-queue-bytes=";
+const MAX_QUEUE_BATCH_BYTES: &str = "max-queue-batch-bytes=";
 const MAX_DEPLOYMENTS: &str = "max-deployments=";
 const MAX_SCHEDULES: &str = "max-schedules=";
 const MAX_TIMERS: &str = "max-timers=";
@@ -414,6 +417,15 @@ fn decode(raw: &[u8]) -> Result<Book, String> {
             } else if let Some(v) = x.strip_prefix(MAX_SCHEDULES) {
                 flags.limits.max_schedules =
                     Some(parse_count_u32(v).ok_or_else(|| strange(line, x))?);
+            } else if let Some(v) = x.strip_prefix(MAX_QUEUES) {
+                flags.limits.max_queues =
+                    Some(parse_count_u32(v).ok_or_else(|| strange(line, x))?);
+            } else if let Some(v) = x.strip_prefix(MAX_QUEUE_BYTES) {
+                flags.limits.max_queue_bytes =
+                    Some(parse_count_u64(v).ok_or_else(|| strange(line, x))?);
+            } else if let Some(v) = x.strip_prefix(MAX_QUEUE_BATCH_BYTES) {
+                flags.limits.max_queue_batch_bytes =
+                    Some(parse_count_u64(v).ok_or_else(|| strange(line, x))?);
             } else if let Some(v) = x.strip_prefix(MAX_TIMERS) {
                 flags.limits.max_timers = Some(parse_count_u32(v).ok_or_else(|| strange(line, x))?);
             } else if let Some(v) = x.strip_prefix(MAX_STREAM_RAM) {
@@ -530,6 +542,9 @@ fn encode(book: &Book) -> Vec<u8> {
             (MAX_LIVE, l.max_live),
             (MAX_DEPLOYMENTS, l.max_deployments.map(u64::from)),
             (MAX_SCHEDULES, l.max_schedules.map(u64::from)),
+            (MAX_QUEUES, l.max_queues.map(u64::from)),
+            (MAX_QUEUE_BYTES, l.max_queue_bytes),
+            (MAX_QUEUE_BATCH_BYTES, l.max_queue_batch_bytes),
             (MAX_TIMERS, l.max_timers.map(u64::from)),
             (MAX_STREAMS, l.max_streams.map(u64::from)),
             (MAX_STREAM_RAM, l.max_stream_ram),

@@ -79,6 +79,9 @@ mod values;
 // Server-side schedules.
 mod schedules;
 pub(crate) use schedules::schedule_counts;
+// Durable ingestion queues (RFC 0001).
+mod queues;
+pub(crate) use queues::queue_counts;
 // The tenant's public request-identity keys.
 mod identity;
 // The cell's OIDC relying party configuration.
@@ -160,6 +163,11 @@ pub struct AppState {
     /// `TenantUsage` count** — `max-schedules=` does not wait for the next counting
     /// tick. The counting loop clears this book when it applies new numbers.
     schedule_pending: Arc<std::sync::Mutex<std::collections::BTreeMap<cairn_store::TenantId, i64>>>,
+    /// Queues and backlog bytes this node created/enqueued since the latest `TenantUsage` tick.
+    queue_pending:
+        Arc<std::sync::Mutex<std::collections::BTreeMap<cairn_store::TenantId, (i64, i64)>>>,
+    /// Non-blocking node-wide + per-tenant byte cap for in-flight `POST .../messages` requests.
+    queue_inflight: Arc<queues::InflightBytes>,
     /// The attachment count reused for `GET /deployments`.
     pinned_cache: Arc<deployments::PinnedCache>,
     /// The cluster secret: the internal port only accepts requests signed with it, and
@@ -173,6 +181,8 @@ pub struct AppState {
     /// `GET /values/v1/{token}` — with a cache sharing the node's `value_cache` cap.
     /// `None` ⇒ an uncached store built from `metering`.
     value_reader: Option<cairn_store::value::ValueStore>,
+    /// Queue chunk store for `POST .../messages` segment PUTs sharing the node's `queue_cache` cap.
+    queue_reader: Option<cairn_store::queue_chunk::QueueChunkStore>,
     /// Kho archive (6.1) — `GET /archive/{id}`. `None` ⇒ `501`.
     archive: Option<cairn_store::archive::ArchiveStore>,
     /// Per-tenant settings. `None` ⇒ `/admin/tenants` returns `501`.
@@ -298,9 +308,12 @@ impl AppState {
             assemble_open: Arc::default(),
             pinned_cache: Arc::default(),
             schedule_pending: Arc::default(),
+            queue_pending: Arc::default(),
+            queue_inflight: Arc::new(queues::InflightBytes::new(64 << 20, 0)),
             cluster_secret: None,
             value_urls: Default::default(),
             value_reader: None,
+            queue_reader: None,
             archive: None,
             tenant_settings: None,
             audit: None,
@@ -521,6 +534,79 @@ impl AppState {
                 cairn_store::value::ValueStore::new(Arc::clone(store), prefix)
             })
         })
+    }
+
+    /// Attaches the node-wide queue chunk cache budget to the ingress chunk uploader (call
+    /// after [`Self::with_metering`]).
+    pub fn with_queue_cache(mut self, budget: cairn_store::artifact::CacheBudget) -> Self {
+        self.queue_reader = self.metering.as_ref().map(|(store, prefix)| {
+            cairn_store::queue_chunk::QueueChunkStore::new(Arc::clone(store), prefix)
+                .with_cache(budget)
+        });
+        self
+    }
+
+    /// Configures node-wide and per-tenant caps on in-flight `POST .../messages` bytes.
+    pub fn with_queue_inflight(mut self, node_cap: u64, tenant_cap: u64) -> Self {
+        self.queue_inflight = Arc::new(queues::InflightBytes::new(node_cap, tenant_cap));
+        self
+    }
+
+    /// Queue chunk store for ingress segment uploads: cached when [`Self::with_queue_cache`]
+    /// was called, otherwise built directly from the main store.
+    pub(super) fn queue_chunk_store(&self) -> Option<cairn_store::queue_chunk::QueueChunkStore> {
+        self.queue_reader.clone().or_else(|| {
+            self.metering.as_ref().map(|(store, prefix)| {
+                cairn_store::queue_chunk::QueueChunkStore::new(Arc::clone(store), prefix)
+            })
+        })
+    }
+
+    pub(crate) fn queues_in_use(&self, tenant: &cairn_store::TenantId) -> u64 {
+        let counted = self
+            .tenant_settings
+            .as_ref()
+            .map(|t| t.limits().snapshot().usage(tenant).queues)
+            .unwrap_or(0);
+        let pending = self
+            .queue_pending
+            .lock()
+            .map(|m| m.get(tenant).map_or(0, |v| v.0))
+            .unwrap_or(0);
+        counted.saturating_add_signed(pending)
+    }
+
+    pub(crate) fn queue_bytes_in_use(&self, tenant: &cairn_store::TenantId) -> u64 {
+        let counted = self
+            .tenant_settings
+            .as_ref()
+            .map(|t| t.limits().snapshot().usage(tenant).queue_bytes)
+            .unwrap_or(0);
+        let pending = self
+            .queue_pending
+            .lock()
+            .map(|m| m.get(tenant).map_or(0, |v| v.1))
+            .unwrap_or(0);
+        counted.saturating_add_signed(pending)
+    }
+
+    pub(crate) fn note_queue_delta(
+        &self,
+        tenant: &cairn_store::TenantId,
+        queues_delta: i64,
+        bytes_delta: i64,
+    ) {
+        if let Ok(mut m) = self.queue_pending.lock() {
+            let e = m.entry(tenant.clone()).or_default();
+            e.0 += queues_delta;
+            e.1 += bytes_delta;
+        }
+    }
+
+    pub(crate) fn reset_queue_pending(&self) {
+        if let Ok(mut m) = self.queue_pending.lock() {
+            m.clear();
+        }
     }
 
     /// The schedule count of `tenant` for the `max-schedules=` cap: the `TenantUsage`
@@ -874,6 +960,41 @@ pub fn router(state: AppState) -> HttpRouter {
             "/scope/{scope}/schedules/{name}/trigger",
             post(schedules::scoped_trigger_schedule),
         )
+        // Durable ingestion queues (RFC 0001).
+        .route("/queues", get(queues::list_queues))
+        .route(
+            "/queues/{name}",
+            get(queues::get_queue)
+                .put(queues::put_queue)
+                .delete(queues::delete_queue),
+        )
+        .route("/queues/{name}/pause", post(queues::pause_queue))
+        .route("/queues/{name}/resume", post(queues::resume_queue))
+        .route("/queues/{name}/messages", post(queues::enqueue_messages))
+        .route("/queues/{name}/advance", post(queues::advance_queue))
+        .route("/scope/{scope}/queues", get(queues::scoped_list_queues))
+        .route(
+            "/scope/{scope}/queues/{name}",
+            get(queues::scoped_get_queue)
+                .put(queues::scoped_put_queue)
+                .delete(queues::scoped_delete_queue),
+        )
+        .route(
+            "/scope/{scope}/queues/{name}/pause",
+            post(queues::scoped_pause_queue),
+        )
+        .route(
+            "/scope/{scope}/queues/{name}/resume",
+            post(queues::scoped_resume_queue),
+        )
+        .route(
+            "/scope/{scope}/queues/{name}/messages",
+            post(queues::scoped_enqueue_messages),
+        )
+        .route(
+            "/scope/{scope}/queues/{name}/advance",
+            post(queues::scoped_advance_queue),
+        )
         .route("/metering", get(metering_view))
         .route("/metering/hours", get(metering_hours))
         .route("/ranges/windows", get(list_windows))
@@ -1048,6 +1169,11 @@ pub fn internal_router(state: AppState) -> HttpRouter {
         .route(
             "/internal/schedules/counts",
             get(schedules::internal_schedule_counts),
+        )
+        .route("/internal/queues", get(queues::internal_queues))
+        .route(
+            "/internal/queues/counts",
+            get(queues::internal_queue_counts),
         )
         .route(
             "/internal/query/scan",

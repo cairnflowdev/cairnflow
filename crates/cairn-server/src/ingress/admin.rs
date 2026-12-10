@@ -654,6 +654,15 @@ pub struct TenantSettingsBody {
     /// Maximum logical bytes of one value: over ⇒ `failed` 579 `value_bytes_limit`.
     #[serde(default, deserialize_with = "present")]
     pub max_value_bytes: Option<serde_json::Value>,
+    /// The tenant's durable ingestion queue count.
+    #[serde(default, deserialize_with = "present")]
+    pub max_queues: Option<serde_json::Value>,
+    /// Total durable ingestion queue backlog bytes of the tenant.
+    #[serde(default, deserialize_with = "present")]
+    pub max_queue_bytes: Option<serde_json::Value>,
+    /// Maximum single enqueue request body bytes for durable ingestion queues.
+    #[serde(default, deserialize_with = "present")]
+    pub max_queue_batch_bytes: Option<serde_json::Value>,
 }
 
 /// One cap field of [`TenantSettingsBody`]: absent ⇒ `None` (keep), `null` ⇒
@@ -714,10 +723,13 @@ pub(super) async fn put_tenant_settings(
         && body.max_artifact_bytes.is_none()
         && body.max_journal_bytes.is_none()
         && body.max_value_bytes.is_none()
+        && body.max_queues.is_none()
+        && body.max_queue_bytes.is_none()
+        && body.max_queue_batch_bytes.is_none()
     {
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
-            "nothing to change: send hashChain, slowMs, quarantine, quarantineRule, retentionMs, maxPayload, maxJournal, deployRate, maxLive, maxDeployments, maxSchedules, maxTimers, maxStreams, maxStreamRam, maxStateKeys, maxArtifactBytes, maxJournalBytes and/or maxValueBytes"
+            "nothing to change: send hashChain, slowMs, quarantine, quarantineRule, retentionMs, maxPayload, maxJournal, deployRate, maxLive, maxDeployments, maxSchedules, maxTimers, maxStreams, maxStreamRam, maxStateKeys, maxArtifactBytes, maxJournalBytes, maxValueBytes, maxQueues, maxQueueBytes and/or maxQueueBatchBytes"
                 .into(),
         ));
     }
@@ -768,6 +780,9 @@ pub(super) async fn put_tenant_settings(
     let max_artifact_bytes = u64_field("maxArtifactBytes", &body.max_artifact_bytes)?;
     let max_journal_bytes = u64_field("maxJournalBytes", &body.max_journal_bytes)?;
     let max_value_bytes = u64_field("maxValueBytes", &body.max_value_bytes)?;
+    let max_queues = u32_field("maxQueues", &body.max_queues)?;
+    let max_queue_bytes = u64_field("maxQueueBytes", &body.max_queue_bytes)?;
+    let max_queue_batch_bytes = u64_field("maxQueueBatchBytes", &body.max_queue_batch_bytes)?;
     let deploy_rate = limit_field(
         "deployRate",
         &body.deploy_rate,
@@ -853,6 +868,15 @@ pub(super) async fn put_tenant_settings(
             }
             if let Some(v) = max_value_bytes {
                 l.max_value_bytes = v;
+            }
+            if let Some(v) = max_queues {
+                l.max_queues = v;
+            }
+            if let Some(v) = max_queue_bytes {
+                l.max_queue_bytes = v;
+            }
+            if let Some(v) = max_queue_batch_bytes {
+                l.max_queue_batch_bytes = v;
             }
         })
         .await
@@ -1069,6 +1093,9 @@ pub(super) fn limits_json(f: &crate::tenants::TenantFlags) -> serde_json::Value 
         "maxArtifactBytes": f.limits.max_artifact_bytes,
         "maxJournalBytes": f.limits.max_journal_bytes,
         "maxValueBytes": f.limits.max_value_bytes,
+        "maxQueues": f.limits.max_queues,
+        "maxQueueBytes": f.limits.max_queue_bytes,
+        "maxQueueBatchBytes": f.limits.max_queue_batch_bytes,
     })
 }
 

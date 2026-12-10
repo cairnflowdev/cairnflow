@@ -92,6 +92,18 @@ pub(super) enum Code {
     TooManyOpenStreams,
     /// `409`: the `schedules/table` gate is not enabled (CG-13).
     SchedulesDisabled,
+    /// `409`: the `queues/table` gate is not enabled (RFC 0001).
+    QueuesDisabled,
+    /// `409`: the queue is currently being deleted.
+    QueueDeleting,
+    /// `409`: the tenant has reached `max-queues=`.
+    QueuesLimit,
+    /// `429`: the tenant or queue has reached `max-queue-bytes=` / `maxBacklogBytes`.
+    QueueBytesLimit,
+    /// `429`: the node or tenant in-flight enqueue byte buffer is saturated.
+    QueueOverloaded,
+    /// `409`: optimistic `matchSeq` did not match `tailSeq`.
+    SeqMismatch,
     /// `400`: the egress policy refuses the destination.
     EgressDenied,
     /// `413`: the body exceeds the tenant's `max-payload=`.
@@ -146,6 +158,12 @@ impl Code {
             Code::SseLimit => "sse_limit",
             Code::TooManyOpenStreams => "too_many_open_streams",
             Code::SchedulesDisabled => crate::schedules::SCHEDULES_DISABLED,
+            Code::QueuesDisabled => crate::queues::QUEUES_DISABLED,
+            Code::QueueDeleting => crate::queues::QUEUE_DELETING,
+            Code::QueuesLimit => "queues_limit",
+            Code::QueueBytesLimit => "queue_bytes_limit",
+            Code::QueueOverloaded => "queue_overloaded",
+            Code::SeqMismatch => "seq_mismatch",
             Code::EgressDenied => crate::egress::EGRESS_DENIED,
             Code::PayloadTooLarge => cairn_engine::PAYLOAD_TOO_LARGE_CODE,
             Code::DeployRateLimited => "deploy_rate_limited",

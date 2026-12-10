@@ -1460,7 +1460,8 @@ async fn get_tenant_returns_own_limits() -> Result<()> {
                     "retentionMs": 60000, "maxPayload": 1024, "maxJournal": 100, "deployRate": "5/60",
                     "maxLive": null, "maxDeployments": null, "maxSchedules": null, "maxTimers": null,
                     "maxStreams": null, "maxStreamRam": null, "maxStateKeys": null,
-                    "maxArtifactBytes": null, "maxJournalBytes": null, "maxValueBytes": null
+                    "maxArtifactBytes": null, "maxJournalBytes": null, "maxValueBytes": null,
+                    "maxQueues": null, "maxQueueBytes": null, "maxQueueBatchBytes": null
                 },
                 "usage": { "live": 0, "artifactBytes": 0 }
             }),

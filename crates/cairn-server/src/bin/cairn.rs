@@ -77,6 +77,8 @@ fn usage() -> ! {
          \x20 limits                               usage/limit/available per tier\n\
          \x20 vqueues                              queues that have work\n\
          \x20 scheduler                            queue depth and what is blocking\n\
+         \x20 queue advance <name> [--scope S]     skip a missing/corrupt chunk (dry-run by\n\
+         \x20       --past-chunk SEQ [--apply]     default; pass --apply to commit)\n\
          \x20 keys                                 the cluster's API keys (secrets not shown)\n\
          \x20 keys create <tenant> <role>          create a key; role: invoke | view | admin |\n\
          \x20                                      provision | cluster-admin (view and provision\n\
@@ -1385,6 +1387,63 @@ async fn run() -> Result<()> {
             let (st, text) = cli.get("/scheduler").await?;
             emit(&cli, st, &text, render_scheduler)
         }
+        "queue" => match args.first().map(String::as_str) {
+            Some("advance") => {
+                let name = args.get(1).cloned().unwrap_or_else(|| usage());
+                let mut scope: Option<String> = None;
+                let mut past_chunk: Option<u64> = None;
+                let mut apply = false;
+                let mut i = 2;
+                while i < args.len() {
+                    match args[i].as_str() {
+                        "--scope" => {
+                            i += 1;
+                            scope = Some(args.get(i).cloned().unwrap_or_else(|| usage()));
+                        }
+                        "--past-chunk" => {
+                            i += 1;
+                            let raw = args.get(i).cloned().unwrap_or_else(|| usage());
+                            past_chunk = Some(
+                                raw.parse::<u64>()
+                                    .map_err(|_| CliError(format!("invalid --past-chunk: {raw}")))?,
+                            );
+                        }
+                        "--apply" => apply = true,
+                        _ => usage(),
+                    }
+                    i += 1;
+                }
+                let past_chunk = past_chunk.unwrap_or_else(|| usage());
+                let path = match &scope {
+                    Some(sc) => format!("/scope/{sc}/queues/{name}/advance"),
+                    None => format!("/queues/{name}/advance"),
+                };
+                let body = serde_json::to_vec(&serde_json::json!({
+                    "pastChunk": past_chunk,
+                    "apply": apply,
+                }))?;
+                let (st, text) = cli.post_json(&path, body).await?;
+                emit(&cli, st, &text, |v| {
+                    let applied = v["applied"].as_bool().unwrap_or(false);
+                    let start = v["startSeq"].as_u64().unwrap_or(0);
+                    let end = v["endSeq"].as_u64().unwrap_or(0);
+                    let count = v["count"].as_u64().unwrap_or(0);
+                    let next = v["nextCursorChunkStart"]
+                        .as_u64()
+                        .map_or_else(|| "none".to_string(), |n| n.to_string());
+                    if applied {
+                        format!(
+                            "advanced queue {name:?} past chunk {start}..{end} ({count} items); next cursor chunk: {next} (queue stays paused until resumed)"
+                        )
+                    } else {
+                        format!(
+                            "dry-run: would advance queue {name:?} past chunk {start}..{end} ({count} items); next cursor chunk: {next} (re-run with --apply to commit)"
+                        )
+                    }
+                })
+            }
+            _ => usage(),
+        },
         "keys" => match args.first().map(String::as_str) {
             None => {
                 let (st, text) = cli.get("/admin/keys").await?;
