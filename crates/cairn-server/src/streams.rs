@@ -208,7 +208,6 @@ impl Record {
 /// The RAM limit of every `StreamHub` on one node: one atomic counter, no lock
 /// — plus **each tenant's share** ([`TenantShare`]): one tenant cannot fill the whole
 /// node's stream RAM.
-#[derive(Debug)]
 pub struct NodeRam {
     used: AtomicU64,
     cap: u64,
@@ -219,19 +218,33 @@ pub struct NodeRam {
     shares: Mutex<BTreeMap<TenantId, Arc<TenantShare>>>,
     /// The share of streams not bound to a tenant: no limit of its own (node limit only).
     open: Arc<TenantShare>,
+    /// Optional per-node user telemetry sink receiving `$trace`/`$log` with `Option<&TenantId>`.
+    telemetry: Option<Arc<dyn crate::otel::TelemetrySink>>,
+}
+
+impl std::fmt::Debug for NodeRam {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NodeRam")
+            .field("used", &self.used)
+            .field("cap", &self.cap)
+            .field("telemetry", &self.telemetry.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 /// One tenant's share of stream RAM on the node: bytes held
 /// and the limit (`max-stream-ram=`; absent = [`NodeRam::default_share`]).
 #[derive(Debug)]
 pub struct TenantShare {
+    tenant: Option<TenantId>,
     used: AtomicU64,
     cap: AtomicU64,
 }
 
 impl TenantShare {
-    fn new(cap: u64) -> Arc<Self> {
+    fn new(tenant: Option<TenantId>, cap: u64) -> Arc<Self> {
         Arc::new(Self {
+            tenant,
             used: AtomicU64::new(0),
             cap: AtomicU64::new(cap),
         })
@@ -245,11 +258,20 @@ impl TenantShare {
 
 impl NodeRam {
     pub fn new(cap: u64) -> Arc<Self> {
+        Self::with_telemetry(cap, None)
+    }
+
+    /// Like [`Self::new`], with an optional per-node [`crate::otel::TelemetrySink`].
+    pub fn with_telemetry(
+        cap: u64,
+        telemetry: Option<Arc<dyn crate::otel::TelemetrySink>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             used: AtomicU64::new(0),
             cap,
             shares: Mutex::new(BTreeMap::new()),
-            open: TenantShare::new(u64::MAX),
+            open: TenantShare::new(None, u64::MAX),
+            telemetry,
         })
     }
 
@@ -270,7 +292,7 @@ impl NodeRam {
         let mut shares = self.shares.lock().unwrap_or_else(|e| e.into_inner());
         let share = shares
             .entry(tenant.clone())
-            .or_insert_with(|| TenantShare::new(cap));
+            .or_insert_with(|| TenantShare::new(Some(tenant.clone()), cap));
         share.cap.store(cap, Ordering::Release);
         Arc::clone(share)
     }
@@ -342,8 +364,17 @@ impl Default for StreamBook {
 
 impl StreamBook {
     pub fn new(cap: u64) -> Self {
+        Self::with_telemetry(cap, None)
+    }
+
+    /// Like [`Self::new`], attaching a per-node user [`crate::otel::TelemetrySink`] at
+    /// construction so every hub shares one [`NodeRam`] ledger.
+    pub fn with_telemetry(
+        cap: u64,
+        telemetry: Option<Arc<dyn crate::otel::TelemetrySink>>,
+    ) -> Self {
         Self {
-            ram: NodeRam::new(cap),
+            ram: NodeRam::with_telemetry(cap, telemetry),
             idle_release: STREAM_LINGER,
         }
     }
@@ -1081,10 +1112,16 @@ impl RangeStreams {
             if system == Some(0) {
                 // OTLP export: right on receipt, without waiting for durability.
                 crate::otel::offer_log(id, &r.payload);
+                if let Some(sink) = &self.ram.telemetry {
+                    sink.on_log(s.share.tenant.as_ref(), id, &r.payload);
+                }
             }
             if system == Some(1) {
                 // OTLP export: right on receipt, without waiting for durability.
                 crate::otel::offer_trace(id, &r.payload);
+                if let Some(sink) = &self.ram.telemetry {
+                    sink.on_trace(s.share.tenant.as_ref(), id, &r.payload);
+                }
             }
             crate::metrics::agent::bump(&crate::metrics::agent::STREAM_RECORDS[kind]);
             crate::metrics::agent::add(
@@ -1145,6 +1182,9 @@ impl RangeStreams {
         } else {
             if name == TRACE {
                 crate::otel::offer_trace(id, &payload);
+                if let Some(sink) = &self.ram.telemetry {
+                    sink.on_trace(s.share.tenant.as_ref(), id, &payload);
+                }
             }
             s.push(&self.ram, ident, Body::Data(payload), true);
         }
@@ -2005,6 +2045,62 @@ mod tests {
             hub.append(&A, append("ui", vec![rec(3, 0, 0, "c")]))
                 .dropped,
             1
+        );
+    }
+
+    #[test]
+    fn telemetry_sink_distinguishes_unbound_from_default_tenant() {
+        use std::sync::Mutex;
+        struct RecordingSink {
+            logs: Mutex<Vec<Option<TenantId>>>,
+            traces: Mutex<Vec<Option<TenantId>>>,
+        }
+        impl crate::otel::TelemetrySink for RecordingSink {
+            fn on_trace(
+                &self,
+                tenant: Option<&TenantId>,
+                _id: &InvocationId,
+                _payload: &[u8],
+            ) {
+                self.traces.lock().unwrap().push(tenant.cloned());
+            }
+            fn on_log(
+                &self,
+                tenant: Option<&TenantId>,
+                _id: &InvocationId,
+                _payload: &[u8],
+            ) {
+                self.logs.lock().unwrap().push(tenant.cloned());
+            }
+        }
+        let sink = Arc::new(RecordingSink {
+            logs: Mutex::new(Vec::new()),
+            traces: Mutex::new(Vec::new()),
+        });
+        let book = StreamBook::with_telemetry(DEFAULT_NODE_RAM, Some(sink.clone()));
+        let hub = book.term(false);
+        // Unbound invocation => None (not Some("default")).
+        hub.append(&A, append(LOG, vec![rec(1, 0, 0, r#"{"m":"unbound"}"#)]));
+        // Bound to TenantId::default() => Some("default").
+        let b_id: InvocationId = [2u8; 24];
+        hub.bind_tenant(&b_id, &TenantId::default(), None);
+        hub.append(
+            &b_id,
+            append(TRACE, vec![rec(1, 0, 0, r#"{"span":"bound"}"#)]),
+        );
+        // Bound to a named tenant => Some("acme").
+        let c_id: InvocationId = [3u8; 24];
+        let acme = TenantId::new("acme").unwrap();
+        hub.bind_tenant(&c_id, &acme, None);
+        hub.append(&c_id, append(LOG, vec![rec(1, 0, 0, r#"{"m":"acme"}"#)]));
+
+        assert_eq!(
+            *sink.logs.lock().unwrap(),
+            vec![None, Some(acme)]
+        );
+        assert_eq!(
+            *sink.traces.lock().unwrap(),
+            vec![Some(TenantId::default())]
         );
     }
 }

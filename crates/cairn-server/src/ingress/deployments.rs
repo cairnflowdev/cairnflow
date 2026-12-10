@@ -337,9 +337,10 @@ pub(super) async fn register(
             )
         })?,
     };
-    let mut deployment = discovery::discover(
+    let mut deployment = discovery::discover_for(
         &st.tenant_http,
         &req.uri,
+        Some(&tenant),
         Some((&st.identity, tenant.as_str())),
     )
     .await
@@ -386,9 +387,10 @@ pub(super) async fn register(
         if policy == discovery::TransportPolicy::Auto
             && deployment.protocol_mode == discovery::ProtocolMode::BidiStream
         {
-            match discovery::probe_bidi(
+            match discovery::probe_bidi_for(
                 &st.tenant_h2,
                 &deployment.endpoint,
+                Some(&tenant),
                 Some((&st.identity, tenant.as_str())),
             )
             .await

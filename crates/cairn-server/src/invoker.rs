@@ -423,6 +423,7 @@ pub async fn call(
     wire_version: u32,
     body: Bytes,
     signing: Option<Signing<'_>>,
+    tenant: Option<&cairn_store::TenantId>,
     metered: Option<&str>,
     gzip: bool,
     affinity: &Affinity,
@@ -436,6 +437,7 @@ pub async fn call(
         wire_version,
         body,
         signing,
+        tenant,
         metered,
         gzip,
         affinity,
@@ -463,6 +465,7 @@ pub async fn call_detached(
     wire_version: u32,
     body: Bytes,
     signing: Option<Signing<'_>>,
+    tenant: Option<&cairn_store::TenantId>,
     metered: Option<&str>,
     gzip: bool,
 ) -> Result<Vec<Frame>, InvokeError> {
@@ -474,6 +477,7 @@ pub async fn call_detached(
         wire_version,
         body,
         signing,
+        tenant,
         metered,
         gzip,
         &Affinity::default(),
@@ -491,6 +495,7 @@ async fn call_rr(
     wire_version: u32,
     body: Bytes,
     signing: Option<Signing<'_>>,
+    tenant: Option<&cairn_store::TenantId>,
     metered: Option<&str>,
     gzip: bool,
     affinity: &Affinity,
@@ -531,7 +536,7 @@ async fn call_rr(
     if let Some(f) = &affinity.fly {
         req = req.header("fly-force-instance-id", f);
     }
-    let resp = crate::egress::send_for_tenant(client, req)
+    let resp = crate::egress::send_for_tenant(client, tenant, req)
         .await
         .map_err(|e| tenant_error(e, |e| e.to_string()))?;
     // Response headers arrived ⇒ the request body has gone out. Transport
@@ -1098,6 +1103,7 @@ pub async fn open_bidi(
     wire_version: u32,
     opening: Bytes,
     signing: Option<Signing<'_>>,
+    tenant: Option<&cairn_store::TenantId>,
     metered: Option<&str>,
     _released: &Released,
 ) -> Result<BidiSession, InvokeError> {
@@ -1126,7 +1132,7 @@ pub async fn open_bidi(
     // the turn until `inactivityTimeout` with no error saying why.
     let resp = tokio::time::timeout(
         BIDI_HEADERS_TIMEOUT,
-        crate::egress::send_for_tenant(client, req),
+        crate::egress::send_for_tenant(client, tenant, req),
     )
     .await
     .map_err(|_| InvokeError::NoResponseHeaders { url: url.clone() })?
@@ -1460,6 +1466,7 @@ mod tests {
             Bytes::new(),
             None,
             None,
+            None,
             false,
         )
         .await;
@@ -1488,6 +1495,7 @@ mod tests {
                 "h",
                 1,
                 Bytes::new(),
+                None,
                 None,
                 None,
                 false,
@@ -1635,6 +1643,7 @@ mod tests {
             "h",
             3,
             opening,
+            None,
             None,
             None,
             &released,

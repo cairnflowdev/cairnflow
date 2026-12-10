@@ -109,6 +109,27 @@ where
 // derived from the invocation id as in [`run_span`]; the user's root spans sit under the
 // same remote parent (`id[16..24]`) as `cairnflow.run`.
 
+/// Sink receiving raw user telemetry frames (`$trace` and `$log`) as the stream hub
+/// accepts them, attributed with the stream's owning [`cairn_store::TenantId`] when bound.
+///
+/// `tenant` is `Some(&tenant)` for streams bound to a tenant (including [`TenantId::default()`]
+/// in single-tenant/unauthenticated clusters), and `None` for unbound streams so a sink can
+/// distinguish them from the `"default"` tenant.
+///
+/// Unlike the built-in shared operator OTLP exporter ([`offer_trace`]/[`offer_log`]), which
+/// `--no-user-otlp` / `--profile saas` disables so a shared collector does not mix tenants,
+/// a `TelemetrySink` installed by an embedding binary receives every record with its tenant
+/// attribution so the sink can route per tenant (or ignore records when disabled).
+///
+/// Implementations **must** be non-blocking (e.g., `try_send` into a bounded channel and
+/// drop on full) because calls happen synchronously on the stream append path.
+pub trait TelemetrySink: Send + Sync {
+    /// Called when a `$trace` frame is accepted for invocation `id`.
+    fn on_trace(&self, tenant: Option<&cairn_store::TenantId>, id: &InvocationId, payload: &[u8]);
+    /// Called when a `$log` frame is accepted for invocation `id`.
+    fn on_log(&self, tenant: Option<&cairn_store::TenantId>, id: &InvocationId, payload: &[u8]);
+}
+
 /// Whether **user** spans and logs (`$trace`, `$log`) are exported to the operator's OTLP.
 /// A shared cell turns it off (`--no-user-otlp`, SaaS profile): a shared collector would
 /// receive every tenant's data mixed together, and the attributes in `$trace`/`$log` are

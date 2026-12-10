@@ -171,6 +171,7 @@ pub async fn replay(
     });
     // A bounded wait (a security requirement): a hung SDK must not hold the ingress request
     // forever — the same default limit as a turn.
+    let replay_tenant = cairn_store::TenantId::new(&deployment.tenant).ok();
     let frames = cairn_store::retry::deadline(
         &cairn_store::retry::ops::SDK_REPLAY,
         crate::actor::DEFAULT_SDK_TIMEOUT,
@@ -182,6 +183,7 @@ pub async fn replay(
             deployment.wire_version,
             crate::invoker::encode_stream(&opening),
             signing,
+            replay_tenant.as_ref(),
             // The operator's trial replay: not added to the tenant's metering.
             None,
             deployment.rr_compression.as_deref() == Some(crate::discovery::RR_GZIP),

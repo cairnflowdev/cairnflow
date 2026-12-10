@@ -901,6 +901,7 @@ pub(super) async fn drive_rr(
                     deployment.wire_version,
                     this,
                     signing,
+                    Some(&inv.target.tenant),
                     Some(inv.target.tenant.as_str()),
                     gzip,
                     &plan.affinity,
@@ -1120,6 +1121,7 @@ pub(super) async fn drive_bidi(
                 deployment.wire_version,
                 body,
                 signing,
+                Some(&inv.target.tenant),
                 Some(inv.target.tenant.as_str()),
                 r,
             )

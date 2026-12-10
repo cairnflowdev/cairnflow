@@ -575,6 +575,17 @@ pub async fn probe_bidi(
     endpoint: &str,
     signing: Option<(&crate::identity::Identity, &str)>,
 ) -> Result<(), String> {
+    let parsed = signing.and_then(|(_, t)| cairn_store::TenantId::new(t).ok());
+    probe_bidi_for(client, endpoint, parsed.as_ref(), signing).await
+}
+
+/// Like [`probe_bidi`], attributing the outbound request to `tenant` for [`crate::egress::TenantEgressHook`].
+pub async fn probe_bidi_for(
+    client: &crate::egress::TenantHttp,
+    endpoint: &str,
+    tenant: Option<&cairn_store::TenantId>,
+    signing: Option<(&crate::identity::Identity, &str)>,
+) -> Result<(), String> {
     let url = format!("{}/discover", endpoint.trim_end_matches('/'));
     let mut req = client
         .client()
@@ -590,7 +601,7 @@ pub async fn probe_bidi(
         }
         .apply(&url, None, req);
     }
-    let resp = crate::egress::send_for_tenant(client, req)
+    let resp = crate::egress::send_for_tenant(client, tenant, req)
         .await
         .map_err(|e| match e.denied() {
             Some(d) => d.to_string(),
@@ -868,6 +879,17 @@ pub async fn discover(
     endpoint: &str,
     signing: Option<(&crate::identity::Identity, &str)>,
 ) -> Result<Deployment, DiscoveryError> {
+    let parsed = signing.and_then(|(_, t)| cairn_store::TenantId::new(t).ok());
+    discover_for(client, endpoint, parsed.as_ref(), signing).await
+}
+
+/// Like [`discover`], attributing the outbound request to `tenant` for [`crate::egress::TenantEgressHook`].
+pub async fn discover_for(
+    client: &crate::egress::TenantHttp,
+    endpoint: &str,
+    tenant: Option<&cairn_store::TenantId>,
+    signing: Option<(&crate::identity::Identity, &str)>,
+) -> Result<Deployment, DiscoveryError> {
     let base = endpoint.trim_end_matches('/');
     let url = format!("{base}/discover");
     let mut req = client
@@ -885,7 +907,7 @@ pub async fn discover(
         }
         .apply(&url, None, req);
     }
-    let mut resp = crate::egress::send_for_tenant(client, req)
+    let mut resp = crate::egress::send_for_tenant(client, tenant, req)
         .await
         .map_err(|e| match e.denied() {
             Some(d) => DiscoveryError::EgressDenied(d.clone()),

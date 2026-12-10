@@ -688,3 +688,186 @@ async fn leader_forwarding_still_reaches_internal_peers() -> Result<()> {
     }
     r
 }
+
+/// **`EgressOverride::Client` built via `EgressPolicy::build_client` enforces IP, CIDR and
+/// no-redirect defences even if the hook's customizer tries to enable redirects.**
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn egress_hook_custom_client_still_enforces_ip_and_redirect_policy() -> Result<()> {
+    use cairn_server::egress::{EgressOverride, TenantClient, TenantEgressHook};
+
+    struct FixedClientHook(TenantClient);
+    impl TenantEgressHook for FixedClientHook {
+        fn resolve(
+            &self,
+            _tenant: Option<&cairn_store::TenantId>,
+            _url: &reqwest::Url,
+            _h2c: bool,
+        ) -> EgressOverride {
+            EgressOverride::Client(self.0.clone())
+        }
+    }
+
+    // 1. deny_private + deny_cidr still block loopback even through a custom client.
+    let base_policy = Arc::new(deny_private());
+    let custom_client = base_policy.build_client(false, |b| {
+        // Deliberately try to weaken redirect policy; build_client must overwrite this.
+        b.redirect(reqwest::redirect::Policy::limited(5))
+    })?;
+    let mut with_hook = deny_private();
+    with_hook.hook = Some(Arc::new(FixedClientHook(custom_client)));
+    let http = TenantHttp::h1(Arc::new(with_hook));
+    let err = http
+        .send_for(None, http.client().get("http://127.0.0.1:9/discover"))
+        .await
+        .err()
+        .ok_or_else(|| anyhow!("127.0.0.1 must still be denied"))?;
+    ensure!(err.denied().is_some(), "expected egress_denied, got {err:?}");
+
+    // 2. When loopback is allowed, redirect::Policy::none() is still enforced on the custom client.
+    let secret_hits = Arc::new(AtomicUsize::new(0));
+    let hits = Arc::clone(&secret_hits);
+    let app = axum::Router::new()
+        .route(
+            "/redir",
+            axum::routing::get(|| async { axum::response::Redirect::temporary("/secret") }),
+        )
+        .route(
+            "/secret",
+            axum::routing::get(move || {
+                let hits = Arc::clone(&hits);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    "secret"
+                }
+            }),
+        );
+    let (url, task) = http_server(app).await?;
+    let allow_policy = Arc::new(allow_loopback());
+    let custom_allow = allow_policy
+        .build_client(false, |b| b.redirect(reqwest::redirect::Policy::limited(5)))?;
+    let mut with_allow_hook = allow_loopback();
+    with_allow_hook.hook = Some(Arc::new(FixedClientHook(custom_allow)));
+    let http = TenantHttp::h1(Arc::new(with_allow_hook));
+    let resp = http
+        .send_for(None, http.client().get(format!("{url}/redir")))
+        .await?;
+    task.abort();
+    ensure!(
+        resp.status().is_redirection(),
+        "custom client must not follow 302: {}",
+        resp.status()
+    );
+    ensure!(
+        secret_hits.load(Ordering::SeqCst) == 0,
+        "redirect target was fetched"
+    );
+    Ok(())
+}
+
+/// **`EgressPolicy::build_tunnel_client` still enforces `--egress-require-https`.**
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn egress_hook_tunnel_client_enforces_scheme() -> Result<()> {
+    use cairn_server::egress::{EgressOverride, TenantClient, TenantEgressHook};
+
+    struct TunnelHook(TenantClient);
+    impl TenantEgressHook for TunnelHook {
+        fn resolve(
+            &self,
+            _tenant: Option<&cairn_store::TenantId>,
+            _url: &reqwest::Url,
+            _h2c: bool,
+        ) -> EgressOverride {
+            EgressOverride::Client(self.0.clone())
+        }
+    }
+
+    let mut policy = deny_private();
+    policy.require_https = true;
+    let proxy = reqwest::Proxy::all("http://127.0.0.1:9")?;
+    let tc = policy.build_tunnel_client(false, proxy, |b| {
+        b.redirect(reqwest::redirect::Policy::limited(5))
+    })?;
+    policy.hook = Some(Arc::new(TunnelHook(tc)));
+    let http = TenantHttp::h1(Arc::new(policy));
+    let err = http
+        .send_for(None, http.client().get("http://10.0.0.5:8080/discover"))
+        .await
+        .err()
+        .ok_or_else(|| anyhow!("http:// must be denied when require_https is true"))?;
+    ensure!(err.denied().is_some(), "expected egress_denied, got {err:?}");
+    Ok(())
+}
+
+/// **Core passes `Some(&tenant)` to `TenantEgressHook::resolve` on both `/discover` and
+/// `/invoke` requests.**
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn egress_hook_receives_real_tenant_on_discovery_and_invocation() -> Result<()> {
+    use cairn_server::egress::{EgressOverride, TenantEgressHook};
+
+    struct RecordingHook {
+        seen: Mutex<Vec<(Option<String>, String)>>,
+    }
+    impl TenantEgressHook for RecordingHook {
+        fn resolve(
+            &self,
+            tenant: Option<&cairn_store::TenantId>,
+            url: &reqwest::Url,
+            _h2c: bool,
+        ) -> EgressOverride {
+            self.seen.lock().unwrap().push((
+                tenant.map(|t| t.as_str().to_string()),
+                url.path().to_string(),
+            ));
+            EgressOverride::Default
+        }
+    }
+
+    let hook = Arc::new(RecordingHook {
+        seen: Mutex::new(Vec::new()),
+    });
+    let mut policy = allow_loopback();
+    policy.hook = Some(hook.clone());
+    let bucket = common::bucket();
+    let node = node_with(&bucket, policy).await?;
+    let sdk = FakeSdk::builder()
+        .service("Echo", "run", vec![Step::output("ok")])
+        .spawn()
+        .await?;
+
+    let r = common::within(Duration::from_secs(30), "tenant hook attribution", async {
+        let (code, body) = register(&node, &sdk.url).await?;
+        ensure!(code == 200, "register failed: {code} {body}");
+        let (code, body) = common::send(&node.url(), "Echo", "run", None, "\"hi\"").await?;
+        ensure!(code == 200 || code == 202, "send failed: {code} {body}");
+        let id = body["id"]
+            .as_str()
+            .ok_or_else(|| anyhow!("no id: {body}"))?
+            .to_string();
+        let t0 = std::time::Instant::now();
+        loop {
+            let (_, st) = common::invocation(&node.url(), &id).await?;
+            if st["status"] == "completed" {
+                break;
+            }
+            ensure!(t0.elapsed() < Duration::from_secs(15), "not completed: {st}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let recorded = hook.seen.lock().unwrap().clone();
+        ensure!(
+            recorded
+                .iter()
+                .any(|(t, p)| t.as_deref() == Some("default") && p.ends_with("/discover")),
+            "expected Some(\"default\") on /discover, got {recorded:?}"
+        );
+        ensure!(
+            recorded
+                .iter()
+                .any(|(t, p)| t.as_deref() == Some("default") && p.contains("/invoke/Echo/run")),
+            "expected Some(\"default\") on /invoke/Echo/run, got {recorded:?}"
+        );
+        Ok(())
+    })
+    .await;
+    node.shutdown().await;
+    r
+}
