@@ -19,6 +19,7 @@ describe("sidebar by capability", () => {
       "/deployments",
       "/query",
       "/schedules",
+      "/queues",
       "/audit",
     ]) {
       expect(got).toContain(to);
@@ -27,8 +28,8 @@ describe("sidebar by capability", () => {
     expect(got).not.toContain("/cluster");
   });
 
-  it("an `invoke` key only sees Schedules", () => {
-    expect(pages(["invoke"])).toEqual(["/schedules"]);
+  it("an `invoke` key only sees Schedules and Queues", () => {
+    expect(pages(["invoke"])).toEqual(["/schedules", "/queues"]);
   });
 
   it("`admin` sees the same as `view`; `cluster` adds Flow and Cluster", () => {

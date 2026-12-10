@@ -12,6 +12,7 @@ import {
   Database,
   Gauge,
   LayoutDashboard,
+  ListOrdered,
   type LucideIcon,
   Network,
   Rocket,
@@ -31,6 +32,7 @@ export type NavItem = {
     | "/workflows"
     | "/objects"
     | "/schedules"
+    | "/queues"
     | "/services"
     | "/deployments"
     | "/query"
@@ -94,6 +96,15 @@ export const NAV: NavItem[] = [
     need: ["read", "invoke"],
     icon: CalendarClock,
     keys: "g c",
+    group: m.nav_group_run,
+  },
+  {
+    to: "/queues",
+    label: m.nav_queues,
+    shortcut: m.shortcut_go_queues,
+    need: ["read", "invoke"],
+    icon: ListOrdered,
+    keys: "g n",
     group: m.nav_group_run,
   },
   {
