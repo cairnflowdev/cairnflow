@@ -224,6 +224,30 @@ const MATRIX: &[(&str, &str, Rule)] = &[
         "/scope/{scope}/schedules/{name}/trigger",
         Tenant(NF),
     ),
+    ("GET", "/queues", Tenant(OWN)),
+    ("GET", "/queues/{name}", Tenant(NF)),
+    ("PUT", "/queues/{name}", Tenant(NF)),
+    ("DELETE", "/queues/{name}", Tenant(NF)),
+    ("POST", "/queues/{name}/pause", Tenant(NF)),
+    ("POST", "/queues/{name}/resume", Tenant(NF)),
+    ("POST", "/queues/{name}/messages", Tenant(NF)),
+    ("POST", "/queues/{name}/advance", Tenant(NF)),
+    ("GET", "/scope/{scope}/queues", Tenant(OWN)),
+    ("GET", "/scope/{scope}/queues/{name}", Tenant(NF)),
+    ("PUT", "/scope/{scope}/queues/{name}", Tenant(NF)),
+    ("DELETE", "/scope/{scope}/queues/{name}", Tenant(NF)),
+    ("POST", "/scope/{scope}/queues/{name}/pause", Tenant(NF)),
+    ("POST", "/scope/{scope}/queues/{name}/resume", Tenant(NF)),
+    (
+        "POST",
+        "/scope/{scope}/queues/{name}/messages",
+        Tenant(NF),
+    ),
+    (
+        "POST",
+        "/scope/{scope}/queues/{name}/advance",
+        Tenant(NF),
+    ),
     ("GET", "/metering", Tenant(OWN)),
     ("GET", "/metering/hours", Tenant(OWN)),
     ("GET", "/ranges/windows", Cluster),
@@ -918,6 +942,18 @@ async fn build(
         ),
     )
     .await?;
+    b.json(
+        "PUT",
+        "/queues/nightly",
+        Some(
+            &json!({
+                "target": {"service": "Echo", "handler": "run"},
+                "paused": true,
+            })
+            .to_string(),
+        ),
+    )
+    .await?;
     // `alpha` has an invocation of its own (for `/invocations/{alpha's id}/
     // artifacts/{bravo's sha}`).
     a.invoke("/invoke/Echo/run", "\"x\"").await?;
@@ -987,6 +1023,18 @@ fn probes(
             ("PUT", p) if p.contains("/schedules/") => json!({
                 "everyMs": 3_600_000,
                 "target": {"service": "Hold", "handler": "run"}
+            })
+            .to_string(),
+            ("PUT", p) if p.contains("/queues/") => json!({
+                "target": {"service": "Hold", "handler": "run"}
+            })
+            .to_string(),
+            ("POST", p) if p.contains("/queues/") && p.ends_with("/messages") => json!({
+                "messages": [{"body": {"x": 1}}]
+            })
+            .to_string(),
+            ("POST", p) if p.contains("/queues/") && p.ends_with("/advance") => json!({
+                "pastChunk": 0
             })
             .to_string(),
             ("POST", p) if p.contains("/reject") => json!({ "message": "x" }).to_string(),

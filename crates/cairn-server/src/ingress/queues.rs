@@ -1,0 +1,1347 @@
+// Copyright (c) The Cairnflow Authors
+// SPDX-License-Identifier: BUSL-1.1
+//! Durable ingestion queue HTTP API (RFC 0001 §5.1, §6.1): `/queues/...` and
+//! `/scope/{scope}/queues/...`, plus internal `/internal/queues` and `/internal/queues/counts`.
+
+use {
+    super::*,
+    crate::queues::{PutQueue, QueueAnswer, QueueDeleteState, QueueOp, QueueView},
+    axum::http::HeaderMap,
+    base64::Engine as _,
+    cairn_engine::{
+        queue::{
+            enqueue_idempotency_hash, ChunkStorage, RateUnit, DEFAULT_MAX_BATCH_BYTES,
+            MAX_BATCH_SIZE,
+        },
+        AdvanceChunkOutcome, AppendChunkOutcome, AppendChunkRequest,
+    },
+    cairn_store::queue_chunk::{
+        encode_chunk, ChunkItem, QueueChunkRef, INLINE_THRESHOLD_BYTES, INLINE_THRESHOLD_ITEMS,
+        MAX_CHUNK_ITEMS, MAX_HEADER_KEY_BYTES, MAX_HEADER_VALUE_BYTES, MAX_ITEM_HEADERS,
+        MAX_OBJECT_KEY_BYTES,
+    },
+    std::{
+        collections::BTreeMap,
+        sync::{Arc, Mutex},
+    },
+};
+
+/// Index rows per listing/counting chunk (releases engine between chunks).
+const PAGE: usize = 256;
+/// Cap on queues of the asking tenant per range in one listing.
+const LIST_LIMIT: usize = 1_000;
+/// Cap on index chunks per range per `GET /queues` request (matching `schedules`).
+const LIST_PAGES_PER_RANGE: usize = 8;
+/// Read units charged to the asking tenant's bucket before each chunk.
+const PAGE_READ_UNITS: u64 = 2 * PAGE as u64;
+/// Default `Retry-After` (ms) on `429 queue_overloaded`.
+const OVERLOADED_RETRY_MS: u32 = 1_000;
+
+/// Non-blocking node-wide + per-tenant byte cap on in-flight `POST .../messages` requests.
+#[derive(Debug)]
+pub(crate) struct InflightBytes {
+    node_cap: u64,
+    tenant_cap: u64,
+    state: Mutex<InflightState>,
+}
+
+#[derive(Debug, Default)]
+struct InflightState {
+    node: u64,
+    by_tenant: BTreeMap<cairn_store::TenantId, u64>,
+}
+
+/// RAII reservation released automatically on return or cancellation.
+struct InflightGuard {
+    pool: Arc<InflightBytes>,
+    tenant: cairn_store::TenantId,
+    bytes: u64,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut s) = self.pool.state.lock() {
+            s.node = s.node.saturating_sub(self.bytes);
+            if let Some(cur) = s.by_tenant.get_mut(&self.tenant) {
+                *cur = cur.saturating_sub(self.bytes);
+                if *cur == 0 {
+                    s.by_tenant.remove(&self.tenant);
+                }
+            }
+        }
+        crate::metrics::queues::inflight_bytes_add(-(self.bytes as i64));
+    }
+}
+
+impl InflightBytes {
+    pub(crate) fn new(node_cap: u64, tenant_cap: u64) -> Self {
+        Self {
+            node_cap,
+            tenant_cap,
+            state: Mutex::new(InflightState::default()),
+        }
+    }
+
+    fn try_acquire(
+        self: &Arc<Self>,
+        tenant: &cairn_store::TenantId,
+        bytes: u64,
+    ) -> Option<InflightGuard> {
+        let bytes = bytes.max(1);
+        let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if self.node_cap > 0 && s.node.saturating_add(bytes) > self.node_cap {
+            return None;
+        }
+        let cur_t = s.by_tenant.get(tenant).copied().unwrap_or(0);
+        if self.tenant_cap > 0 && cur_t.saturating_add(bytes) > self.tenant_cap {
+            return None;
+        }
+        s.node = s.node.saturating_add(bytes);
+        *s.by_tenant.entry(tenant.clone()).or_insert(0) = cur_t.saturating_add(bytes);
+        drop(s);
+        crate::metrics::queues::inflight_bytes_add(bytes as i64);
+        Some(InflightGuard {
+            pool: Arc::clone(self),
+            tenant: tenant.clone(),
+            bytes,
+        })
+    }
+}
+
+fn bad(message: impl Into<String>) -> ApiError {
+    ApiError(StatusCode::BAD_REQUEST, message.into())
+}
+
+fn not_found(name: &str) -> ApiError {
+    ApiError(StatusCode::NOT_FOUND, format!("no queue {name:?}"))
+}
+
+fn scoped(raw: Option<String>) -> ApiResult<Option<Scope>> {
+    raw.map(|s| super::invoke::parse_scope(&s)).transpose()
+}
+
+/// Queue name: 1–128 characters `[A-Za-z0-9._-]`.
+fn check_name(name: &str) -> ApiResult<()> {
+    let ok = (1..=128).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if ok {
+        Ok(())
+    } else {
+        Err(bad("queue name must be 1–128 characters [A-Za-z0-9._-]"))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct QueueTargetBody {
+    service: String,
+    handler: String,
+    #[serde(alias = "defaultKey", alias = "default_key")]
+    key: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PutQueueBody {
+    target: QueueTargetBody,
+    #[serde(alias = "limit_key")]
+    limit_key: Option<String>,
+    #[serde(default, alias = "rate_per_sec")]
+    rate_per_sec: u32,
+    burst: Option<u32>,
+    #[serde(alias = "rate_unit")]
+    rate_unit: Option<String>,
+    #[serde(alias = "batch_size")]
+    batch_size: Option<u32>,
+    #[serde(default, alias = "batch_window_ms")]
+    batch_window_ms: u64,
+    #[serde(default, alias = "max_in_flight")]
+    max_in_flight: u32,
+    #[serde(default, alias = "max_backlog_bytes")]
+    max_backlog_bytes: u64,
+    #[serde(default)]
+    paused: bool,
+}
+
+fn parse_put_body(
+    tenant: &cairn_store::TenantId,
+    scope: Option<Scope>,
+    name: String,
+    body: &[u8],
+) -> ApiResult<PutQueue> {
+    let b: PutQueueBody =
+        serde_json::from_slice(body).map_err(|e| bad(format!("invalid queue body: {e}")))?;
+    if b.target.service.is_empty() || b.target.handler.is_empty() {
+        return Err(bad("target.service and target.handler must be non-empty"));
+    }
+    let default_key = b.target.key.unwrap_or_default();
+    if default_key.len() > MAX_OBJECT_KEY_BYTES {
+        return Err(bad(format!(
+            "target.key is at most {MAX_OBJECT_KEY_BYTES} bytes, got {}",
+            default_key.len()
+        )));
+    }
+    if let Some(k) = &b.limit_key {
+        LimitKey::parse(k).map_err(|e: IdentError| bad(e.to_string()))?;
+    }
+    let rate_unit = match b.rate_unit.as_deref() {
+        None => RateUnit::Invocations,
+        Some(s) => RateUnit::parse(s).ok_or_else(|| {
+            bad(format!(
+                "rateUnit {s:?} is invalid; choose \"invocations\" or \"messages\""
+            ))
+        })?,
+    };
+    let batch_size = b.batch_size.unwrap_or(1);
+    if batch_size == 0 || batch_size > MAX_BATCH_SIZE {
+        return Err(bad(format!(
+            "batchSize must be between 1 and {MAX_BATCH_SIZE}"
+        )));
+    }
+    if b.max_in_flight > 0 && scope.is_none() {
+        return Err(bad(
+            "maxInFlight requires a scoped queue (/scope/{scope}/queues/{name})",
+        ));
+    }
+    let burst = match b.burst {
+        Some(0) if b.rate_per_sec > 0 => {
+            return Err(bad("burst must be at least 1 when ratePerSec > 0"))
+        }
+        Some(v) => v.max(1),
+        None => b.rate_per_sec.max(1),
+    };
+    Ok(PutQueue {
+        tenant: tenant.clone(),
+        scope,
+        name,
+        service: b.target.service,
+        handler: b.target.handler,
+        default_key,
+        limit_key: b.limit_key,
+        rate_per_sec: b.rate_per_sec,
+        burst,
+        rate_unit,
+        batch_size,
+        batch_window_ms: b.batch_window_ms,
+        max_in_flight: b.max_in_flight,
+        max_backlog_bytes: b.max_backlog_bytes,
+        paused: b.paused,
+    })
+}
+
+fn render(v: &QueueView) -> serde_json::Value {
+    let r = &v.row;
+    let h = &v.head;
+    let mut target = serde_json::json!({ "service": r.service, "handler": r.handler });
+    if !r.default_key.is_empty() {
+        target["key"] = r.default_key.clone().into();
+    }
+    let mut out = serde_json::json!({
+        "name": r.name,
+        "id": hex(&v.id),
+        "target": target,
+        "ratePerSec": r.rate_per_sec,
+        "burst": r.burst,
+        "rateUnit": r.rate_unit.as_str(),
+        "batchSize": r.batch_size,
+        "batchWindowMs": r.batch_window_ms,
+        "maxInFlight": r.max_in_flight,
+        "maxBacklogBytes": r.max_backlog_bytes,
+        "paused": r.paused,
+        "deleting": r.deleting,
+        "tailSeq": h.tail_seq,
+        "cursorSeq": h.cursor_seq,
+        "backlog": h.backlog(),
+        "inFlight": h.in_flight,
+        "backlogBytes": h.backlog_bytes,
+        "chunkCount": h.chunk_count,
+        "createdAt": r.created_ms,
+        "updatedAt": r.updated_ms,
+    });
+    if let Some(s) = &r.scope {
+        out["scope"] = s.clone().into();
+    }
+    if let Some(k) = &r.limit_key {
+        out["limitKey"] = k.clone().into();
+    }
+    if let Some(err) = &r.last_error {
+        out["lastError"] = err.clone().into();
+    }
+    out
+}
+
+async fn ask(
+    st: &AppState,
+    tenant: &cairn_store::TenantId,
+    scope: Option<&Scope>,
+    name: &str,
+    op: QueueOp,
+    note: Option<crate::audit::AuditNote>,
+) -> ApiResult<QueueAnswer> {
+    let pk = cairn_store::partition_key_for_queue(tenant, scope, name);
+    let (_, r) = st
+        .router
+        .ask_range(pk, |e| {
+            let (op, note) = (op.clone(), note.clone());
+            async move { e.audited(note).queue(op).await }
+        })
+        .await
+        .ok_or_else(range_settling)?;
+    let answer = r.map_err(|e| ApiError::from_actor_keyed(e, StatusCode::BAD_GATEWAY, st, pk))?;
+    if let QueueAnswer::Refused {
+        status,
+        code,
+        message,
+    } = answer
+    {
+        let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST);
+        return Err(match code {
+            Some(crate::queues::QUEUES_DISABLED) => {
+                ApiError::coded(status, Code::QueuesDisabled, message)
+            }
+            Some(crate::queues::QUEUE_DELETING) => {
+                ApiError::coded(status, Code::QueueDeleting, message)
+            }
+            _ => ApiError(status, message),
+        });
+    }
+    Ok(answer)
+}
+
+fn unexpected(a: QueueAnswer) -> ApiError {
+    ApiError(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        format!("unexpected queue reply: {a:?}"),
+    )
+}
+
+fn fresh_chunk_gen() -> u64 {
+    loop {
+        let mut b = [0u8; 8];
+        cairn_store::entropy::fill(&mut b);
+        let g = u64::from_be_bytes(b);
+        if g != 0 {
+            return g;
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────── PUT / GET / DELETE / pause / resume
+
+async fn put_inner(
+    st: AppState,
+    tenant: cairn_store::TenantId,
+    scope: Option<Scope>,
+    name: String,
+    body: Bytes,
+    note: Option<crate::audit::AuditNote>,
+) -> ApiResult<Json<serde_json::Value>> {
+    check_name(&name)?;
+    let def = parse_put_body(&tenant, scope.clone(), name.clone(), &body)?;
+    // Enforce soft tenant `max-queues=` only when creating a new queue (updates to existing
+    // queues remain allowed even at the cap).
+    if let Some(cap) = st
+        .tenant_settings
+        .as_ref()
+        .and_then(|t| t.limits_of(&tenant).max_queues)
+    {
+        let id = cairn_store::queue_id(&tenant, scope.as_ref(), &name);
+        let existing = matches!(
+            ask(&st, &tenant, scope.as_ref(), &name, QueueOp::Get(id), None).await?,
+            QueueAnswer::View(Some(_))
+        );
+        if !existing && st.queues_in_use(&tenant) >= u64::from(cap) {
+            return Err(ApiError::coded(
+                StatusCode::CONFLICT,
+                Code::QueuesLimit,
+                format!("tenant already has {cap} queues (max-queues limit)"),
+            ));
+        }
+    }
+    match ask(
+        &st,
+        &tenant,
+        scope.as_ref(),
+        &name,
+        QueueOp::Put(Box::new(def)),
+        note,
+    )
+    .await?
+    {
+        QueueAnswer::Put { view, created, .. } => {
+            if created {
+                st.note_queue_delta(&tenant, 1, 0);
+            }
+            Ok(Json(render(&view)))
+        }
+        other => Err(unexpected(other)),
+    }
+}
+
+pub(super) async fn put_queue(
+    State(st): State<AppState>,
+    axum::Extension(who): axum::Extension<crate::auth::Identity>,
+    audit: Option<axum::Extension<crate::audit::AuditNote>>,
+    Path(name): Path<String>,
+    body: Bytes,
+) -> ApiResult<Json<serde_json::Value>> {
+    put_inner(st, who.tenant, None, name, body, audit.map(|a| a.0)).await
+}
+
+pub(super) async fn scoped_put_queue(
+    State(st): State<AppState>,
+    axum::Extension(who): axum::Extension<crate::auth::Identity>,
+    audit: Option<axum::Extension<crate::audit::AuditNote>>,
+    Path((scope, name)): Path<(String, String)>,
+    body: Bytes,
+) -> ApiResult<Json<serde_json::Value>> {
+    put_inner(
+        st,
+        who.tenant,
+        scoped(Some(scope))?,
+        name,
+        body,
+        audit.map(|a| a.0),
+    )
+    .await
+}
+
+async fn get_inner(
+    st: AppState,
+    tenant: cairn_store::TenantId,
+    scope: Option<Scope>,
+    name: String,
+) -> ApiResult<Json<serde_json::Value>> {
+    check_name(&name)?;
+    let id = cairn_store::queue_id(&tenant, scope.as_ref(), &name);
+    match ask(&st, &tenant, scope.as_ref(), &name, QueueOp::Get(id), None).await? {
+        QueueAnswer::View(Some(v)) => Ok(Json(render(&v))),
+        QueueAnswer::View(None) => Err(not_found(&name)),
+        other => Err(unexpected(other)),
+    }
+}
+
+pub(super) async fn get_queue(
+    State(st): State<AppState>,
+    axum::Extension(who): axum::Extension<crate::auth::Identity>,
+    Path(name): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    get_inner(st, who.tenant, None, name).await
+}
+
+pub(super) async fn scoped_get_queue(
+    State(st): State<AppState>,
+    axum::Extension(who): axum::Extension<crate::auth::Identity>,
+    Path((scope, name)): Path<(String, String)>,
+) -> ApiResult<Json<serde_json::Value>> {
+    get_inner(st, who.tenant, scoped(Some(scope))?, name).await
+}
+
+async fn delete_inner(
+    st: AppState,
+    tenant: cairn_store::TenantId,
+    scope: Option<Scope>,
+    name: String,
+    note: Option<crate::audit::AuditNote>,
+) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
+    check_name(&name)?;
+    let id = cairn_store::queue_id(&tenant, scope.as_ref(), &name);
+    match ask(&st, &tenant, scope.as_ref(), &name, QueueOp::Delete(id), note).await? {
+        QueueAnswer::Deleted(QueueDeleteState::NotFound) => Err(not_found(&name)),
+        QueueAnswer::Deleted(QueueDeleteState::Finished) => {
+            st.note_queue_delta(&tenant, -1, 0);
+            Ok((
+                StatusCode::OK,
+                Json(serde_json::json!({ "deleted": true, "deleting": false })),
+            ))
+        }
+        QueueAnswer::Deleted(QueueDeleteState::Pending) => {
+            st.note_queue_delta(&tenant, -1, 0);
+            Ok((
+                StatusCode::ACCEPTED,
+                Json(serde_json::json!({ "deleted": false, "deleting": true })),
+            ))
+        }
+        other => Err(unexpected(other)),
+    }
+}
+
+pub(super) async fn delete_queue(
+    State(st): State<AppState>,
+    axum::Extension(who): axum::Extension<crate::auth::Identity>,
+    audit: Option<axum::Extension<crate::audit::AuditNote>>,
+    Path(name): Path<String>,
+) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
+    delete_inner(st, who.tenant, None, name, audit.map(|a| a.0)).await
+}
+
+pub(super) async fn scoped_delete_queue(
+    State(st): State<AppState>,
+    axum::Extension(who): axum::Extension<crate::auth::Identity>,
+    audit: Option<axum::Extension<crate::audit::AuditNote>>,
+    Path((scope, name)): Path<(String, String)>,
+) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
+    delete_inner(
+        st,
+        who.tenant,
+        scoped(Some(scope))?,
+        name,
+        audit.map(|a| a.0),
+    )
+    .await
+}
+
+async fn toggle_inner(
+    st: AppState,
+    tenant: cairn_store::TenantId,
+    scope: Option<Scope>,
+    name: String,
+    pause: bool,
+    note: Option<crate::audit::AuditNote>,
+) -> ApiResult<Json<serde_json::Value>> {
+    check_name(&name)?;
+    let id = cairn_store::queue_id(&tenant, scope.as_ref(), &name);
+    let op = if pause {
+        QueueOp::Pause(id)
+    } else {
+        QueueOp::Resume(id)
+    };
+    match ask(&st, &tenant, scope.as_ref(), &name, op, note).await? {
+        QueueAnswer::View(Some(v)) => Ok(Json(render(&v))),
+        QueueAnswer::View(None) => Err(not_found(&name)),
+        other => Err(unexpected(other)),
+    }
+}
+
+pub(super) async fn pause_queue(
+    State(st): State<AppState>,
+    axum::Extension(who): axum::Extension<crate::auth::Identity>,
+    audit: Option<axum::Extension<crate::audit::AuditNote>>,
+    Path(name): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    toggle_inner(st, who.tenant, None, name, true, audit.map(|a| a.0)).await
+}
+
+pub(super) async fn scoped_pause_queue(
+    State(st): State<AppState>,
+    axum::Extension(who): axum::Extension<crate::auth::Identity>,
+    audit: Option<axum::Extension<crate::audit::AuditNote>>,
+    Path((scope, name)): Path<(String, String)>,
+) -> ApiResult<Json<serde_json::Value>> {
+    toggle_inner(
+        st,
+        who.tenant,
+        scoped(Some(scope))?,
+        name,
+        true,
+        audit.map(|a| a.0),
+    )
+    .await
+}
+
+pub(super) async fn resume_queue(
+    State(st): State<AppState>,
+    axum::Extension(who): axum::Extension<crate::auth::Identity>,
+    audit: Option<axum::Extension<crate::audit::AuditNote>>,
+    Path(name): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    toggle_inner(st, who.tenant, None, name, false, audit.map(|a| a.0)).await
+}
+
+pub(super) async fn scoped_resume_queue(
+    State(st): State<AppState>,
+    axum::Extension(who): axum::Extension<crate::auth::Identity>,
+    audit: Option<axum::Extension<crate::audit::AuditNote>>,
+    Path((scope, name)): Path<(String, String)>,
+) -> ApiResult<Json<serde_json::Value>> {
+    toggle_inner(
+        st,
+        who.tenant,
+        scoped(Some(scope))?,
+        name,
+        false,
+        audit.map(|a| a.0),
+    )
+    .await
+}
+
+// ─────────────────────────────────────────────────────────── POST .../advance
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AdvanceBody {
+    #[serde(alias = "past_chunk")]
+    past_chunk: u64,
+    #[serde(default)]
+    apply: bool,
+}
+
+async fn advance_inner(
+    st: AppState,
+    tenant: cairn_store::TenantId,
+    scope: Option<Scope>,
+    name: String,
+    body: Bytes,
+    note: Option<crate::audit::AuditNote>,
+) -> ApiResult<Json<serde_json::Value>> {
+    check_name(&name)?;
+    let req: AdvanceBody =
+        serde_json::from_slice(&body).map_err(|e| bad(format!("invalid advance body: {e}")))?;
+    let id = cairn_store::queue_id(&tenant, scope.as_ref(), &name);
+    let audit = req.apply.then_some(note).flatten();
+    match ask(
+        &st,
+        &tenant,
+        scope.as_ref(),
+        &name,
+        QueueOp::Advance {
+            id,
+            start_seq: req.past_chunk,
+            apply: req.apply,
+        },
+        audit,
+    )
+    .await?
+    {
+        QueueAnswer::Advanced(AdvanceChunkOutcome::NotFound) => Err(not_found(&name)),
+        QueueAnswer::Advanced(AdvanceChunkOutcome::Deleting) => Err(ApiError::coded(
+            StatusCode::CONFLICT,
+            Code::QueueDeleting,
+            "queue is currently being deleted".into(),
+        )),
+        QueueAnswer::Advanced(AdvanceChunkOutcome::ChunkNotFound) => Err(ApiError(
+            StatusCode::NOT_FOUND,
+            format!("no active chunk at start_seq {}", req.past_chunk),
+        )),
+        QueueAnswer::Advanced(AdvanceChunkOutcome::ChunkMismatch { cursor_chunk_start }) => {
+            Err(ApiError(
+                StatusCode::CONFLICT,
+                format!(
+                    "chunk start_seq {} does not match cursor_chunk_start {:?}",
+                    req.past_chunk, cursor_chunk_start
+                ),
+            ))
+        }
+        QueueAnswer::Advanced(AdvanceChunkOutcome::Planned {
+            applied,
+            start_seq,
+            end_seq,
+            count,
+            next_cursor_chunk_start,
+        }) => Ok(Json(serde_json::json!({
+            "applied": applied,
+            "startSeq": start_seq,
+            "endSeq": end_seq,
+            "count": count,
+            "nextCursorChunkStart": next_cursor_chunk_start,
+        }))),
+        other => Err(unexpected(other)),
+    }
+}
+
+pub(super) async fn advance_queue(
+    State(st): State<AppState>,
+    axum::Extension(who): axum::Extension<crate::auth::Identity>,
+    audit: Option<axum::Extension<crate::audit::AuditNote>>,
+    Path(name): Path<String>,
+    body: Bytes,
+) -> ApiResult<Json<serde_json::Value>> {
+    advance_inner(st, who.tenant, None, name, body, audit.map(|a| a.0)).await
+}
+
+pub(super) async fn scoped_advance_queue(
+    State(st): State<AppState>,
+    axum::Extension(who): axum::Extension<crate::auth::Identity>,
+    audit: Option<axum::Extension<crate::audit::AuditNote>>,
+    Path((scope, name)): Path<(String, String)>,
+    body: Bytes,
+) -> ApiResult<Json<serde_json::Value>> {
+    advance_inner(
+        st,
+        who.tenant,
+        scoped(Some(scope))?,
+        name,
+        body,
+        audit.map(|a| a.0),
+    )
+    .await
+}
+
+// ─────────────────────────────────────────────────────────── POST .../messages
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct EnqueueItemBody {
+    key: Option<String>,
+    headers: Option<BTreeMap<String, String>>,
+    body: Option<serde_json::Value>,
+    #[serde(alias = "body_base64")]
+    body_base64: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct EnqueueBody {
+    #[serde(alias = "idempotency_key")]
+    idempotency_key: Option<String>,
+    #[serde(alias = "match_seq")]
+    match_seq: Option<u64>,
+    messages: Vec<EnqueueItemBody>,
+}
+
+async fn enqueue_inner(
+    st: AppState,
+    tenant: cairn_store::TenantId,
+    scope: Option<Scope>,
+    name: String,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<Json<serde_json::Value>> {
+    check_name(&name)?;
+
+    // 1. Check tenant max-queue-batch-bytes before decoding.
+    let limits = st
+        .tenant_settings
+        .as_ref()
+        .map(|t| t.limits_of(&tenant))
+        .unwrap_or_default();
+    let max_batch_bytes = limits
+        .max_queue_batch_bytes
+        .unwrap_or(DEFAULT_MAX_BATCH_BYTES);
+    if (body.len() as u64) > max_batch_bytes {
+        return Err(ApiError::coded(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Code::PayloadTooLarge,
+            format!(
+                "enqueue body {} bytes exceeds max-queue-batch-bytes ({max_batch_bytes} bytes)",
+                body.len()
+            ),
+        ));
+    }
+
+    // 2. Leader check FIRST (before any S3 PUT or byte reservation): if this node does not
+    //    lead `queue_pk`, `ask` returns `503 NotLeaderAt` with zero S3 upload so `forward.rs`
+    //    relays the raw request verbatim to the leader.
+    let id = cairn_store::queue_id(&tenant, scope.as_ref(), &name);
+    let view = match ask(&st, &tenant, scope.as_ref(), &name, QueueOp::Get(id), None).await? {
+        QueueAnswer::View(Some(v)) => v,
+        QueueAnswer::View(None) => return Err(not_found(&name)),
+        other => return Err(unexpected(other)),
+    };
+    if view.row.deleting {
+        return Err(ApiError::coded(
+            StatusCode::CONFLICT,
+            Code::QueueDeleting,
+            "queue is currently being deleted".into(),
+        ));
+    }
+
+    // 3. Ingress in-flight bytes backpressure (node-wide + per-tenant RAII guard).
+    let _inflight = st
+        .queue_inflight
+        .try_acquire(&tenant, body.len() as u64)
+        .ok_or_else(|| {
+            ApiError::coded(
+                StatusCode::TOO_MANY_REQUESTS,
+                Code::QueueOverloaded,
+                "queue enqueue buffer saturated — retry shortly".into(),
+            )
+            .retry_after_ms(OVERLOADED_RETRY_MS)
+        })?;
+
+    // 4. Tenant state pre-check (`limited` ⇒ 429, `suspended`/`deleting`/`purged` ⇒ 403).
+    if let Some(ts) = st.tenant_settings.as_ref() {
+        let state = ts.limits().snapshot().of(&tenant).state;
+        if state.refuses_new_work() {
+            return Err(tenant_refused(cairn_engine::TenantRefusal::State(state)));
+        }
+    }
+
+    // 5. Parse & synchronously validate all items (§4.2).
+    let req: EnqueueBody =
+        serde_json::from_slice(&body).map_err(|e| bad(format!("invalid enqueue body: {e}")))?;
+    let header_idem = headers
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let idem_key = match (header_idem, req.idempotency_key) {
+        (Some(h), Some(b)) if h != b => {
+            return Err(bad(
+                "Idempotency-Key header and body idempotencyKey do not match",
+            ));
+        }
+        (Some(h), _) => Some(h),
+        (None, Some(b)) if !b.is_empty() => Some(b),
+        _ => None,
+    };
+    if req.messages.is_empty() {
+        return Err(bad("messages must contain at least 1 item"));
+    }
+    if req.messages.len() > MAX_CHUNK_ITEMS as usize {
+        return Err(bad(format!(
+            "messages contains {} items (maximum {MAX_CHUNK_ITEMS} per request)",
+            req.messages.len()
+        )));
+    }
+
+    let snap = st.router.registry.snapshot();
+    let dep = snap.current(tenant.as_str(), &view.row.service);
+    let needs_key = dep.as_ref().is_some_and(|d| {
+        d.service(&view.row.service).is_some_and(|s| {
+            matches!(
+                s.ty,
+                crate::discovery::ServiceType::VirtualObject
+                    | crate::discovery::ServiceType::Workflow
+            )
+        })
+    });
+    let max_fire_bytes = crate::turn::queue::max_fire_bytes_for(limits.max_payload);
+    let now_ms = cairn_store::entropy::now_ms();
+
+    let mut items: Vec<ChunkItem> = Vec::with_capacity(req.messages.len());
+    let mut raw_bytes: u64 = 0;
+
+    for (idx, m) in req.messages.into_iter().enumerate() {
+        let key = m.key.unwrap_or_default();
+        if key.len() > MAX_OBJECT_KEY_BYTES {
+            return Err(bad(format!(
+                "messages[{idx}].key is {} bytes (maximum {MAX_OBJECT_KEY_BYTES})",
+                key.len()
+            )));
+        }
+        if needs_key && key.is_empty() && view.row.default_key.is_empty() {
+            return Err(bad(format!(
+                "messages[{idx}].key is required for VirtualObject/Workflow target without defaultKey"
+            )));
+        }
+        let mut hdrs = Vec::new();
+        if let Some(map) = m.headers {
+            if map.len() > MAX_ITEM_HEADERS {
+                return Err(bad(format!(
+                    "messages[{idx}].headers has {} entries (maximum {MAX_ITEM_HEADERS})",
+                    map.len()
+                )));
+            }
+            for (k, v) in map {
+                if k.is_empty() || k.len() > MAX_HEADER_KEY_BYTES {
+                    return Err(bad(format!(
+                        "messages[{idx}] header key must be 1..={MAX_HEADER_KEY_BYTES} bytes"
+                    )));
+                }
+                if k.to_ascii_lowercase().starts_with("cairnflow-") {
+                    return Err(bad(format!(
+                        "messages[{idx}] header {k:?} uses reserved prefix \"cairnflow-\""
+                    )));
+                }
+                if v.len() > MAX_HEADER_VALUE_BYTES {
+                    return Err(bad(format!(
+                        "messages[{idx}] header {k:?} value exceeds {MAX_HEADER_VALUE_BYTES} bytes"
+                    )));
+                }
+                hdrs.push((k, v));
+            }
+        }
+        let (is_json, payload) = match (m.body, m.body_base64) {
+            (Some(_), Some(_)) => {
+                return Err(bad(format!(
+                    "messages[{idx}] cannot set both body and bodyBase64"
+                )));
+            }
+            (Some(v), None) => {
+                let bytes = serde_json::to_vec(&v)
+                    .map_err(|e| bad(format!("messages[{idx}].body JSON error: {e}")))?;
+                (true, Bytes::from(bytes))
+            }
+            (None, Some(b64)) => {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(b64.as_bytes())
+                    .map_err(|e| bad(format!("messages[{idx}].bodyBase64 invalid base64: {e}")))?;
+                (false, Bytes::from(bytes))
+            }
+            (None, None) => (true, Bytes::from_static(b"null")),
+        };
+        let item = ChunkItem {
+            enqueued_ms: now_ms,
+            is_json,
+            object_key: key,
+            headers: hdrs,
+            payload,
+        };
+        let rendered =
+            crate::turn::queue::rendered_single_item_bytes(&view.row.name, view.row.batch_size, &item);
+        if rendered > max_fire_bytes {
+            return Err(ApiError::coded(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Code::PayloadTooLarge,
+                format!(
+                    "messages[{idx}] rendered payload ({rendered} bytes) exceeds max fire payload ({max_fire_bytes} bytes)"
+                ),
+            ));
+        }
+        raw_bytes = raw_bytes.saturating_add(item.payload.len() as u64);
+        items.push(item);
+    }
+
+    // 6. Soft tenant-wide `max-queue-bytes=` & rough per-queue `max_backlog_bytes` pre-check.
+    if let Some(cap) = limits.max_queue_bytes {
+        if st.queue_bytes_in_use(&tenant).saturating_add(raw_bytes) > cap {
+            return Err(ApiError::coded(
+                StatusCode::TOO_MANY_REQUESTS,
+                Code::QueueBytesLimit,
+                format!("tenant queue backlog bytes would exceed max-queue-bytes ({cap} bytes)"),
+            ));
+        }
+    }
+    if view.row.max_backlog_bytes > 0
+        && view.head.backlog_bytes.saturating_add(raw_bytes) > view.row.max_backlog_bytes
+    {
+        return Err(ApiError::coded(
+            StatusCode::TOO_MANY_REQUESTS,
+            Code::QueueBytesLimit,
+            format!(
+                "queue backlog bytes would exceed maxBacklogBytes ({} bytes)",
+                view.row.max_backlog_bytes
+            ),
+        ));
+    }
+
+    // 7. Idempotency pre-check before S3 upload (avoids orphan chunk PUT on retries).
+    let idem_hash = idem_key.as_deref().map(enqueue_idempotency_hash);
+    if let Some(hash) = idem_hash {
+        if let QueueAnswer::Idempotency(Some(hit)) = ask(
+            &st,
+            &tenant,
+            scope.as_ref(),
+            &name,
+            QueueOp::CheckIdempotency {
+                id,
+                epoch: view.row.queue_epoch,
+                key_hash: hash,
+            },
+            None,
+        )
+        .await?
+        {
+            return Ok(Json(serde_json::json!({
+                "startSeq": hit.start_seq,
+                "endSeq": hit.end_seq,
+                "tailSeq": view.head.tail_seq,
+                "deduplicated": true,
+            })));
+        }
+    }
+
+    let count = items.len() as u32;
+    let use_inline = (raw_bytes as usize) <= INLINE_THRESHOLD_BYTES
+        && items.len() < INLINE_THRESHOLD_ITEMS;
+    let pk = cairn_store::partition_key_of(&id);
+    let mut expected_epoch = view.row.queue_epoch;
+
+    // Retry at most once on `UploadStale` or `EpochMismatch`.
+    for attempt in 0..2 {
+        let upload_started_ms = cairn_store::entropy::now_ms();
+        let storage = if use_inline {
+            let encoded = encode_chunk(&items, false)
+                .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))?;
+            ChunkStorage::Inline(encoded)
+        } else {
+            let store = st.queue_chunk_store().ok_or_else(|| {
+                ApiError(
+                    StatusCode::NOT_IMPLEMENTED,
+                    "this node has no object store configured for queue chunks".into(),
+                )
+            })?;
+            let encoded = encode_chunk(&items, true)
+                .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))?;
+            let stored_bytes = encoded.len() as u64;
+            let sha = cairn_store::artifact::sha256(&encoded);
+            let chunk_gen = fresh_chunk_gen();
+            let chunk_ref = QueueChunkRef {
+                tenant: tenant.as_str().to_string(),
+                pk,
+                queue_id: id,
+                epoch: expected_epoch,
+                chunk_gen,
+            };
+            store.put(&chunk_ref, encoded).await.map_err(store_error)?;
+            cairn_store::failpoint!("queue::enqueue::after_put", |m| Err(ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                m.unwrap_or_else(|| "failpoint: queue::enqueue::after_put".to_string()),
+            )));
+            ChunkStorage::Segment {
+                chunk_gen,
+                stored_bytes,
+                sha256: sha,
+            }
+        };
+
+        let commit_req = AppendChunkRequest {
+            expected_epoch,
+            count,
+            raw_bytes,
+            storage,
+            upload_started_ms,
+            idempotency_hash: idem_hash,
+            idempotency_ttl_ms: None,
+            match_seq: req.match_seq,
+        };
+        match ask(
+            &st,
+            &tenant,
+            scope.as_ref(),
+            &name,
+            QueueOp::AppendChunk {
+                id,
+                req: Box::new(commit_req),
+            },
+            None,
+        )
+        .await?
+        {
+            QueueAnswer::Appended(AppendChunkOutcome::Committed {
+                start_seq,
+                end_seq,
+                tail_seq,
+            }) => {
+                st.note_queue_delta(&tenant, 0, raw_bytes as i64);
+                crate::metrics::queues::enqueued(u64::from(count), raw_bytes);
+                return Ok(Json(serde_json::json!({
+                    "startSeq": start_seq,
+                    "endSeq": end_seq,
+                    "tailSeq": tail_seq,
+                    "deduplicated": false,
+                })));
+            }
+            QueueAnswer::Appended(AppendChunkOutcome::Duplicate {
+                start_seq,
+                end_seq,
+                tail_seq,
+            }) => {
+                return Ok(Json(serde_json::json!({
+                    "startSeq": start_seq,
+                    "endSeq": end_seq,
+                    "tailSeq": tail_seq,
+                    "deduplicated": true,
+                })));
+            }
+            QueueAnswer::Appended(AppendChunkOutcome::Disabled) => {
+                return Err(ApiError::coded(
+                    StatusCode::CONFLICT,
+                    Code::QueuesDisabled,
+                    "gate queues/table is not enabled — `cairn-ctl cluster enable-queues`".into(),
+                ));
+            }
+            QueueAnswer::Appended(AppendChunkOutcome::NotFound) => return Err(not_found(&name)),
+            QueueAnswer::Appended(AppendChunkOutcome::Deleting) => {
+                return Err(ApiError::coded(
+                    StatusCode::CONFLICT,
+                    Code::QueueDeleting,
+                    "queue is currently being deleted".into(),
+                ));
+            }
+            QueueAnswer::Appended(AppendChunkOutcome::TenantRefused(state)) => {
+                return Err(tenant_refused(cairn_engine::TenantRefusal::State(state)));
+            }
+            QueueAnswer::Appended(AppendChunkOutcome::SeqMismatch { expected, actual }) => {
+                return Err(ApiError::coded(
+                    StatusCode::CONFLICT,
+                    Code::SeqMismatch,
+                    format!("matchSeq mismatch: expected {expected}, actual tailSeq {actual}"),
+                ));
+            }
+            QueueAnswer::Appended(AppendChunkOutcome::BacklogBytesLimit { limit }) => {
+                return Err(ApiError::coded(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Code::QueueBytesLimit,
+                    format!("queue backlog bytes would exceed maxBacklogBytes ({limit} bytes)"),
+                ));
+            }
+            QueueAnswer::Appended(AppendChunkOutcome::EpochMismatch { actual_epoch })
+                if attempt == 0 =>
+            {
+                expected_epoch = actual_epoch;
+                continue;
+            }
+            QueueAnswer::Appended(AppendChunkOutcome::UploadStale) if attempt == 0 => {
+                continue;
+            }
+            QueueAnswer::Appended(
+                AppendChunkOutcome::EpochMismatch { .. } | AppendChunkOutcome::UploadStale,
+            ) => {
+                return Err(ApiError::coded(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Code::StoreUnavailable,
+                    "queue chunk upload expired before commit — retry".into(),
+                ));
+            }
+            other => return Err(unexpected(other)),
+        }
+    }
+    unreachable!("loop returns on attempt 1")
+}
+
+pub(super) async fn enqueue_messages(
+    State(st): State<AppState>,
+    axum::Extension(who): axum::Extension<crate::auth::Identity>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<Json<serde_json::Value>> {
+    enqueue_inner(st, who.tenant, None, name, headers, body).await
+}
+
+pub(super) async fn scoped_enqueue_messages(
+    State(st): State<AppState>,
+    axum::Extension(who): axum::Extension<crate::auth::Identity>,
+    Path((scope, name)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<Json<serde_json::Value>> {
+    enqueue_inner(st, who.tenant, scoped(Some(scope))?, name, headers, body).await
+}
+
+// ─────────────────────────────────────────────────────────── GET /queues + internal fan-out
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct NodeQueues {
+    ranges: Vec<u32>,
+    queues: Vec<serde_json::Value>,
+    truncated: Vec<u32>,
+}
+
+async fn local_queues(
+    st: &AppState,
+    tenant: &cairn_store::TenantId,
+    scope: Option<&Scope>,
+) -> ApiResult<NodeQueues> {
+    let mut out = NodeQueues {
+        ranges: Vec::new(),
+        queues: Vec::new(),
+        truncated: Vec::new(),
+    };
+    let want_tenant = (!tenant.is_default()).then(|| tenant.as_str().to_string());
+    'ranges: for (p, engine) in st.router.partitions.iter() {
+        let mut after = None;
+        let mut mine = Vec::new();
+        let mut pages = 0;
+        loop {
+            if pages == LIST_PAGES_PER_RANGE
+                || st
+                    .query()
+                    .is_some_and(|svc| !svc.spend_read_units(tenant.as_str(), PAGE_READ_UNITS))
+            {
+                out.truncated.push(p);
+                break;
+            }
+            pages += 1;
+            let (rows, next) = match engine
+                .queue(QueueOp::Page {
+                    after,
+                    limit: PAGE,
+                    tenant: want_tenant.clone(),
+                    scope: scope.map(|s| s.as_str().to_string()),
+                })
+                .await
+            {
+                Ok(QueueAnswer::Page { rows, next }) => (rows, next),
+                Ok(other) => return Err(unexpected(other)),
+                Err(e) if e.is_fenced() => continue 'ranges,
+                Err(crate::actor::ActorError::Stopped) => continue 'ranges,
+                Err(e) => return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+            };
+            mine.extend(rows);
+            if mine.len() > LIST_LIMIT {
+                mine.truncate(LIST_LIMIT);
+                out.truncated.push(p);
+                break;
+            }
+            match next {
+                Some(n) => after = Some(n),
+                None => break,
+            }
+        }
+        out.ranges.push(p);
+        out.queues.extend(mine.iter().map(render));
+    }
+    Ok(out)
+}
+
+/// Per-range breakdown of `(queues, backlog_bytes)` per tenant so leader-handover
+/// deduplication across nodes is exact per range.
+#[derive(Default, Serialize, Deserialize)]
+pub(crate) struct NodeQueueCounts {
+    by_range: BTreeMap<u32, BTreeMap<String, (u64, u64)>>,
+}
+
+async fn local_queue_counts(st: &AppState) -> ApiResult<NodeQueueCounts> {
+    let mut out = NodeQueueCounts::default();
+    'ranges: for (p, engine) in st.router.partitions.iter() {
+        let mut after = None;
+        let mut counts: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+        loop {
+            let (by_tenant, next) = match engine.queue(QueueOp::Counts { after, limit: PAGE }).await
+            {
+                Ok(QueueAnswer::Counts { by_tenant, next }) => (by_tenant, next),
+                Ok(other) => return Err(unexpected(other)),
+                Err(e) if e.is_fenced() => continue 'ranges,
+                Err(crate::actor::ActorError::Stopped) => continue 'ranges,
+                Err(e) => return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+            };
+            for (t, (q, b)) in by_tenant {
+                let e = counts.entry(t).or_default();
+                e.0 = e.0.saturating_add(q);
+                e.1 = e.1.saturating_add(b);
+            }
+            match next {
+                Some(n) => after = Some(n),
+                None => break,
+            }
+        }
+        out.by_range.insert(p, counts);
+    }
+    Ok(out)
+}
+
+/// `GET /internal/queues/counts` — this node's per-range queue counts and backlog bytes.
+pub(super) async fn internal_queue_counts(
+    State(st): State<AppState>,
+) -> ApiResult<Json<NodeQueueCounts>> {
+    Ok(Json(local_queue_counts(&st).await?))
+}
+
+/// Cluster-wide `(queues, backlog_bytes)` per tenant across all ranges (exact per-range dedup).
+pub(crate) async fn queue_counts(
+    st: &AppState,
+) -> Result<BTreeMap<cairn_store::TenantId, (u64, u64)>, String> {
+    let local = local_queue_counts(st)
+        .await
+        .map_err(|e| e.public_message())?;
+    let fanned = observe::fan_out::<NodeQueueCounts>(st, "/internal/queues/counts", &[]).await;
+    let mut out: BTreeMap<cairn_store::TenantId, (u64, u64)> = BTreeMap::new();
+    let mut seen_ranges: std::collections::BTreeSet<u32> = Default::default();
+    for part in std::iter::once(local).chain(fanned.parts.into_iter().map(|(_, p)| p)) {
+        for (range_id, by_tenant) in part.by_range {
+            if !seen_ranges.insert(range_id) {
+                continue;
+            }
+            for (t_str, (q, b)) in by_tenant {
+                let tid = if t_str.is_empty() || t_str == cairn_store::TenantId::DEFAULT {
+                    cairn_store::TenantId::default()
+                } else {
+                    match cairn_store::TenantId::new(&t_str) {
+                        Ok(t) => t,
+                        Err(_) => continue,
+                    }
+                };
+                let e = out.entry(tid).or_default();
+                e.0 = e.0.saturating_add(q);
+                e.1 = e.1.saturating_add(b);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn list_tenant(
+    who: &crate::auth::Identity,
+    q: &HashMap<String, String>,
+) -> ApiResult<cairn_store::TenantId> {
+    match q.get("tenant") {
+        None => Ok(who.tenant.clone()),
+        Some(t) => {
+            let t = cairn_store::TenantId::new(t).map_err(|e| bad(e.to_string()))?;
+            if t != who.tenant && !who.all_tenants() {
+                return Err(ApiError(
+                    StatusCode::FORBIDDEN,
+                    "another tenant's queues need a cluster-admin key".into(),
+                ));
+            }
+            Ok(t)
+        }
+    }
+}
+
+async fn list_inner(
+    st: AppState,
+    tenant: cairn_store::TenantId,
+    scope: Option<Scope>,
+) -> ApiResult<Json<serde_json::Value>> {
+    if st
+        .query()
+        .is_some_and(|svc| !svc.spend_read_units(tenant.as_str(), 0))
+    {
+        return Err(super::archive::read_budget_spent());
+    }
+    let mut query = vec![("tenant", tenant.to_string())];
+    if let Some(s) = &scope {
+        query.push(("scope", s.as_str().to_string()));
+    }
+    let (local, fanned) = futures::join!(
+        local_queues(&st, &tenant, scope.as_ref()),
+        observe::fan_out::<NodeQueues>(&st, "/internal/queues", &query),
+    );
+    let local = local?;
+    let mut answered: std::collections::BTreeSet<u32> = local.ranges.into_iter().collect();
+    let mut truncated: std::collections::BTreeSet<u32> = local.truncated.into_iter().collect();
+    let mut rows = local.queues;
+    for (_, part) in fanned.parts {
+        answered.extend(part.ranges);
+        truncated.extend(part.truncated);
+        rows.extend(part.queues);
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    rows.retain(|r| seen.insert(r["id"].as_str().unwrap_or_default().to_string()));
+    rows.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    let missing_ranges: Vec<u32> = st
+        .router
+        .cluster
+        .partitions()
+        .iter()
+        .map(|p| p.0)
+        .filter(|p| !answered.contains(p))
+        .collect();
+    Ok(Json(serde_json::json!({
+        "queues": rows,
+        "partial": !fanned.missing.is_empty()
+            || !missing_ranges.is_empty()
+            || !truncated.is_empty(),
+        "missing": fanned.missing,
+        "missingRanges": missing_ranges,
+        "truncatedRanges": truncated.into_iter().collect::<Vec<_>>(),
+    })))
+}
+
+pub(super) async fn list_queues(
+    State(st): State<AppState>,
+    axum::Extension(who): axum::Extension<crate::auth::Identity>,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let tenant = list_tenant(&who, &q)?;
+    list_inner(st, tenant, None).await
+}
+
+pub(super) async fn scoped_list_queues(
+    State(st): State<AppState>,
+    axum::Extension(who): axum::Extension<crate::auth::Identity>,
+    Path(scope): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let tenant = list_tenant(&who, &q)?;
+    list_inner(st, tenant, scoped(Some(scope))?).await
+}
+
+/// `GET /internal/queues?tenant=&scope=` — this node's part.
+pub(super) async fn internal_queues(
+    State(st): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult<Json<NodeQueues>> {
+    let tenant =
+        cairn_store::TenantId::new(q.get("tenant").map(String::as_str).unwrap_or_default())
+            .map_err(|e| bad(e.to_string()))?;
+    let scope = scoped(q.get("scope").cloned())?;
+    Ok(Json(local_queues(&st, &tenant, scope.as_ref()).await?))
+}

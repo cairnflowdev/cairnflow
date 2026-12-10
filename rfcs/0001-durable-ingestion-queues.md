@@ -506,4 +506,8 @@ Each behavior change follows the `test:` (marked `#[ignore = "red until ..."]`) 
 
 ## Deviations from the accepted version
 
-*(None yet — RFC is currently in Draft.)*
+1. **Online `cairn queue advance` & read-only `cairn-ctl verify` (§5.4.5, §7.5, §10.4):**
+   - `cairn-ctl verify` stays strictly read-only across the repository (matching `AGENTS.md` and `ctl/value_check.rs`): it reports `queue_orphan`, `queue_dangling`, and `queue_inflight_drift` findings without opening or mutating live range DBs. Self-healing of `Table::QueueInFlight` drift runs online on the range leader inside `queue_feeder_loop` (`Engine::queue_reconcile_inflight`, raising `cairnflow_invariant_violations_total{check="queue_inflight_drift"}` when drift is healed).
+   - Skipping a missing or corrupt active chunk (§10.4) is exposed online through the live range leader via `POST [/scope/{scope}]/queues/{name}/advance` (`Operate` capability, dry-run by default `apply: false`, audited in `Table::Audit` when `apply: true`) and the `cairn queue advance <name> [--scope <scope>] --past-chunk <start_seq> [--apply]` CLI command, rather than an offline `cairn-ctl` command writing directly to a range DB.
+2. **HTTP JSON field naming (§6.1):**
+   - HTTP JSON request and response bodies follow Cairnflow's existing camelCase API convention (`ratePerSec`, `batchSize`, `batchWindowMs`, `maxInFlight`, `maxBacklogBytes`, `tailSeq`, `cursorSeq`, `inFlight`, `backlogBytes`, `chunkCount`, `startSeq`, `endSeq`, `lastError`), while request bodies also accept snake_case aliases (`rate_per_sec`, `batch_size`, `idempotency_key`, `match_seq`, `body_base64`, `past_chunk`) for ergonomic compatibility.

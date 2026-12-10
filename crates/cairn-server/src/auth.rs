@@ -381,6 +381,17 @@ pub fn declared_caps(method: &Method, path: &str) -> Option<Need> {
                 INVOKE
             }
         }
+        // Durable ingestion queues (RFC 0001 §6.1): reading is Read|Invoke, bulk enqueue
+        // (`POST .../messages`) is Invoke, and config mutation / delete / pause / resume /
+        // advance require Operate (`admin`).
+        ["queues", _, "messages"] if method == Method::POST => INVOKE,
+        ["queues", ..] => {
+            if get {
+                READ_OR_INVOKE
+            } else {
+                OPERATE
+            }
+        }
         // User streams: what a client holding an `invoke` key needs to see — tokens,
         // progress. `$log`/`$trace` (and every `$…` name) are inner content like the
         // journal: `Read` only.

@@ -59,6 +59,8 @@ const SCOPE: &[&str] = &[
     "crates/cairn-server/src/discovery.rs",
     "crates/cairn-server/src/egress.rs",
     "crates/cairn-server/src/schedules.rs",
+    "crates/cairn-server/src/queues.rs",
+    "crates/cairn-server/src/queue_sweep.rs",
     "crates/cairn-server/src/ui.rs",
     "crates/cairn-store/src/scope.rs",
     "crates/cairn-store/src/error.rs",
