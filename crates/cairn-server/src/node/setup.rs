@@ -343,6 +343,7 @@ pub(super) async fn resolve_auth(
         // Attached in `node::start` from `NodeConfig::key_rate`.
         key_rate: None,
         bearer_failures: crate::auth::bearer_failure_limiter(),
+        extra_caps: None,
     })
 }
 

@@ -721,7 +721,10 @@ async fn egress_hook_custom_client_still_enforces_ip_and_redirect_policy() -> Re
         .await
         .err()
         .ok_or_else(|| anyhow!("127.0.0.1 must still be denied"))?;
-    ensure!(err.denied().is_some(), "expected egress_denied, got {err:?}");
+    ensure!(
+        err.denied().is_some(),
+        "expected egress_denied, got {err:?}"
+    );
 
     // 2. When loopback is allowed, redirect::Policy::none() is still enforced on the custom client.
     let secret_hits = Arc::new(AtomicUsize::new(0));
@@ -743,8 +746,8 @@ async fn egress_hook_custom_client_still_enforces_ip_and_redirect_policy() -> Re
         );
     let (url, task) = http_server(app).await?;
     let allow_policy = Arc::new(allow_loopback());
-    let custom_allow = allow_policy
-        .build_client(false, |b| b.redirect(reqwest::redirect::Policy::limited(5)))?;
+    let custom_allow =
+        allow_policy.build_client(false, |b| b.redirect(reqwest::redirect::Policy::limited(5)))?;
     let mut with_allow_hook = allow_loopback();
     with_allow_hook.hook = Some(Arc::new(FixedClientHook(custom_allow)));
     let http = TenantHttp::h1(Arc::new(with_allow_hook));
@@ -794,7 +797,10 @@ async fn egress_hook_tunnel_client_enforces_scheme() -> Result<()> {
         .await
         .err()
         .ok_or_else(|| anyhow!("http:// must be denied when require_https is true"))?;
-    ensure!(err.denied().is_some(), "expected egress_denied, got {err:?}");
+    ensure!(
+        err.denied().is_some(),
+        "expected egress_denied, got {err:?}"
+    );
     Ok(())
 }
 
@@ -849,7 +855,10 @@ async fn egress_hook_receives_real_tenant_on_discovery_and_invocation() -> Resul
             if st["status"] == "completed" {
                 break;
             }
-            ensure!(t0.elapsed() < Duration::from_secs(15), "not completed: {st}");
+            ensure!(
+                t0.elapsed() < Duration::from_secs(15),
+                "not completed: {st}"
+            );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         let recorded = hook.seen.lock().unwrap().clone();

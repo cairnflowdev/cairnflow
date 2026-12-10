@@ -553,6 +553,12 @@ pub(crate) fn deny(status: StatusCode, msg: String) -> Response {
     r
 }
 
+/// Capability resolver for routes added by node extensions.
+///
+/// Consulted **only** when [`declared_caps`] returns `None`: an extension can never
+/// downgrade a core route, and [`Role::Metrics`] remains restricted to `GET /metrics`.
+pub type ExtraCaps = Arc<dyn Fn(&Method, &str) -> Option<Need> + Send + Sync>;
+
 /// The auth state of the ingress port.
 #[derive(Clone)]
 pub struct Auth {
@@ -580,6 +586,8 @@ pub struct Auth {
     /// [`BEARER_FAIL_EVERY`]; out of allowance ⇒ **wrong** attempts from that IP get `429`
     /// until it recovers. A correct key is never capped.
     pub bearer_failures: Arc<crate::rate::KeyedLimiter<std::net::IpAddr>>,
+    /// Optional capability resolver for routes registered by node extensions.
+    pub extra_caps: Option<ExtraCaps>,
 }
 
 /// The burst of wrong Bearer tokens per IP before a wrong attempt gets `429`. Only wrong
@@ -763,7 +771,23 @@ impl Auth {
             tenant_states: None,
             key_rate: None,
             bearer_failures: bearer_failure_limiter(),
+            extra_caps: None,
         }
+    }
+
+    /// Required capabilities for `(method, path_and_query)`: core routes always win over
+    /// [`Self::extra_caps`], and unclassified routes fail closed to `Cluster`.
+    pub fn need_for(&self, method: &Method, path_and_query: &str) -> Need {
+        let path = path_and_query
+            .split_once('?')
+            .map_or(path_and_query, |(p, _)| p);
+        if declared_caps(method, path).is_some() {
+            return required_caps_query(method, path_and_query);
+        }
+        self.extra_caps
+            .as_ref()
+            .and_then(|f| f(method, path))
+            .unwrap_or(CLUSTER)
     }
 
     /// A registry key — or an SSO session, relying on `auth/oidc` and `auth/revoked` read
@@ -840,8 +864,8 @@ fn stale_keys() -> Response {
 /// path must not answer an unauthenticated caller differently from a real path.
 pub async fn authenticate(State(auth): State<Auth>, mut req: Request, next: Next) -> Response {
     let need = match req.uri().path_and_query() {
-        Some(pq) => required_caps_query(req.method(), pq.as_str()),
-        None => required_caps(req.method(), req.uri().path()),
+        Some(pq) => auth.need_for(req.method(), pq.as_str()),
+        None => auth.need_for(req.method(), req.uri().path()),
     };
     // Bearer first; with no header, the console's session cookie. A **wrong** Bearer does
     // not fall back to the cookie: whoever sends a key wants exactly that key.

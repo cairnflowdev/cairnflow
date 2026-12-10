@@ -224,6 +224,10 @@ pub(super) async fn metrics_text(State(st): State<AppState>) -> Response {
     crate::store_profile::render(&mut text);
     // The query layer.
     crate::query::http::metrics::render(&mut text);
+    // Node extensions.
+    for ext in &st.extensions {
+        ext.render_metrics(&mut text);
+    }
     (
         [(
             axum::http::header::CONTENT_TYPE,

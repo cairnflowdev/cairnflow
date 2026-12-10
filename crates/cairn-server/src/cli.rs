@@ -280,13 +280,6 @@ fn data_dir_uri(dir: &PathBuf) -> Result<String, String> {
     Ok(format!("file://{}", abs.display()))
 }
 
-fn parse_args() -> Result<Args, String> {
-    parse_args_from(
-        &|name: &str| std::env::var(name).ok(),
-        std::env::args().skip(1).collect(),
-    )
-}
-
 /// [`parse_args`] over a given environment variable source and `argv` (without the
 /// program name) — so it can be tested.
 ///
@@ -412,16 +405,13 @@ impl Parsing {
                 l0_max_reject: crate::l0::DEFAULT_L0_MAX_REJECT,
                 invoke_wait_ms: 5_000,
                 attach_max_wait_ms: crate::node::DEFAULT_ATTACH_MAX_WAIT.as_millis() as u64,
-                http_header_timeout_ms: crate::node::DEFAULT_HTTP_HEADER_TIMEOUT.as_millis()
-                    as u64,
+                http_header_timeout_ms: crate::node::DEFAULT_HTTP_HEADER_TIMEOUT.as_millis() as u64,
                 query_isolation: QueryIsolation::Auto,
                 query_worker: None,
                 query_worker_memory_mb: None,
                 non_dumpable: false,
-                max_open_streams_per_tenant: crate::streams::StreamConfig::default()
-                    .tenant_max,
-                schedule_min_period_ms: crate::node::DEFAULT_SCHEDULE_MIN_PERIOD.as_millis()
-                    as u64,
+                max_open_streams_per_tenant: crate::streams::StreamConfig::default().tenant_max,
+                schedule_min_period_ms: crate::node::DEFAULT_SCHEDULE_MIN_PERIOD.as_millis() as u64,
                 slow_log_ms: crate::slowlog::DEFAULT_THRESHOLD.as_millis() as u64,
                 flush_interval_ms: cairn_store::DEFAULT_FLUSH_INTERVAL.as_millis() as u64,
                 engine_threads: 0,
@@ -449,8 +439,7 @@ impl Parsing {
                 gc_every_s: crate::gc::DEFAULT_EVERY.as_secs(),
                 gc_min_age_s: crate::gc::DEFAULT_MIN_AGE.as_secs(),
                 retire_orphans_every_s: crate::gc::DEFAULT_RETIRE_ORPHANS_EVERY.as_secs(),
-                reconcile_intents_every_s: crate::split::DEFAULT_RECONCILE_INTENTS_EVERY
-                    .as_secs(),
+                reconcile_intents_every_s: crate::split::DEFAULT_RECONCILE_INTENTS_EVERY.as_secs(),
                 scrub_every_s: crate::scrub::DEFAULT_EVERY.as_secs(),
                 scrub_requests_per_hour: None,
                 trash_keep_s: cairn_store::trash::DEFAULT_KEEP.as_secs(),
@@ -537,9 +526,7 @@ fn query_isolation(flag: &str, v: &str) -> Result<QueryIsolation, String> {
 
 /// The `/query` child process configuration per `--query-isolation` (at startup — needs
 /// the file system). `process` without the binary found ⇒ refuse to start.
-fn resolve_query_worker(
-    a: &Args,
-) -> Result<Option<crate::query::QueryWorkerConfig>, String> {
+fn resolve_query_worker(a: &Args) -> Result<Option<crate::query::QueryWorkerConfig>, String> {
     let cfg = |path| crate::query::QueryWorkerConfig {
         path,
         memory_bytes: a
@@ -1242,10 +1229,8 @@ const FLAGS: &[Flag] = &[
     Flag {
         name: "--advertise-host",
         apply: Apply::Value(|p, f, v| {
-            p.args.advertise_host = Some(
-                crate::node::check_advertise_host(v)
-                    .map_err(|e| format!("{f} {v:?}: {e}"))?,
-            );
+            p.args.advertise_host =
+                Some(crate::node::check_advertise_host(v).map_err(|e| format!("{f} {v:?}: {e}"))?);
             Ok(())
         }),
     },
@@ -1614,10 +1599,9 @@ const FLAGS: &[Flag] = &[
     Flag {
         name: "--key-rate",
         apply: Apply::Value(|p, f, v| {
-            p.args.key_rate =
-                Some(crate::tenants::DeployRate::parse(v).ok_or_else(|| {
-                    format!("{f} wants N/S (N requests per S seconds, both ≥ 1), got {v:?}")
-                })?);
+            p.args.key_rate = Some(crate::tenants::DeployRate::parse(v).ok_or_else(|| {
+                format!("{f} wants N/S (N requests per S seconds, both ≥ 1), got {v:?}")
+            })?);
             Ok(())
         }),
     },
@@ -2339,11 +2323,12 @@ fn init_tracing(user: crate::otel::UserExport) {
     registry.init();
 }
 
-/// Runs the `cairnflow` CLI from `std::env::args()`.
-pub async fn main() {
+/// Runs the `cairnflow` server CLI with optional [`crate::ext::BinaryHooks`] and
+/// custom command-line arguments (excluding `argv[0]`), returning the process exit code.
+pub async fn run_binary_with_args(argv: Vec<String>, hooks: crate::ext::BinaryHooks) -> i32 {
     // Read the flags before logging: `--no-user-otlp` decides which exporter is built at
     // init. With broken flags the default log is still on to print the error as before.
-    let args = parse_args();
+    let args = parse_args_from(&|name: &str| std::env::var(name).ok(), argv);
     init_tracing(
         args.as_ref()
             .map_or_else(|_| Default::default(), |a| a.user_otlp),
@@ -2353,15 +2338,33 @@ pub async fn main() {
     // — newlines as two characters, and a structured error as struct syntax. Every
     // guidance message here (the D12 gate, the CAS gate, a mismatched partition count) is
     // multi-line and written for 3 a.m.
-    let r = run(args).await;
+    let r = run(args, hooks).await;
     crate::otel::shutdown();
     if let Err(e) = r {
         eprintln!("cairnflow: {e}");
-        std::process::exit(1);
+        return 1;
+    }
+    0
+}
+
+/// Runs the `cairnflow` server CLI from `std::env::args()` with optional
+/// [`crate::ext::BinaryHooks`], returning the process exit code.
+pub async fn run_binary(hooks: crate::ext::BinaryHooks) -> i32 {
+    run_binary_with_args(std::env::args().skip(1).collect(), hooks).await
+}
+
+/// Runs the `cairnflow` CLI from `std::env::args()`.
+pub async fn main() {
+    let code = run_binary(crate::ext::BinaryHooks::default()).await;
+    if code != 0 {
+        std::process::exit(code);
     }
 }
 
-async fn run(args: Result<Args, String>) -> Result<(), node::Error> {
+async fn run(
+    args: Result<Args, String>,
+    hooks: crate::ext::BinaryHooks,
+) -> Result<(), node::Error> {
     let args = args?;
     if args.non_dumpable {
         make_non_dumpable()?;
@@ -2448,7 +2451,7 @@ async fn run(args: Result<Args, String>) -> Result<(), node::Error> {
             reqwest::Certificate::from_pem_bundle(&pem).map_err(|e| format!("{path}: {e}"))?;
     }
 
-    let mut running = node::start(NodeConfig {
+    let mut cfg = NodeConfig {
         stores,
         mode,
         host: args.host.clone(),
@@ -2598,8 +2601,14 @@ async fn run(args: Result<Args, String>) -> Result<(), node::Error> {
         deploy_no_rr_compression: args.deploy_no_rr_compression,
         deploy_require_compression: args.deploy_require_compression,
         values: args.values.clone(),
-    })
-    .await?;
+        store_decorator: None,
+        telemetry_sink: None,
+        extensions: Vec::new(),
+    };
+    if let Some(configure) = hooks.configure {
+        configure(&mut cfg)?;
+    }
+    let mut running = node::start(cfg).await?;
 
     // Print the port **actually** assigned, not the port requested.
     println!("cairnflow listening on {}", running.url());
@@ -3038,10 +3047,7 @@ mod tests {
         assert!(a.tenant_defaults.is_empty());
         assert!(a.key_rate.is_none(), "self-hosted: no per-key rate cap");
         let a = parse(SAAS_ENV, &[&["--profile", "saas"][..], &deny].concat()).unwrap();
-        assert_eq!(
-            a.key_rate,
-            crate::tenants::DeployRate::parse("1000/1")
-        );
+        assert_eq!(a.key_rate, crate::tenants::DeployRate::parse("1000/1"));
         let a = parse(
             SAAS_ENV,
             &[&["--profile", "saas", "--key-rate", "50/1"][..], &deny].concat(),
@@ -3236,23 +3242,14 @@ mod tests {
             a.reconcile_intents_every_s,
             crate::split::DEFAULT_RECONCILE_INTENTS_EVERY.as_secs()
         );
-        assert_eq!(
-            a.scrub_every_s,
-            crate::scrub::DEFAULT_EVERY.as_secs()
-        );
+        assert_eq!(a.scrub_every_s, crate::scrub::DEFAULT_EVERY.as_secs());
         assert_eq!(a.scrub_requests_per_hour, None);
         assert_eq!(a.trash_keep_s, cairn_store::trash::DEFAULT_KEEP.as_secs());
         assert!(!a.no_archive);
         assert_eq!(a.user_otlp, crate::otel::UserExport::On);
-        assert_eq!(
-            a.auto_split,
-            crate::autosplit::AutoSplitConfig::default()
-        );
+        assert_eq!(a.auto_split, crate::autosplit::AutoSplitConfig::default());
         assert!(a.slow_shed);
-        assert_eq!(
-            a.quarantine,
-            crate::quarantine::QuarantineConfig::default()
-        );
+        assert_eq!(a.quarantine, crate::quarantine::QuarantineConfig::default());
     }
 
     #[test]

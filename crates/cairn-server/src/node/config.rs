@@ -310,6 +310,14 @@ pub struct NodeConfig {
     /// The read path of segmented values for SDK v6 (`--value-*`). The default
     /// `auto` with no flags ⇒ `inline`.
     pub values: crate::value_urls::ValueConfig,
+    /// Optional decorator wrapping each tier's [`slatedb::object_store::ObjectStore`]
+    /// after [`ObjectStores::exclusive_local`] and before [`ObjectStores::with_disk_cache`].
+    pub store_decorator: Option<Arc<dyn crate::ext::StoreDecorator>>,
+    /// Optional per-node user telemetry sink receiving `$trace` and `$log` with
+    /// `Option<&TenantId>`.
+    pub telemetry_sink: Option<Arc<dyn crate::otel::TelemetrySink>>,
+    /// Pluggable node extensions (extra routes, background loops, metrics).
+    pub extensions: Vec<Arc<dyn crate::ext::NodeExtension>>,
 }
 
 impl NodeConfig {
@@ -390,6 +398,9 @@ impl NodeConfig {
             deploy_no_rr_compression: false,
             deploy_require_compression: false,
             values: Default::default(),
+            store_decorator: None,
+            telemetry_sink: None,
+            extensions: Vec::new(),
         }
     }
 }

@@ -975,8 +975,22 @@ const MAX_PEEK_BODY: usize = 64 * 1024;
 /// the target tenant comes from a request nobody has authorised yet: a key of
 /// another tenant sending `?tenant=acme` gets `403` from the handler, and that
 /// attempt must land in its own audit, not in acme's.
+/// Optional audit classifier for mutation routes added by node extensions.
+///
+/// Returns `(route_pattern, action_name)` for object-level audit logging when a request
+/// does not match any core route in [`CLASSES`].
+pub type ExtraAuditClass =
+    Arc<dyn Fn(&str, &str) -> Option<(&'static str, &'static str)> + Send + Sync>;
+
+/// The ingress layer for actions on bucket objects: checks [`CLASSES`] (then any
+/// [`ExtraAuditClass`] registered by extensions), records the intent before the handler
+/// runs and the outcome afterwards.
 pub async fn object_layer(
-    axum::extract::State((sink, keys)): axum::extract::State<(Option<Sink>, crate::auth::Keys)>,
+    axum::extract::State((sink, keys, extra)): axum::extract::State<(
+        Option<Sink>,
+        crate::auth::Keys,
+        Option<ExtraAuditClass>,
+    )>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
@@ -986,7 +1000,12 @@ pub async fn object_layer(
     };
     let method = req.method().as_str().to_string();
     let path = req.uri().path().to_string();
-    let Some((route, Class::Object(action))) = match_route(&method, &path) else {
+    let matched = match match_route(&method, &path) {
+        Some((route, Class::Object(action))) => Some((route, action)),
+        Some(_) => None,
+        None => extra.as_ref().and_then(|f| f(&method, &path)),
+    };
+    let Some((route, action)) = matched else {
         return next.run(req).await;
     };
     let Some(who) = req.extensions().get::<Identity>().cloned() else {

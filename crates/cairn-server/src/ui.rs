@@ -92,6 +92,19 @@ pub struct UiConfig {
     /// (`prod`, `test-eu`, …), via `GET /auth/whoami`. Already checked with
     /// [`check_env_label`]. `None` = no badge.
     pub env_label: Option<String>,
+    /// Public runtime metadata served at `GET <base>/config.json` (`Cache-Control: no-store`).
+    /// `None` serves `{}`.
+    ///
+    /// # Security
+    ///
+    /// Served **unauthenticated** and world-readable on the public ingress port (like the
+    /// static console bundle). Never place secrets, tokens, internal hostnames, or
+    /// tenant-private data here — only public UI bootstrap configuration (for example,
+    /// feature flags or public portal links).
+    pub runtime_config: Option<serde_json::Value>,
+    /// Additional top-level path segments (from node extensions) that
+    /// `--ui-base-path` must not collide with.
+    pub extra_reserved: Vec<&'static str>,
 }
 
 /// Length cap of `--ui-env-label`.
@@ -124,6 +137,8 @@ impl Default for UiConfig {
             trust_proxy: crate::auth::TrustedProxies::default(),
             session_ttl: crate::auth::SESSION_TTL,
             env_label: None,
+            runtime_config: None,
+            extra_reserved: Vec::new(),
         }
     }
 }
@@ -152,6 +167,12 @@ pub fn built() -> bool {
 /// Checks the base path: syntax `^(/[A-Za-z0-9._~-]+)+$` (no `.`/`..`
 /// segment) and a first segment that matches no route of the node ([`RESERVED`]).
 pub fn check_base_path(s: &str) -> Result<(), String> {
+    check_base_path_with(s, &[])
+}
+
+/// Like [`check_base_path`], also rejecting collisions with `extra_reserved`
+/// top-level path segments registered by node extensions.
+pub fn check_base_path_with(s: &str, extra_reserved: &[&str]) -> Result<(), String> {
     let syntax = s.len() > 1
         && s.starts_with('/')
         && s[1..].split('/').all(|seg| {
@@ -168,7 +189,7 @@ pub fn check_base_path(s: &str) -> Result<(), String> {
         ));
     }
     let first = s[1..].split('/').next().unwrap_or("");
-    if RESERVED.contains(&first) {
+    if RESERVED.contains(&first) || extra_reserved.contains(&first) {
         return Err(format!(
             "--ui-base-path {s:?} collides with the API route /{first} — pick another name (default {DEFAULT_BASE_PATH})"
         ));
@@ -181,6 +202,8 @@ pub fn check_base_path(s: &str) -> Result<(), String> {
 pub struct Ui {
     #[cfg(feature = "ui")]
     inner: Option<std::sync::Arc<cairn_ui::Ui>>,
+    #[cfg(feature = "ui")]
+    runtime_config: std::sync::Arc<bytes::Bytes>,
 }
 
 impl Ui {
@@ -188,7 +211,7 @@ impl Ui {
     /// UI is disabled: a wrong configuration must not lie dormant until the day
     /// it is turned on.
     pub fn build(cfg: &UiConfig) -> Result<Self, String> {
-        check_base_path(&cfg.base_path)?;
+        check_base_path_with(&cfg.base_path, &cfg.extra_reserved)?;
         if let Some(l) = &cfg.env_label {
             check_env_label(l)?;
         }
@@ -206,8 +229,13 @@ impl Ui {
                 ),
                 None => cairn_ui::Ui::new(&cfg.base_path, version),
             }?;
+            let config_json = match &cfg.runtime_config {
+                Some(v) => serde_json::to_vec(v).unwrap_or_else(|_| b"{}".to_vec()),
+                None => b"{}".to_vec(),
+            };
             Ok(Self {
                 inner: Some(std::sync::Arc::new(ui)),
+                runtime_config: std::sync::Arc::new(bytes::Bytes::from(config_json)),
             })
         }
         #[cfg(not(feature = "ui"))]
@@ -242,11 +270,13 @@ impl Ui {
             let base = ui.base_path().to_string();
             let gate = Gate {
                 session: format!("{base}/session"),
+                config_json: format!("{base}/config.json"),
                 login_options: format!("{base}/login/options"),
                 oidc_start: format!("{base}/login/oidc"),
                 oidc_callback: format!("{base}/login/oidc/callback"),
                 base,
                 ui: ui.clone(),
+                runtime_config: self.runtime_config.clone(),
                 auth,
                 audit,
                 limits: std::sync::Arc::new(session::LoginLimits::new()),
@@ -261,11 +291,14 @@ impl Ui {
 #[derive(Clone)]
 struct Gate {
     ui: std::sync::Arc<cairn_ui::Ui>,
+    runtime_config: std::sync::Arc<bytes::Bytes>,
     auth: crate::auth::Auth,
     /// Audit sink for logins/logouts.
     audit: Option<crate::audit::Sink>,
     /// `<base>/session`.
     session: String,
+    /// `<base>/config.json`.
+    config_json: String,
     /// The UI base path.
     base: String,
     /// `<base>/login/options`, `<base>/login/oidc`, `<base>/login/oidc/callback`.
@@ -293,6 +326,20 @@ async fn serve(
     }
     if req.method() == Method::GET {
         let path = req.uri().path();
+        if path == g.config_json {
+            use axum::response::IntoResponse;
+            return (
+                [
+                    (
+                        axum::http::header::CONTENT_TYPE,
+                        "application/json; charset=utf-8",
+                    ),
+                    (axum::http::header::CACHE_CONTROL, "no-store"),
+                ],
+                g.runtime_config.as_ref().clone(),
+            )
+                .into_response();
+        }
         if path == g.login_options {
             return session::login_options(&g.auth, &req);
         }

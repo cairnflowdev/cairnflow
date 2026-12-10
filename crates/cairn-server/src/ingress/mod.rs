@@ -219,6 +219,14 @@ pub struct AppState {
     /// The node's own ingress router, set after it is built: `/internal/forward` runs
     /// forwarded requests on it.
     ingress: crate::query::views::RouterSlot,
+    /// Additional public ingress routers registered by [`crate::ext::NodeExtension`]s.
+    extra_ingress: Vec<HttpRouter>,
+    /// Additional internal routers registered by [`crate::ext::NodeExtension`]s.
+    extra_internal: Vec<HttpRouter>,
+    /// Combined audit classifier for extension mutation routes.
+    extra_audit: Option<crate::audit::ExtraAuditClass>,
+    /// Active node extensions (for `/metrics` rendering).
+    extensions: Vec<Arc<dyn crate::ext::NodeExtension>>,
 }
 
 impl AppState {
@@ -327,7 +335,26 @@ impl AppState {
             ui: crate::ui::Ui::default(),
             env_label: None,
             ingress: Default::default(),
+            extra_ingress: Vec::new(),
+            extra_internal: Vec::new(),
+            extra_audit: None,
+            extensions: Vec::new(),
         }
+    }
+
+    /// Attaches extension routers, audit classifiers, and metric hooks.
+    pub fn with_extensions(
+        mut self,
+        extra_ingress: Vec<HttpRouter>,
+        extra_internal: Vec<HttpRouter>,
+        extra_audit: Option<crate::audit::ExtraAuditClass>,
+        extensions: Vec<Arc<dyn crate::ext::NodeExtension>>,
+    ) -> Self {
+        self.extra_ingress = extra_ingress;
+        self.extra_internal = extra_internal;
+        self.extra_audit = extra_audit;
+        self.extensions = extensions;
+        self
     }
 
     /// Where the node's ingress router goes — set by `serve_http`.
@@ -1076,11 +1103,19 @@ pub fn router(state: AppState) -> HttpRouter {
     );
     let sync = state.registry_sync.clone();
     let forward_state = state.clone();
-    let audit_sink = (state.audit.clone(), auth.keys.clone());
+    let audit_sink = (
+        state.audit.clone(),
+        auth.keys.clone(),
+        state.extra_audit.clone(),
+    );
     let console_audit = state.audit.clone();
     let meta_auth = auth.clone();
+    let extra_ingress = state.extra_ingress.clone();
+    let mut router = router.with_state(state);
+    for extra in extra_ingress {
+        router = router.merge(extra);
+    }
     let router = router
-        .with_state(state)
         // A successful cluster-level registry write ⇒ nudge the registry refresh loop and
         // tell peers. Sits **inside** the key layer: refused requests never get here.
         .layer(axum::middleware::from_fn_with_state(
@@ -1128,7 +1163,8 @@ pub fn router(state: AppState) -> HttpRouter {
 /// address is what the node advertises to peers; clients have no need to reach it.
 pub fn internal_router(state: AppState) -> HttpRouter {
     let secret = state.cluster_secret.clone();
-    HttpRouter::new()
+    let extra_internal = state.extra_internal.clone();
+    let mut router = HttpRouter::new()
         .route("/internal/inbound", post(inbound))
         .route("/internal/forward", post(forward::internal_forward))
         .route("/internal/inbound/batch", post(inbound_batch))
@@ -1183,7 +1219,11 @@ pub fn internal_router(state: AppState) -> HttpRouter {
             "/internal/ranges/merge-facts",
             get(range_load::internal_merge_facts),
         )
-        .with_state(state)
+        .with_state(state);
+    for extra in extra_internal {
+        router = router.merge(extra);
+    }
+    router
         // The handler body cap = the cap the signature layer has already read: without
         // this line the `Bytes` extractor cuts at axum's default 2 MiB, a larger
         // inter-range message gets `413` forever and blocks the head of the

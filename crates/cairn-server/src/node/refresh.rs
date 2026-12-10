@@ -10,6 +10,10 @@ use super::*;
 /// notifications.
 pub const DEFAULT_DEPLOY_REFRESH: Duration = Duration::from_secs(30);
 
+/// Cap on extension `on_registry_refresh` callbacks per healthy round so a slow or hung
+/// extension can never stall key revocations or tenant suspensions in [`RefreshLoop`].
+pub(super) const EXT_REFRESH_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Cap on the quarantine list refresh interval: **30 s**, the same as the
 /// registry (it used to be 5 s). The quarantine list is written by the node
 /// itself when it detects a poisonous handler, or removed by hand, not through
@@ -50,6 +54,8 @@ pub(super) struct RefreshLoop {
     pub(super) etags: cairn_store::entropy::HashMap<cairn_store::TenantId, Option<String>>,
     /// A "registry changed" notification (from this node or a peer) kicks the loop at once.
     pub(super) sync: crate::registry_sync::RegistrySync,
+    pub(super) extensions: Vec<Arc<dyn crate::ext::NodeExtension>>,
+    pub(super) ext_ctx: Option<crate::ext::ExtensionContext>,
 }
 
 impl RefreshLoop {
@@ -68,6 +74,8 @@ impl RefreshLoop {
             table,
             etags,
             sync,
+            extensions,
+            ext_ctx,
         } = self;
         let node = session.node_id().to_string();
         let body = async move {
@@ -167,6 +175,38 @@ impl RefreshLoop {
                     if !failed {
                         if let (Some(g), Some(r)) = (gen.as_mut(), reading) {
                             g.applied(r);
+                        }
+                        if let Some(ctx) = &ext_ctx {
+                            if !extensions.is_empty() {
+                                let mut set = tokio::task::JoinSet::new();
+                                for ext in &extensions {
+                                    let ext = Arc::clone(ext);
+                                    let ctx = ctx.clone();
+                                    set.spawn(async move {
+                                        ext.on_registry_refresh(&ctx).await;
+                                    });
+                                }
+                                let join_all = async {
+                                    while let Some(res) = set.join_next().await {
+                                        if let Err(e) = res {
+                                            tracing::warn!(
+                                                error = %e,
+                                                "extension registry refresh task panicked"
+                                            );
+                                        }
+                                    }
+                                };
+                                if tokio::time::timeout(EXT_REFRESH_TIMEOUT, join_all)
+                                    .await
+                                    .is_err()
+                                {
+                                    tracing::warn!(
+                                        timeout_ms = EXT_REFRESH_TIMEOUT.as_millis() as u64,
+                                        "extension on_registry_refresh exceeded timeout; continuing"
+                                    );
+                                    set.abort_all();
+                                }
+                            }
                         }
                     }
                 }
