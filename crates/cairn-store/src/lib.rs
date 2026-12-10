@@ -57,6 +57,7 @@ mod partition_table;
 pub mod probe;
 pub mod proof;
 pub mod query_index;
+pub mod queue_chunk;
 pub mod quiet_lease;
 pub mod range_read;
 mod reader;

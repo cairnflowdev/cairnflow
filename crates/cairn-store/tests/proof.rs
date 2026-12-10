@@ -763,3 +763,168 @@ async fn tenant_purge_proofs_read_the_book_and_the_gate() -> Result<()> {
     );
     Ok(())
 }
+
+/// Queue chunk proof gate & SM-16 in-place trash restore/purge:
+/// 1. Referenced `chunk_gen` (in `Table::QueueChunkRefs`) ⇒ refused.
+/// 2. Unreferenced `chunk_gen` younger than `min_age_ms` ⇒ refused.
+/// 3. Unreferenced `chunk_gen` not in `candidates` ⇒ refused.
+/// 4. Corrupt `Table::QueueChunkRefs` row (len != 8) ⇒ refused (keep, rule 5).
+/// 5. Unreferenced `chunk_gen` older than `min_age_ms` ⇒ proven; `hold_in_place` → `restore`
+///    keeps the object intact (SM-16); re-hold → `purge_in_place` deletes the object.
+#[tokio::test]
+async fn queue_chunk_proof_and_trash_round_trip() -> Result<()> {
+    use cairn_store::{
+        keys as keyspace,
+        proof::queue_chunks_referenced,
+        queue_chunk::{encode_chunk, ChunkItem, QueueChunkRef, QueueChunkStore},
+        trash::{EntryId, Subject, Trash},
+        Mutations, TenantId,
+    };
+
+    let (store, stores, cluster) = setup().await?;
+    let mut w = PartitionWriter::open(
+        LeadershipGrant::single_node(PartitionId(0)),
+        stores.open_db(0).await?,
+    )
+    .await?;
+
+    let acme = TenantId::new("acme")?;
+    let qid = cairn_store::queue_id(&acme, None, "jobs");
+    let pk = cairn_store::partition_key_of(&qid);
+    let epoch = 7u64;
+
+    let mut m = Mutations::new();
+    m.put_queue_chunk_ref(&qid, epoch, 10, 0);
+    w.commit(m).await?;
+
+    let chunk_store = QueueChunkStore::new(Arc::clone(&store), &Path::from(PREFIX));
+    let payload = encode_chunk(
+        &[ChunkItem {
+            enqueued_ms: 1_000,
+            is_json: true,
+            object_key: String::new(),
+            headers: vec![],
+            payload: bytes::Bytes::from_static(b"{}"),
+        }],
+        true,
+    )?;
+
+    let ref_live = QueueChunkRef {
+        tenant: "acme".into(),
+        pk,
+        queue_id: qid,
+        epoch,
+        chunk_gen: 10,
+    };
+    let ref_orphan = QueueChunkRef {
+        tenant: "acme".into(),
+        pk,
+        queue_id: qid,
+        epoch,
+        chunk_gen: 11,
+    };
+    let ref_unchecked = QueueChunkRef {
+        tenant: "acme".into(),
+        pk,
+        queue_id: qid,
+        epoch,
+        chunk_gen: 12,
+    };
+    for r in [&ref_live, &ref_orphan, &ref_unchecked] {
+        chunk_store.put(r, payload.clone()).await?;
+    }
+
+    let checked = queue_chunks_referenced(&w, &cluster, "acme", qid, epoch, &[10, 11])
+        .await?
+        .map_err(anyhow::Error::msg)?;
+    ensure!(checked.referenced().contains(&10));
+    ensure!(checked.unreferenced().contains(&11));
+
+    let min_age = 3_600_000u64;
+    let obj_ms = chunk_store
+        .head(&ref_orphan)
+        .await?
+        .expect("orphan exists")
+        .last_modified
+        .timestamp_millis()
+        .max(0) as u64;
+    let young_now = obj_ms + min_age - 1;
+    let old_now = obj_ms + min_age;
+
+    // 1. Still referenced ⇒ refused.
+    ensure!(DeleteProof::queue_chunk_unreferenced(
+        &checked,
+        &chunk_store,
+        &ref_live,
+        min_age,
+        old_now
+    )
+    .await?
+    .is_err());
+    // 2. Too young ⇒ refused.
+    ensure!(DeleteProof::queue_chunk_unreferenced(
+        &checked,
+        &chunk_store,
+        &ref_orphan,
+        min_age,
+        young_now,
+    )
+    .await?
+    .is_err());
+    // 3. Not in candidates ⇒ refused.
+    ensure!(DeleteProof::queue_chunk_unreferenced(
+        &checked,
+        &chunk_store,
+        &ref_unchecked,
+        min_age,
+        old_now,
+    )
+    .await?
+    .is_err());
+
+    // 4. Corrupt QueueChunkRefs row ⇒ keep (Err).
+    let mut bad = Mutations::new();
+    bad.raw_put(keyspace::queue_chunk_ref(&qid, epoch, 99), b"short");
+    w.commit(bad).await?;
+    ensure!(
+        queue_chunks_referenced(&w, &cluster, "acme", qid, epoch, &[11, 99])
+            .await?
+            .is_err(),
+        "corrupt holder row must fail safe"
+    );
+
+    // 5. Proven orphan ⇒ hold_in_place, restore (SM-16), then purge_in_place.
+    let proof = DeleteProof::queue_chunk_unreferenced(
+        &checked,
+        &chunk_store,
+        &ref_orphan,
+        min_age,
+        old_now,
+    )
+    .await?
+    .map_err(anyhow::Error::msg)?;
+    ensure!(proof.may_purge() && proof.subject() == &Subject::QueueChunk(ref_orphan.clone()));
+
+    let trash = Trash::new(Arc::clone(&store), &Path::from(PREFIX));
+    let eid = EntryId::new(old_now);
+    trash
+        .hold_in_place(&eid, &proof, "unreferenced queue chunk")
+        .await?;
+    // Mistaken delete: restore removes trash entry and leaves object untouched.
+    let restored = trash.restore(&eid).await?;
+    ensure!(restored.restored == 0 && restored.conflicts.is_empty());
+    ensure!(chunk_store.head(&ref_orphan).await?.is_some());
+
+    // Real purge removes both object and trash entry.
+    let eid2 = EntryId::new(old_now + 1);
+    trash
+        .hold_in_place(&eid2, &proof, "unreferenced queue chunk")
+        .await?;
+    let p_path = chunk_store.path(&ref_orphan);
+    trash.purge_in_place(&eid2, proof, &[p_path]).await?;
+    ensure!(chunk_store.head(&ref_orphan).await?.is_none());
+    ensure!(trash.held_entries().await?.is_empty());
+
+    w.seal().await?;
+    Ok(())
+}
