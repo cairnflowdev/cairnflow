@@ -411,8 +411,9 @@ pub async fn start(cfg: NodeConfig) -> Result<RunningNode, Error> {
     let pool = pool.with_value_urls(Arc::clone(&value_urls));
     // The node's segment cache limit: shared by the ranges and the ingress read path.
     let value_cache = cairn_store::artifact::CacheBudget::new(cairn_store::value::CACHE_NODE_BYTES);
-    let queue_cache =
-        cairn_store::artifact::CacheBudget::new(cairn_store::queue_chunk::CACHE_NODE_BYTES);
+    let queue_cache = Arc::new(cairn_store::queue_chunk::QueueChunkCache::new(
+        cairn_store::artifact::CacheBudget::new(cairn_store::queue_chunk::CACHE_NODE_BYTES),
+    ));
     let warm_tasks = WarmTasks::default();
     let spawner = RangeSpawner {
         active: active.clone(),

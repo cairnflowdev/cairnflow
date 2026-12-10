@@ -103,8 +103,8 @@ pub(super) struct RangeSpawner {
     pub(super) artifact_cache: cairn_store::artifact::CacheBudget,
     /// The shared limit on the segment caches of every range.
     pub(super) value_cache: cairn_store::artifact::CacheBudget,
-    /// The shared limit on the active queue chunk caches of every range and ingress.
-    pub(super) queue_cache: cairn_store::artifact::CacheBudget,
+    /// The shared node-wide LRU cache for active queue chunks across ingress and every range.
+    pub(super) queue_cache: Arc<cairn_store::queue_chunk::QueueChunkCache>,
     pub(super) chained: cairn_engine::ChainedTenants,
     /// Per-tenant limits from the `tenants` book.
     pub(super) tenant_limits: cairn_engine::TenantLimitsSource,
@@ -480,12 +480,13 @@ impl RangeSpawner {
                         .with_cache(me.value_cache.clone()),
                     ))
                     // The queue chunk store: inert until `queues/table` is on (`with_queues`).
+                    // Shares the node-wide LRU cache with ingress so hot chunks hit with zero S3 GETs.
                     .with_queue_store(Some(
                         cairn_store::queue_chunk::QueueChunkStore::new(
                             Arc::clone(me.stores.main().store()),
                             me.stores.main().prefix(),
                         )
-                        .with_cache(me.queue_cache.clone()),
+                        .with_shared_cache(Arc::clone(&me.queue_cache)),
                     ))
                     .with_artifacts(streams.then(|| me.artifacts.clone()))
                     .with_archive_artifacts(me.archive_artifacts)

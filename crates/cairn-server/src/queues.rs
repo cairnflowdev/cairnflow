@@ -14,7 +14,8 @@ use {
             QueueHeadRow, QueueIdempRow, QueueRow, RateUnit, DELETE_CHUNK_LIMIT, MAX_BATCH_SIZE,
         },
         AdvanceChunkOutcome, AppendChunkOutcome, AppendChunkRequest, DeleteStepOutcome,
-        InvocationId, QueueToggleOutcome, QueueUpsert, QueueUpsertOutcome,
+        InvocationId, MarkDeletingOutcome, QueueToggleOutcome, QueueUpsert, QueueUpsertOutcome,
+        TenantState,
     },
     cairn_store::{Scope, TenantId},
     std::collections::BTreeMap,
@@ -53,6 +54,12 @@ pub enum QueueOp {
     Delete(InvocationId),
     Pause(InvocationId),
     Resume(InvocationId),
+    /// Combined leader check + queue view + optional header `Idempotency-Key` pre-check in
+    /// one actor round-trip before uploading a segment chunk to S3.
+    PrepareEnqueue {
+        id: InvocationId,
+        key_hash: Option<[u8; 16]>,
+    },
     /// Check an enqueue `Idempotency-Key` before uploading a segment chunk to S3.
     CheckIdempotency {
         id: InvocationId,
@@ -98,9 +105,17 @@ pub struct QueueView {
 pub enum QueueDeleteState {
     NotFound,
     /// Deleted completely inline (`200 OK`).
-    Finished,
+    Finished {
+        /// `true` only on the call that transitioned `deleting: false -> true`.
+        newly_marked: bool,
+        freed_bytes: u64,
+    },
     /// Marked `deleting = true` with `Index::QueueDue` armed for `queue_feeder_loop` (`202 Accepted`).
-    Pending,
+    Pending {
+        /// `true` only on the call that transitioned `deleting: false -> true`.
+        newly_marked: bool,
+        freed_bytes: u64,
+    },
 }
 
 /// Answer returned from [`run`].
@@ -112,6 +127,10 @@ pub enum QueueAnswer {
         changed: bool,
     },
     View(Option<QueueView>),
+    Prepared {
+        view: Option<QueueView>,
+        idempotency: Option<QueueIdempRow>,
+    },
     Deleted(QueueDeleteState),
     Idempotency(Option<QueueIdempRow>),
     Appended(AppendChunkOutcome),
@@ -124,6 +143,8 @@ pub enum QueueAnswer {
         by_tenant: BTreeMap<String, (u64, u64)>,
         next: Option<(u64, InvocationId)>,
     },
+    /// Refused because the tenant's state blocks this operation (`limited` / `suspended` / `deleting`).
+    TenantRefused(TenantState),
     /// Refused before writing: HTTP `status`, optional machine `code`, human `message`.
     Refused {
         status: u16,
@@ -201,6 +222,7 @@ pub(crate) async fn run(
     let writes = !matches!(
         op,
         QueueOp::Get(_)
+            | QueueOp::PrepareEnqueue { .. }
             | QueueOp::CheckIdempotency { .. }
             | QueueOp::Page { .. }
             | QueueOp::Counts { .. }
@@ -225,6 +247,7 @@ pub(crate) async fn run(
             id, apply: true, ..
         } => Some(*id),
         QueueOp::Get(_)
+        | QueueOp::PrepareEnqueue { .. }
         | QueueOp::CheckIdempotency { .. }
         | QueueOp::AppendChunk { .. }
         | QueueOp::Advance { apply: false, .. }
@@ -242,10 +265,11 @@ pub(crate) async fn run(
             QueueAnswer::Deleted(QueueDeleteState::NotFound) | QueueAnswer::View(None) => {
                 "not_found"
             }
-            QueueAnswer::Refused { .. } => "refused",
+            QueueAnswer::Refused { .. } | QueueAnswer::TenantRefused(_) => "refused",
             QueueAnswer::Advanced(AdvanceChunkOutcome::NotFound) => "not_found",
             QueueAnswer::Advanced(
                 AdvanceChunkOutcome::Deleting
+                | AdvanceChunkOutcome::TenantRefused(_)
                 | AdvanceChunkOutcome::ChunkNotFound
                 | AdvanceChunkOutcome::ChunkMismatch { .. },
             ) => "refused",
@@ -296,6 +320,7 @@ async fn run_op(
                     Some(QUEUE_DELETING),
                     "queue is currently being deleted",
                 )),
+                QueueUpsertOutcome::TenantRefused(state) => Ok(QueueAnswer::TenantRefused(state)),
                 QueueUpsertOutcome::Created(row, head) => {
                     let due = engine.queue_head(&id).await?.map_or(u64::MAX, |(d, _)| d);
                     Ok(QueueAnswer::Put {
@@ -329,22 +354,46 @@ async fn run_op(
                 .map(|(row, due, head)| QueueView { id, due, row, head });
             Ok(QueueAnswer::View(view))
         }
+        QueueOp::PrepareEnqueue { id, key_hash } => {
+            let view = engine
+                .queue_with_head(&id)
+                .await?
+                .map(|(row, due, head)| QueueView { id, due, row, head });
+            let idempotency = match (&view, key_hash) {
+                (Some(v), Some(hash)) if !v.row.deleting => engine
+                    .queue_idempotency(&id, v.row.queue_epoch, &hash)
+                    .await?
+                    .filter(|r| r.expires_at_ms > now),
+                _ => None,
+            };
+            Ok(QueueAnswer::Prepared { view, idempotency })
+        }
         QueueOp::Delete(id) => {
-            if !engine.queue_mark_deleting(&id, now).await? {
-                return Ok(QueueAnswer::Deleted(QueueDeleteState::NotFound));
-            }
+            let (newly_marked, freed_bytes) = match engine.queue_mark_deleting(&id, now).await? {
+                MarkDeletingOutcome::NotFound => {
+                    return Ok(QueueAnswer::Deleted(QueueDeleteState::NotFound));
+                }
+                MarkDeletingOutcome::NewlyMarked { backlog_bytes } => (true, backlog_bytes),
+                MarkDeletingOutcome::AlreadyDeleting => (false, 0),
+            };
             cairn_store::failpoint!("queue::delete::after_mark", err);
             // Run up to 2 bounded chunks inline so small queues finish synchronously (`200 OK`);
             // large backlogs return `202 Accepted` and finish via `queue_feeder_loop`.
             for _ in 0..2 {
                 match engine.queue_delete_step(&id, DELETE_CHUNK_LIMIT).await? {
                     DeleteStepOutcome::Finished { .. } | DeleteStepOutcome::NotFound => {
-                        return Ok(QueueAnswer::Deleted(QueueDeleteState::Finished));
+                        return Ok(QueueAnswer::Deleted(QueueDeleteState::Finished {
+                            newly_marked,
+                            freed_bytes,
+                        }));
                     }
                     DeleteStepOutcome::More { .. } => {}
                 }
             }
-            Ok(QueueAnswer::Deleted(QueueDeleteState::Pending))
+            Ok(QueueAnswer::Deleted(QueueDeleteState::Pending {
+                newly_marked,
+                freed_bytes,
+            }))
         }
         QueueOp::Pause(id) => match engine.queue_pause(&id, now).await? {
             QueueToggleOutcome::Disabled => Ok(refused(
@@ -358,6 +407,7 @@ async fn run_op(
                 Some(QUEUE_DELETING),
                 "queue is currently being deleted",
             )),
+            QueueToggleOutcome::TenantRefused(state) => Ok(QueueAnswer::TenantRefused(state)),
             QueueToggleOutcome::Updated(row, head) => Ok(QueueAnswer::View(Some(QueueView {
                 id,
                 due: u64::MAX,
@@ -377,6 +427,7 @@ async fn run_op(
                 Some(QUEUE_DELETING),
                 "queue is currently being deleted",
             )),
+            QueueToggleOutcome::TenantRefused(state) => Ok(QueueAnswer::TenantRefused(state)),
             QueueToggleOutcome::Updated(row, head) => {
                 let due = engine.queue_head(&id).await?.map_or(u64::MAX, |(d, _)| d);
                 Ok(QueueAnswer::View(Some(QueueView {

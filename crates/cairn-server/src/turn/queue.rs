@@ -33,13 +33,14 @@ use {
         queue::{
             fire_idempotency_key, format_seq_header, next_refill_due_ms, refill_tokens,
             ChunkStorage, QueueChunkRow, QueueHeadRow, QueueRow, RateUnit, DEFAULT_MAX_FIRE_BYTES,
-            DELETE_CHUNK_LIMIT,
+            DELETE_CHUNK_LIMIT, MAX_SEGMENT_CHUNKS_PER_FIRE,
         },
         DeleteStepOutcome, FeedPlan, OutboundQueueFire, QueueFeedCommit, QueueStamp,
     },
     cairn_store::queue_chunk::{decode_chunk, ChunkItem, QueueChunkRef, QueueChunkStore},
+    futures::stream::{self, StreamExt as _},
     serde::Serialize,
-    std::{collections::BTreeMap, time::Duration},
+    std::{collections::BTreeMap, sync::Arc, time::Duration},
 };
 
 /// Grace retry delays after a missing (`404`) or corrupt chunk before failing closed.
@@ -50,8 +51,12 @@ const CHUNK_GRACE_DELAYS: [Duration; 2] = [Duration::from_millis(250), Duration:
 pub enum QueueFireOutcome {
     /// One fire committed (Path A `Created`/`Attached`, or Path B `OutboxEntry::QueueFire`).
     Fired {
+        /// Owning tenant of the queue.
+        tenant: cairn_store::TenantId,
         /// Number of queued messages drained by this fire.
         items: usize,
+        /// Total `raw_bytes` of chunks retired by this fire (for real-time soft usage deltas).
+        retired_bytes: u64,
         /// Whether more work is immediately eligible (`new_due <= now_ms`).
         more_due_now: bool,
     },
@@ -96,6 +101,14 @@ pub fn rendered_single_item_bytes(queue_name: &str, batch_size: u32, item: &Chun
     bytes.len()
 }
 
+/// Zero-DOM body representation inside a `batch_size > 1` JSON batch envelope.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum BatchItemBody<'a> {
+    Json(&'a serde_json::value::RawValue),
+    Base64(String),
+}
+
 /// Serializable item inside a `batch_size > 1` JSON batch envelope.
 #[derive(Serialize)]
 struct BatchItemJson<'a> {
@@ -105,7 +118,7 @@ struct BatchItemJson<'a> {
     key: Option<&'a str>,
     headers: BTreeMap<&'a str, &'a str>,
     encoding: &'static str,
-    body: serde_json::Value,
+    body: BatchItemBody<'a>,
 }
 
 fn serialize_batch_item(seq: u64, item: &ChunkItem) -> Vec<u8> {
@@ -116,11 +129,11 @@ fn serialize_batch_item(seq: u64, item: &ChunkItem) -> Vec<u8> {
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
     let (encoding, body) = if item.is_json {
-        match serde_json::from_slice::<serde_json::Value>(&item.payload) {
-            Ok(v) => ("json", v),
+        match serde_json::from_slice::<&serde_json::value::RawValue>(&item.payload) {
+            Ok(raw) => ("json", BatchItemBody::Json(raw)),
             Err(_) => (
                 "base64",
-                serde_json::Value::String(
+                BatchItemBody::Base64(
                     base64::engine::general_purpose::STANDARD.encode(&item.payload),
                 ),
             ),
@@ -128,9 +141,7 @@ fn serialize_batch_item(seq: u64, item: &ChunkItem) -> Vec<u8> {
     } else {
         (
             "base64",
-            serde_json::Value::String(
-                base64::engine::general_purpose::STANDARD.encode(&item.payload),
-            ),
+            BatchItemBody::Base64(base64::engine::general_purpose::STANDARD.encode(&item.payload)),
         )
     };
     let wire = BatchItemJson {
@@ -219,7 +230,7 @@ async fn fetch_segment_with_grace(
     expected_sha: &[u8; 32],
     expected_count: u32,
     start_seq: u64,
-) -> std::result::Result<Vec<ChunkItem>, ChunkFetchError> {
+) -> std::result::Result<Arc<[ChunkItem]>, ChunkFetchError> {
     let mut last_err = ChunkFetchError::Missing {
         chunk_gen: chunk_ref.chunk_gen,
     };
@@ -229,18 +240,18 @@ async fn fetch_segment_with_grace(
             cairn_store::pace::retry_pause(CHUNK_GRACE_DELAYS[attempt - 1]).await;
         }
         match store
-            .get_verified(chunk_ref, expected_bytes, expected_sha)
+            .get_decoded_verified(chunk_ref, expected_bytes, expected_sha)
             .await
         {
-            Ok(Some(raw)) => match decode_chunk(&raw) {
-                Ok(items) if items.len() as u32 == expected_count => return Ok(items),
-                Ok(_) | Err(_) => {
-                    last_err = ChunkFetchError::Corrupt {
-                        chunk_gen: Some(chunk_ref.chunk_gen),
-                        start_seq,
-                    };
+            Ok(Some(items)) => {
+                if items.len() as u32 == expected_count {
+                    return Ok(items);
                 }
-            },
+                last_err = ChunkFetchError::Corrupt {
+                    chunk_gen: Some(chunk_ref.chunk_gen),
+                    start_seq,
+                };
+            }
             Ok(None) => {
                 last_err = ChunkFetchError::Missing {
                     chunk_gen: chunk_ref.chunk_gen,
@@ -348,6 +359,9 @@ pub async fn fire_one_queue(
     if engine.tenant_refusal(&tenant).is_some() {
         return Ok(QueueFireOutcome::HoldInRam);
     }
+    if ctx.l0.defer_dispatch() {
+        return Ok(QueueFireOutcome::HoldInRam);
+    }
     let scope = match planned_row.scope.as_deref() {
         None => None,
         Some(s) => match Scope::new(s) {
@@ -384,60 +398,63 @@ pub async fn fire_one_queue(
     let tenant_str = tenant.as_str().to_string();
 
     // ── Phase 2: Decode inline chunks & fetch segment chunks under &Released ─
-    let decoded: std::result::Result<Vec<(u64, QueueChunkRow, Vec<ChunkItem>)>, ChunkFetchError> =
-        if !has_segments {
-            let mut out = Vec::with_capacity(planned_chunks.len());
-            let mut err = None;
-            for (start_seq, chunk_row) in planned_chunks {
-                match &chunk_row.storage {
-                    ChunkStorage::Inline(raw) => match decode_chunk(raw) {
-                        Ok(items) if items.len() as u32 == chunk_row.count => {
-                            out.push((start_seq, chunk_row, items));
-                        }
-                        Ok(_) | Err(_) => {
-                            err = Some(ChunkFetchError::Corrupt {
-                                chunk_gen: None,
-                                start_seq,
-                            });
-                            break;
-                        }
-                    },
-                    ChunkStorage::Segment { .. } => unreachable!("has_segments is false"),
-                }
+    type DecodedChunk = (u64, QueueChunkRow, Arc<[ChunkItem]>);
+    let decoded: std::result::Result<Vec<DecodedChunk>, ChunkFetchError> = if !has_segments {
+        let mut out = Vec::with_capacity(planned_chunks.len());
+        let mut err = None;
+        for (start_seq, chunk_row) in planned_chunks {
+            match &chunk_row.storage {
+                ChunkStorage::Inline(raw) => match decode_chunk(raw) {
+                    Ok(items) if items.len() as u32 == chunk_row.count => {
+                        out.push((start_seq, chunk_row, Arc::from(items)));
+                    }
+                    Ok(_) | Err(_) => {
+                        err = Some(ChunkFetchError::Corrupt {
+                            chunk_gen: None,
+                            start_seq,
+                        });
+                        break;
+                    }
+                },
+                ChunkStorage::Segment { .. } => unreachable!("has_segments is false"),
             }
-            match err {
-                Some(e) => Err(e),
-                None => Ok(out),
-            }
-        } else {
-            engine
-                .released(async move |_r| {
-                    let mut out = Vec::with_capacity(planned_chunks.len());
-                    for (start_seq, chunk_row) in planned_chunks {
+        }
+        match err {
+            Some(e) => Err(e),
+            None => Ok(out),
+        }
+    } else {
+        engine
+            .released(async move |_r| {
+                let mut out = Vec::with_capacity(planned_chunks.len());
+                let queue_store = queue_store.as_ref();
+                let tenant_ref = tenant_str.as_str();
+                // Fetch segment chunks concurrently (bounded by MAX_SEGMENT_CHUNKS_PER_FIRE)
+                // while preserving deterministic ascending `start_seq` order via `.buffered()`.
+                let mut stream = stream::iter(planned_chunks.into_iter().map(
+                    |(start_seq, chunk_row)| async move {
                         match &chunk_row.storage {
                             ChunkStorage::Inline(raw) => match decode_chunk(raw) {
                                 Ok(items) if items.len() as u32 == chunk_row.count => {
-                                    out.push((start_seq, chunk_row, items));
+                                    Ok((start_seq, chunk_row, Arc::from(items)))
                                 }
-                                Ok(_) | Err(_) => {
-                                    return Err(ChunkFetchError::Corrupt {
-                                        chunk_gen: None,
-                                        start_seq,
-                                    });
-                                }
+                                Ok(_) | Err(_) => Err(ChunkFetchError::Corrupt {
+                                    chunk_gen: None,
+                                    start_seq,
+                                }),
                             },
                             ChunkStorage::Segment {
                                 chunk_gen,
                                 stored_bytes,
                                 sha256,
                             } => {
-                                let Some(store) = queue_store.as_ref() else {
+                                let Some(store) = queue_store else {
                                     return Err(ChunkFetchError::Missing {
                                         chunk_gen: *chunk_gen,
                                     });
                                 };
                                 let chunk_ref = QueueChunkRef {
-                                    tenant: tenant_str.clone(),
+                                    tenant: tenant_ref.to_string(),
                                     pk,
                                     queue_id: id,
                                     epoch: planned_epoch,
@@ -452,14 +469,19 @@ pub async fn fire_one_queue(
                                     start_seq,
                                 )
                                 .await?;
-                                out.push((start_seq, chunk_row, items));
+                                Ok((start_seq, chunk_row, items))
                             }
                         }
-                    }
-                    Ok(out)
-                })
-                .await
-        };
+                    },
+                ))
+                .buffered(MAX_SEGMENT_CHUNKS_PER_FIRE);
+                while let Some(res) = stream.next().await {
+                    out.push(res?);
+                }
+                Ok(out)
+            })
+            .await
+    };
 
     let now_ms = clock.wall_ms();
     let decoded_chunks = match decoded {
@@ -524,6 +546,9 @@ pub async fn fire_one_queue(
             return Ok(QueueFireOutcome::RetryNow);
         }
         if engine.tenant_refusal(&tenant).is_some() {
+            return Ok(QueueFireOutcome::HoldInRam);
+        }
+        if ctx.l0.defer_dispatch() {
             return Ok(QueueFireOutcome::HoldInRam);
         }
         if fresh.0.max_in_flight > 0 && fresh.2.in_flight >= fresh.0.max_in_flight {
@@ -683,6 +708,7 @@ pub async fn fire_one_queue(
 
     // Compute updated QueueHeadRow and retired chunks.
     let mut retired_chunks: Vec<(u64, Option<u64>)> = Vec::new();
+    let mut retired_bytes: u64 = 0;
     let mut next_cursor_chunk: Option<u64> = None;
     for (start_seq, chunk_row, _) in &decoded_chunks {
         let end_seq = start_seq.saturating_add(chunk_row.count as u64);
@@ -692,6 +718,7 @@ pub async fn fire_one_queue(
                 ChunkStorage::Inline(_) => None,
             };
             retired_chunks.push((*start_seq, chunk_gen));
+            retired_bytes = retired_bytes.saturating_add(chunk_row.raw_bytes);
             head.chunk_count = head.chunk_count.saturating_sub(1);
             head.backlog_bytes = head.backlog_bytes.saturating_sub(chunk_row.raw_bytes);
         } else {
@@ -826,7 +853,9 @@ pub async fn fire_one_queue(
                 }
                 cairn_store::failpoint!("turn::queue::after_fire", err);
                 Ok(QueueFireOutcome::Fired {
+                    tenant,
                     items: taken,
+                    retired_bytes,
                     more_due_now: create_due <= now_ms,
                 })
             }
@@ -845,7 +874,9 @@ pub async fn fire_one_queue(
                     .await?;
                 cairn_store::failpoint!("turn::queue::after_fire", err);
                 Ok(QueueFireOutcome::Fired {
+                    tenant,
                     items: taken,
+                    retired_bytes,
                     more_due_now: attached_due <= now_ms,
                 })
             }
@@ -904,7 +935,9 @@ pub async fn fire_one_queue(
     ctx.drainer.nudge();
     cairn_store::failpoint!("turn::queue::after_fire", err);
     Ok(QueueFireOutcome::Fired {
+        tenant,
         items: taken,
+        retired_bytes,
         more_due_now: new_due <= now_ms,
     })
 }

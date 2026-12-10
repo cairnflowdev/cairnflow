@@ -49,7 +49,7 @@ pub use audit::AuditGuard;
 mod queues;
 pub use queues::{
     AdvanceChunkOutcome, AppendChunkOutcome, AppendChunkRequest, DeleteStepOutcome, FeedPlan,
-    QueueFeedCommit, QueueToggleOutcome, QueueUpsert, QueueUpsertOutcome,
+    MarkDeletingOutcome, QueueFeedCommit, QueueToggleOutcome, QueueUpsert, QueueUpsertOutcome,
 };
 mod schedules;
 mod seq;

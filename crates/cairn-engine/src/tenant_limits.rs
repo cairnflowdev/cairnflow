@@ -360,6 +360,9 @@ pub struct TenantLimitsSource {
     generation: Arc<AtomicU64>,
     current: Arc<RwLock<Arc<TenantLimits>>>,
     changed: Arc<tokio::sync::Notify>,
+    /// Local `(queues_delta, backlog_bytes_delta)` accrued since the last `TenantUsage` tick
+    /// (incremented on enqueue/create, decremented on drain/delete).
+    queue_pending: Arc<std::sync::Mutex<BTreeMap<TenantId, (i64, i64)>>>,
 }
 
 impl TenantLimitsSource {
@@ -372,6 +375,33 @@ impl TenantLimitsSource {
     /// FL-24 in-RAM deferrals immediately without polling delay).
     pub fn changed(&self) -> Arc<tokio::sync::Notify> {
         Arc::clone(&self.changed)
+    }
+
+    /// Records a local delta `(queues_delta, bytes_delta)` between `TenantUsage` ticks.
+    pub fn note_queue_delta(&self, tenant: &TenantId, queues_delta: i64, bytes_delta: i64) {
+        if queues_delta == 0 && bytes_delta == 0 {
+            return;
+        }
+        if let Ok(mut m) = self.queue_pending.lock() {
+            let e = m.entry(tenant.clone()).or_default();
+            e.0 = e.0.saturating_add(queues_delta);
+            e.1 = e.1.saturating_add(bytes_delta);
+        }
+    }
+
+    /// Pending local `(queues_delta, bytes_delta)` for `tenant` since the last `TenantUsage` tick.
+    pub fn queue_pending_of(&self, tenant: &TenantId) -> (i64, i64) {
+        self.queue_pending
+            .lock()
+            .map(|m| m.get(tenant).copied().unwrap_or((0, 0)))
+            .unwrap_or((0, 0))
+    }
+
+    /// Clears local queue deltas after a fresh `TenantUsage` snapshot has been installed.
+    pub fn reset_queue_pending(&self) {
+        if let Ok(mut m) = self.queue_pending.lock() {
+            m.clear();
+        }
     }
 
     pub fn snapshot(&self) -> Arc<TenantLimits> {

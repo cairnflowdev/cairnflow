@@ -2590,6 +2590,83 @@ async fn queue_tenant_limits_enforce_max_queues_bytes_and_batch_bytes() -> Resul
                 cl == StatusCode::TOO_MANY_REQUESTS && vl["code"] == "queue_bytes_limit",
                 "tenant backlog across q1+q2 must hit max-queue-bytes: {cl} {vl}"
             );
+
+            // 4. maxQueueBatchBytes above 2 MiB is rejected by admin settings validation.
+            let (c_over, _) = As::admin(&url)
+                .put_tenant("acme", json!({ "maxQueueBatchBytes": 3 * 1024 * 1024 }))
+                .await?;
+            ensure!(
+                c_over == StatusCode::BAD_REQUEST,
+                "maxQueueBatchBytes > 2 MiB must return 400, got {c_over}"
+            );
+
+            // 5. Repeat DELETE on a queue frees quota only once (never drives pending negative).
+            let (cd1, vd1) = acme
+                .send(acme.http.delete(format!("{url}/queues/q1")))
+                .await?;
+            ensure!(
+                cd1 == StatusCode::OK && vd1["deleted"] == true,
+                "del q1: {cd1} {vd1}"
+            );
+            // Deleting q1 freed both its queue slot and its backlog bytes; creating 1 new queue
+            // succeeds (now 2/2), and creating another returns 409 queues_limit.
+            let (c4, _) = put_q("q4", 0).await?;
+            ensure!(c4 == StatusCode::OK, "q4 after deleting q1: {c4}");
+            let (c5, v5) = put_q("q5", 0).await?;
+            ensure!(
+                c5 == StatusCode::CONFLICT && v5["code"] == "queues_limit",
+                "q5 must still hit max-queues=2: {c5} {v5}"
+            );
+
+            // 6. Suspended tenant cannot create/update/resume queues; limited tenant cannot
+            //    create a new queue but may still update/pause an existing queue.
+            let (cs, _) = As::admin(&url)
+                .send(
+                    As::admin(&url)
+                        .http
+                        .put(format!("{url}/admin/tenants/acme/state"))
+                        .json(&json!({ "state": "limited" })),
+                )
+                .await?;
+            ensure!(cs == StatusCode::NO_CONTENT, "set limited: {cs}");
+            // Limited tenant may update an existing queue (e.g. pause / throttle).
+            let (clu, _) = put_q("q2", 1).await?;
+            ensure!(
+                clu == StatusCode::OK,
+                "limited tenant update existing queue: {clu}"
+            );
+            // Creating a brand-new queue (after freeing a slot) is refused with 429 tenant_limited.
+            let (cd2, _) = acme
+                .send(acme.http.delete(format!("{url}/queues/q4")))
+                .await?;
+            ensure!(cd2 == StatusCode::OK, "del q4: {cd2}");
+            let (cln, vln) = put_q("q_new", 0).await?;
+            ensure!(
+                cln == StatusCode::TOO_MANY_REQUESTS && vln["code"] == "tenant_limited",
+                "limited tenant creating new queue must be refused: {cln} {vln}"
+            );
+
+            let (cs2, _) = As::admin(&url)
+                .send(
+                    As::admin(&url)
+                        .http
+                        .put(format!("{url}/admin/tenants/acme/state"))
+                        .json(&json!({ "state": "suspended" })),
+                )
+                .await?;
+            ensure!(cs2 == StatusCode::NO_CONTENT, "set suspended: {cs2}");
+            let (csu, vsu) = put_q("q2", 2).await?;
+            ensure!(
+                csu == StatusCode::FORBIDDEN && vsu["code"] == "tenant_suspended",
+                "suspended tenant updating queue must be refused: {csu} {vsu}"
+            );
+            let (csr, vsr) = acme
+                .send(acme.http.post(format!("{url}/queues/q2/resume")))
+                .await?;
+            ensure!(
+                csr == StatusCode::FORBIDDEN && vsr["code"] == "tenant_suspended",
+                "suspended tenant resuming queue must be refused: {csr} {vsr}"
+            );
             Ok(())
         },
     )

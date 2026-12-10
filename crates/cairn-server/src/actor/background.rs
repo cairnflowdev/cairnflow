@@ -1217,10 +1217,17 @@ pub(super) async fn queue_feeder_loop(sh: Shared) {
                     };
                     match outcome {
                         Ok(QueueFireOutcome::Fired {
+                            tenant,
                             items,
+                            retired_bytes,
                             more_due_now,
                         }) => {
                             deferred.remove(&id);
+                            if retired_bytes > 0 {
+                                if let Some(tl) = &sh.tenant_limits {
+                                    tl.note_queue_delta(&tenant, 0, -(retired_bytes as i64));
+                                }
+                            }
                             crate::metrics::queues::fire("fired", items as u64);
                             if more_due_now {
                                 sh.queue_wake.wake_now();

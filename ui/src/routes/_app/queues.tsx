@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BUSL-1.1
 // Durable ingestion queues: list, backlog, in-flight, chunks, backlog bytes, fail-closed errors;
 // pause/resume (toast), delete (type the name).
-// Reading: `read` or `invoke`; mutations need `invoke` — a `view` key sees the list read-only.
+// Reading: `read` or `invoke`; mutations need `operate` — a `view` or `invoke` key sees the list read-only.
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { ListOrdered } from "lucide-react";
@@ -180,7 +180,7 @@ function Queues() {
                     {formatQueueBytes(q.backlogBytes)}
                   </TD>
                   <TD priority="status" className={rowActionsCell}>
-                    <RoleGate have={caps} need="invoke">
+                    <RoleGate have={caps} need="operate">
                       {(blocked) =>
                         blocked ? (
                           <RowActions>

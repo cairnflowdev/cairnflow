@@ -19,6 +19,7 @@ use {
         trash::{EntryId, Subject, Trash},
         ClusterConfig, PartitionId, StoreError,
     },
+    futures::stream::{self, StreamExt as _},
     slatedb::object_store::path::Path,
     std::{collections::BTreeMap, time::Duration},
 };
@@ -35,6 +36,8 @@ pub const PAGE: usize = 1000;
 pub const MAX_PAGES: usize = 100;
 /// Maximum candidate `chunk_gen` values checked per engine hold (O(1) point GETs each).
 pub const REF_CHECK_BATCH: usize = 64;
+/// Bounded concurrent S3 operations (`HEAD`/`PUT`/`DELETE`) per candidate batch.
+const SWEEP_CONCURRENCY: usize = 16;
 /// Bound on one engine question.
 const ASK_BOUND: Duration = Duration::from_secs(5);
 
@@ -65,10 +68,16 @@ pub struct Sweep<'a> {
 impl Sweep<'_> {
     /// Executes one bounded sweep round, updating `cursor`.
     pub async fn once(&self, cursor: &mut Option<Path>) -> Result<Round, StoreError> {
+        let full_scan_start = cursor.is_none();
         let mut held: BTreeMap<QueueChunkRef, EntryId> = BTreeMap::new();
         for (id, subject) in self.trash.held_entries().await? {
             if let Subject::QueueChunk(c) = subject {
-                held.insert(c, id);
+                // Only track trash entries for ranges this node currently leads so multi-node
+                // sweeps do not duplicate HEAD/restore work on other leaders' ranges.
+                let range = self.cluster.partition_of_key(c.pk);
+                if self.handles.get(range).is_some() {
+                    held.insert(c, id);
+                }
             }
         }
         // Snapshot active `GcBarrier`s once per round (unreadable/failed list blocks all purges).
@@ -118,11 +127,23 @@ impl Sweep<'_> {
             }
         }
 
-        // Clear stale trash entries whose object was already deleted in a previous interrupted round.
-        for (r, entry) in held {
-            if self.chunks.head(&r).await?.is_none() {
-                self.trash.restore(&entry).await?;
-                round.cleared += 1;
+        // Only clear stale trash entries after a complete prefix scan (`None -> None`), and
+        // only for ranges this node leads (already filtered above). Partial scans leave entries
+        // on unvisited pages untouched instead of issuing an S3 HEAD per unvisited entry.
+        if full_scan_start && cursor.is_none() && !held.is_empty() {
+            let mut results = stream::iter(held.into_iter().map(|(r, entry)| async move {
+                if self.chunks.head(&r).await?.is_none() {
+                    self.trash.restore(&entry).await?;
+                    Ok::<bool, StoreError>(true)
+                } else {
+                    Ok(false)
+                }
+            }))
+            .buffered(SWEEP_CONCURRENCY);
+            while let Some(res) = results.next().await {
+                if res? {
+                    round.cleared += 1;
+                }
             }
         }
         Ok(round)
@@ -172,6 +193,11 @@ impl Sweep<'_> {
                 Ok(Err(_)) | Err(_) => continue,
             };
 
+            enum Action {
+                Hold(QueueChunkRef),
+                Purge(QueueChunkRef, EntryId),
+            }
+            let mut actions: Vec<Action> = Vec::new();
             for (r, entry) in batch {
                 if !token.unreferenced().contains(&r.chunk_gen) {
                     if let Some(entry) = entry {
@@ -180,20 +206,40 @@ impl Sweep<'_> {
                     }
                     continue;
                 }
-                let proof = match DeleteProof::queue_chunk_unreferenced(
-                    &token,
-                    self.chunks,
-                    r,
-                    min_age_ms,
-                    self.now_ms,
-                )
-                .await?
-                {
-                    Ok(p) => p,
-                    Err(_) => continue,
-                };
                 match entry {
-                    None => {
+                    None => actions.push(Action::Hold(r.clone())),
+                    // Skip S3 HEAD completely while inside retention window or blocked by GcBarrier.
+                    Some(entry) if entry.created_ms().saturating_add(keep_ms) > self.now_ms => {}
+                    Some(_) if self.blocked_by_barrier(barriers, range) => {
+                        round.barrier_deferred += 1;
+                    }
+                    Some(entry) => actions.push(Action::Purge(r.clone(), entry.clone())),
+                }
+            }
+
+            if actions.is_empty() {
+                continue;
+            }
+            let token = &token;
+            enum OpOutcome {
+                Skipped,
+                Held,
+                Purged,
+            }
+            let mut results = stream::iter(actions.into_iter().map(|act| async move {
+                match act {
+                    Action::Hold(r) => {
+                        let Ok(proof) = DeleteProof::queue_chunk_unreferenced(
+                            token,
+                            self.chunks,
+                            &r,
+                            min_age_ms,
+                            self.now_ms,
+                        )
+                        .await?
+                        else {
+                            return Ok::<OpOutcome, StoreError>(OpOutcome::Skipped);
+                        };
                         self.trash
                             .hold_in_place(
                                 &EntryId::new(self.now_ms),
@@ -201,23 +247,38 @@ impl Sweep<'_> {
                                 "queue chunk: no QueueChunkRefs holder left (drained, deleted, or orphan)",
                             )
                             .await?;
-                        round.held += 1;
+                        Ok(OpOutcome::Held)
                     }
-                    Some(entry) if entry.created_ms().saturating_add(keep_ms) <= self.now_ms => {
-                        if self.blocked_by_barrier(barriers, range) {
-                            round.barrier_deferred += 1;
-                            continue;
-                        }
-                        let path = self.chunks.path(r);
-                        let n = self.trash.purge_in_place(entry, proof, &[path]).await?;
+                    Action::Purge(r, entry) => {
+                        let Ok(proof) = DeleteProof::queue_chunk_unreferenced(
+                            token,
+                            self.chunks,
+                            &r,
+                            min_age_ms,
+                            self.now_ms,
+                        )
+                        .await?
+                        else {
+                            return Ok(OpOutcome::Skipped);
+                        };
+                        let path = self.chunks.path(&r);
+                        let n = self.trash.purge_in_place(&entry, proof, &[path]).await?;
                         tracing::info!(
                             chunk = ?r,
                             objects = n,
                             "queue: really deleting an unreferenced chunk past its retention time"
                         );
-                        round.purged += 1;
+                        Ok(OpOutcome::Purged)
                     }
-                    Some(_) => {}
+                }
+            }))
+            .buffered(SWEEP_CONCURRENCY);
+
+            while let Some(res) = results.next().await {
+                match res? {
+                    OpOutcome::Skipped => {}
+                    OpOutcome::Held => round.held += 1,
+                    OpOutcome::Purged => round.purged += 1,
                 }
             }
         }
