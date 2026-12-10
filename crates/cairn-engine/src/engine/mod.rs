@@ -46,6 +46,11 @@ pub use query::{lifecycle_slot, lifecycle_stage, lifecycle_status};
 mod artifact_bytes;
 mod audit;
 pub use audit::AuditGuard;
+mod queues;
+pub use queues::{
+    AdvanceChunkOutcome, AppendChunkOutcome, AppendChunkRequest, DeleteStepOutcome, FeedPlan,
+    QueueFeedCommit, QueueToggleOutcome, QueueUpsert, QueueUpsertOutcome,
+};
 mod schedules;
 mod seq;
 mod tenant_purge;
@@ -82,6 +87,9 @@ pub struct Engine<S: RangeStore = cairn_store::SlateDb> {
     /// engine knows — every timed-row write and every deadline scan lowers it.
     /// See [`NextDue`].
     next_due: NextDue,
+    /// Dedicated wake/deadline signal for the per-range `queue_feeder_loop` (separate from
+    /// [`Self::next_due`] so `background_tick::clear` never clears queue deadlines).
+    queue_wake: NextDue,
     /// Processed outbox rows, waiting to be deleted in the next commit.
     pending_outbox_removals: Vec<OutboxRef>,
     /// Processed cross-partition messages, waiting to be deleted in the next commit.
@@ -180,6 +188,9 @@ pub struct Engine<S: RangeStore = cairn_store::SlateDb> {
     /// Off ⇒ the `SegmentedState`/`ValueRefs` tables are empty by construction,
     /// no extra reads.
     values: bool,
+    /// The `queues/table` gate as it was at range open — see `queues.rs`.
+    /// Off ⇒ queue mutations are refused and the feeder loop stays idle.
+    queues: bool,
     /// The segments the shell just PUT for the frame currently going through
     /// [`Self::step_sealed`] — `(sha, gen)`; empty outside that.
     sealed_fresh: Vec<([u8; 32], u64)>,
@@ -189,6 +200,8 @@ pub struct Engine<S: RangeStore = cairn_store::SlateDb> {
     /// The `values/` segment store — the shell PUTs/GETs through it, outside
     /// the engine (D16). `None` = no gate, no sealing.
     value_store: Option<cairn_store::value::ValueStore>,
+    /// The `queues/` chunk store — the shell PUTs/GETs through it, outside the engine (D16).
+    queue_store: Option<cairn_store::queue_chunk::QueueChunkStore>,
     /// The audit row key counter within the term (same `writer_epoch`).
     audit_seq: u64,
     /// Pending audit-row slots per entity — see `audit.rs`.
@@ -273,6 +286,7 @@ impl<S: RangeStore> Engine<S> {
             range,
             pending_timer_removals: Vec::new(),
             next_due: NextDue::default(),
+            queue_wake: NextDue::default(),
             pending_outbox_removals: Vec::new(),
             pending_inbound_removals: Vec::new(),
             pending_signal_removals: Vec::new(),
@@ -302,9 +316,11 @@ impl<S: RangeStore> Engine<S> {
             schedules: false,
             audit: false,
             values: false,
+            queues: false,
             sealed_fresh: Vec::new(),
             sealed_old_bytes: 0,
             value_store: None,
+            queue_store: None,
             audit_seq: 0,
             // Becoming leader: rows of the previous term may still be waiting for export.
             audit_slots: Arc::new(audit::AuditSlots::dirty_at_start()),
@@ -541,6 +557,37 @@ impl<S: RangeStore> Engine<S> {
     /// The `schedules/table` gate this engine was opened with.
     pub fn schedules(&self) -> bool {
         self.schedules
+    }
+
+    /// The cluster's `queues/table` gate as it was at range open
+    /// ([`cairn_store::migrate::ClusterVersion::queues_on`]). Off by default.
+    pub fn with_queues(mut self, on: bool) -> Self {
+        self.queues = on;
+        self
+    }
+
+    /// The `queues/table` gate this engine was opened with.
+    pub fn queues(&self) -> bool {
+        self.queues
+    }
+
+    /// The `queues/` chunk store for this range (shared with the shell for `&Released` I/O).
+    pub fn with_queue_store(
+        mut self,
+        store: Option<cairn_store::queue_chunk::QueueChunkStore>,
+    ) -> Self {
+        self.queue_store = store;
+        self
+    }
+
+    /// The `queues/` chunk store, if configured.
+    pub fn queue_store(&self) -> Option<&cairn_store::queue_chunk::QueueChunkStore> {
+        self.queue_store.as_ref()
+    }
+
+    /// Dedicated wake/deadline handle for `queue_feeder_loop`.
+    pub fn queue_wake(&self) -> NextDue {
+        self.queue_wake.clone()
     }
 
     /// The call-rule marks that invocations created by this engine carry in entry 0.

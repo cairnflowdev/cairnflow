@@ -20,6 +20,7 @@ mod next_due;
 mod outbox;
 pub mod output;
 mod promise;
+pub mod queue;
 pub mod schedule;
 mod status;
 mod tenant_limits;
@@ -29,9 +30,11 @@ pub use {
     chain::ChainedTenants,
     engine::{
         input_head, lifecycle_slot, lifecycle_stage, lifecycle_status, signal_notification,
-        CancelOutcome, CreateOptions, Engine, EngineError, InboundKey, Invocation, InvocationId,
+        AdvanceChunkOutcome, AppendChunkOutcome, AppendChunkRequest, CancelOutcome, CreateOptions,
+        DeleteStepOutcome, Engine, EngineError, FeedPlan, InboundKey, Invocation, InvocationId,
         InvocationKind, JournalRow, ListFilter, ListScan, Listing, OutboxKey, OutboxRef,
-        PromiseOutcome, PurgeOutcome, ReplyTo, RestartOutcome, Result, ResumeOutcome, RowWrite,
+        PromiseOutcome, PurgeOutcome, QueueFeedCommit, QueueToggleOutcome, QueueUpsert,
+        QueueUpsertOutcome, ReplyTo, RestartOutcome, Result, ResumeOutcome, RowWrite,
         ScheduleStamp, ScheduleWrite, SignalRef, Source, StageWrite, Target, VQueueRow, VQueueSlot,
         CANCELLED, HDR_STATE_LOCK, INFRA_STUCK, LIST_SCAN_BUDGET, LIST_SCAN_MAX, LIST_TAG_CHUNK,
         MAX_ATTEMPTS_EXHAUSTED, NO_OBJECT_KEY, QUARANTINED, RECOVER_CHUNK, RESTORE_CHUNK,

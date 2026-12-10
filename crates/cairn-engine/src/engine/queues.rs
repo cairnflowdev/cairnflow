@@ -1,0 +1,1223 @@
+// Copyright (c) The Cairnflow Authors
+// SPDX-License-Identifier: BUSL-1.1
+//! Engine operations for durable ingestion queues (RFC 0001).
+//!
+//! Every operation is bounded (zero O(backlog) scans while holding the engine lock, D16)
+//! and atomic within one SlateDB commit (INV-3).
+
+use {
+    super::*,
+    crate::queue::{
+        next_refill_due_ms, refill_tokens, ChunkStorage, QueueChunkRow, QueueHeadRow,
+        QueueIdempRow, QueueRow, QueueRowError, RateUnit, DEFAULT_IDEMP_TTL_MS,
+        MAX_INLINE_CHUNKS_PER_FIRE, MAX_SEGMENT_CHUNKS_PER_FIRE, UPLOAD_FRESHNESS_MS,
+    },
+    cairn_store::keys as keyspace,
+    std::collections::BTreeMap,
+};
+
+/// Mutable configuration submitted to [`Engine::queue_upsert`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueueUpsert {
+    pub name: String,
+    pub tenant: Option<String>,
+    pub scope: Option<String>,
+    pub service: String,
+    pub handler: String,
+    pub default_key: String,
+    pub limit_key: Option<String>,
+    pub rate_per_sec: u32,
+    pub burst: u32,
+    pub rate_unit: RateUnit,
+    pub batch_size: u32,
+    pub batch_window_ms: u64,
+    pub max_in_flight: u32,
+    pub max_backlog_bytes: u64,
+    pub paused: bool,
+}
+
+/// Outcome of [`Engine::queue_upsert`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QueueUpsertOutcome {
+    Created(QueueRow, QueueHeadRow),
+    Updated(QueueRow, QueueHeadRow),
+    Unchanged(QueueRow, QueueHeadRow),
+    Deleting,
+    Disabled,
+}
+
+/// Request to commit an encoded chunk (inline or already uploaded to S3) to a queue.
+#[derive(Clone, Debug)]
+pub struct AppendChunkRequest {
+    pub expected_epoch: u64,
+    pub count: u32,
+    pub raw_bytes: u64,
+    pub storage: ChunkStorage,
+    /// Leader wall-clock ms when S3 chunk upload began (checked for `ChunkStorage::Segment`).
+    pub upload_started_ms: u64,
+    pub idempotency_hash: Option<[u8; 16]>,
+    pub idempotency_ttl_ms: Option<u64>,
+    pub match_seq: Option<u64>,
+}
+
+/// Outcome of [`Engine::queue_append_chunk`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AppendChunkOutcome {
+    Committed {
+        start_seq: u64,
+        end_seq: u64,
+        tail_seq: u64,
+    },
+    Duplicate {
+        start_seq: u64,
+        end_seq: u64,
+        tail_seq: u64,
+    },
+    Disabled,
+    NotFound,
+    Deleting,
+    EpochMismatch {
+        actual_epoch: u64,
+    },
+    TenantRefused(crate::TenantState),
+    UploadStale,
+    SeqMismatch {
+        expected: u64,
+        actual: u64,
+    },
+    BacklogBytesLimit {
+        limit: u64,
+    },
+}
+
+/// Result of [`Engine::queue_plan_feed`].
+#[derive(Clone, Debug)]
+pub enum FeedPlan {
+    Disabled,
+    Absent,
+    Deleting {
+        old_due: u64,
+        row: QueueRow,
+        head: QueueHeadRow,
+    },
+    Paused {
+        old_due: u64,
+        head: QueueHeadRow,
+    },
+    Empty {
+        old_due: u64,
+        head: QueueHeadRow,
+    },
+    SaturatedInFlight {
+        old_due: u64,
+        row: QueueRow,
+        head: QueueHeadRow,
+    },
+    NeedRefill {
+        old_due: u64,
+        head: QueueHeadRow,
+        next_due_ms: u64,
+    },
+    Ready {
+        row: QueueRow,
+        old_due: u64,
+        head: QueueHeadRow,
+        /// `(start_seq, row)` in ascending `start_seq` order starting at `cursor_chunk_start`.
+        chunks: Vec<(u64, QueueChunkRow)>,
+    },
+}
+
+/// Atomic state transition of a queue's head, retired chunks, and optional `QueueInFlight` row.
+///
+/// Staged either inside `Engine::create` (Path A, 1 commit), inside
+/// [`Engine::queue_commit_remote_fire`] (Path B, 1 commit with `OutboxEntry::QueueFire`), or
+/// inside [`Engine::queue_commit_attached`] (Path A when `admit` returns `Admission::Attached`).
+#[derive(Clone, Debug)]
+pub struct QueueFeedCommit {
+    pub queue_id: InvocationId,
+    pub old_due: u64,
+    pub new_due: u64,
+    pub head: QueueHeadRow,
+    /// `(start_seq, Option<chunk_gen>)` for every chunk completely drained (`end_seq <= cursor_seq`).
+    pub retired_chunks: Vec<(u64, Option<u64>)>,
+    /// When `Some(inv_id)`, writes `Table::QueueInFlight(queue_id, head.queue_epoch, inv_id)`.
+    pub in_flight_inv: Option<InvocationId>,
+}
+
+/// Result of [`Engine::queue_delete_step`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeleteStepOutcome {
+    /// Queue does not exist (already deleted).
+    NotFound,
+    /// More rows remain; `Index::QueueDue` stays armed for the next bounded step.
+    More { deleted_rows: usize },
+    /// Queue and all its rows have been completely removed.
+    Finished { deleted_rows: usize },
+}
+
+/// Result of [`Engine::queue_advance_past_chunk`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AdvanceChunkOutcome {
+    NotFound,
+    Deleting,
+    ChunkNotFound,
+    ChunkMismatch {
+        cursor_chunk_start: Option<u64>,
+    },
+    /// Either dry-run preview (`applied == false`) or applied skip (`applied == true`).
+    Planned {
+        applied: bool,
+        start_seq: u64,
+        end_seq: u64,
+        count: u32,
+        next_cursor_chunk_start: Option<u64>,
+    },
+}
+
+/// Result of [`Engine::queue_pause`] / [`Engine::queue_resume`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QueueToggleOutcome {
+    Disabled,
+    NotFound,
+    Deleting,
+    Updated(Box<QueueRow>, QueueHeadRow),
+}
+
+impl<S: RangeStore> Engine<S> {
+    /// First half of [`cairn_store::proof::DeleteProof::queue_chunk_unreferenced`]: checks
+    /// a bounded candidate batch of `chunk_gen` values via O(1) point GETs on
+    /// `Table::QueueChunkRefs`. No network I/O outside the Db.
+    pub async fn queue_chunks_referenced(
+        &self,
+        tenant: &str,
+        queue_id: InvocationId,
+        queue_epoch: u64,
+        candidates: &[u64],
+    ) -> Result<std::result::Result<cairn_store::proof::QueueChunksChecked, String>> {
+        Ok(cairn_store::proof::queue_chunks_referenced(
+            &self.writer,
+            &self.cluster,
+            tenant,
+            queue_id,
+            queue_epoch,
+            candidates,
+        )
+        .await?)
+    }
+
+    /// Reads queue definition row `id` (`Table::Queues`).
+    pub async fn queue(&self, id: &InvocationId) -> Result<Option<QueueRow>> {
+        let Some(raw) = self.writer.queue(id).await? else {
+            return Ok(None);
+        };
+        Ok(Some(decode_queue_row(&raw)?))
+    }
+
+    /// Reads queue head row `id` (`Table::QueueHead`): `(next_due_ms, head)`.
+    pub async fn queue_head(&self, id: &InvocationId) -> Result<Option<(u64, QueueHeadRow)>> {
+        let Some((due, raw)) = self.writer.queue_head(id).await? else {
+            return Ok(None);
+        };
+        Ok(Some((due, decode_head_row(&raw)?)))
+    }
+
+    /// Reads both `Table::Queues` and `Table::QueueHead` for `id`.
+    pub async fn queue_with_head(
+        &self,
+        id: &InvocationId,
+    ) -> Result<Option<(QueueRow, u64, QueueHeadRow)>> {
+        let Some(row) = self.queue(id).await? else {
+            return Ok(None);
+        };
+        let Some((due, head)) = self.queue_head(id).await? else {
+            return Err(EngineError::Store(StoreError::Corrupt(format!(
+                "queue {} missing QueueHead row",
+                cairn_store::id_hex(id)
+            ))));
+        };
+        Ok(Some((row, due, head)))
+    }
+
+    /// Point-GET on `Table::QueueIdempotency` (used for ingress pre-check before uploading).
+    pub async fn queue_idempotency(
+        &self,
+        id: &InvocationId,
+        epoch: u64,
+        key_hash: &[u8; 16],
+    ) -> Result<Option<QueueIdempRow>> {
+        let Some(raw) = self.writer.queue_idempotency(id, epoch, key_hash).await? else {
+            return Ok(None);
+        };
+        Ok(Some(decode_idemp_row(&raw)?))
+    }
+
+    /// Point-GET on `Table::QueueChunks` at `(id, epoch, start_seq)`.
+    pub async fn queue_chunk(
+        &self,
+        id: &InvocationId,
+        epoch: u64,
+        start_seq: u64,
+    ) -> Result<Option<QueueChunkRow>> {
+        let Some(raw) = self.writer.queue_chunk(id, epoch, start_seq).await? else {
+            return Ok(None);
+        };
+        Ok(Some(decode_chunk_row(&raw)?))
+    }
+
+    /// Bounded 1-key scan returning the `start_seq` of the next chunk strictly after `after_seq`.
+    pub async fn next_queue_chunk_start(
+        &self,
+        id: &InvocationId,
+        epoch: u64,
+        after_start_seq: u64,
+    ) -> Result<Option<u64>> {
+        Ok(self
+            .writer
+            .next_queue_chunk(id, epoch, after_start_seq)
+            .await?
+            .map(|(s, _)| s))
+    }
+
+    /// Creates or updates a durable ingestion queue (`PUT [/scope/{s}]/queues/{name}`).
+    pub async fn queue_upsert(
+        &mut self,
+        id: InvocationId,
+        spec: QueueUpsert,
+        now_ms: u64,
+    ) -> Result<QueueUpsertOutcome> {
+        if !self.queues {
+            return Ok(QueueUpsertOutcome::Disabled);
+        }
+        let existing = self.queue_with_head(&id).await?;
+        match existing {
+            Some((row, _, _)) if row.deleting => Ok(QueueUpsertOutcome::Deleting),
+            Some((mut row, old_due, mut head)) => {
+                let mut next = QueueRow {
+                    name: row.name.clone(),
+                    tenant: row.tenant.clone(),
+                    scope: row.scope.clone(),
+                    queue_epoch: row.queue_epoch,
+                    service: spec.service,
+                    handler: spec.handler,
+                    default_key: spec.default_key,
+                    limit_key: spec.limit_key,
+                    rate_per_sec: spec.rate_per_sec,
+                    burst: spec.burst.max(1),
+                    rate_unit: spec.rate_unit,
+                    batch_size: spec.batch_size.clamp(1, crate::queue::MAX_BATCH_SIZE),
+                    batch_window_ms: spec.batch_window_ms,
+                    max_in_flight: spec.max_in_flight,
+                    max_backlog_bytes: spec.max_backlog_bytes,
+                    paused: spec.paused,
+                    deleting: false,
+                    last_error: if !spec.paused && row.paused {
+                        None
+                    } else {
+                        row.last_error.clone()
+                    },
+                    hash: [0u8; 16],
+                    created_ms: row.created_ms,
+                    updated_ms: now_ms,
+                };
+                next.hash = next.config_hash();
+                if next.hash == row.hash && next.last_error == row.last_error {
+                    return Ok(QueueUpsertOutcome::Unchanged(row, head));
+                }
+                row = next;
+                let cap_milli = (row.burst.max(1) as u64).saturating_mul(1_000);
+                if row.rate_per_sec > 0 {
+                    head.tokens_milli = head.tokens_milli.min(cap_milli);
+                }
+                let new_due = compute_due_after_config(&row, &head, old_due, now_ms);
+                let mut muts = Mutations::new();
+                self.take_audit_for(&id, &mut muts);
+                muts.put_queue(&id, &row.encode()).put_queue_head(
+                    &id,
+                    Some(old_due),
+                    new_due,
+                    &head.encode(),
+                );
+                self.writer.commit(muts).await?;
+                if new_due != u64::MAX {
+                    self.queue_wake.offer(new_due);
+                }
+                Ok(QueueUpsertOutcome::Updated(row, head))
+            }
+            None => {
+                let epoch = fresh_nonzero_epoch();
+                let burst = spec.burst.max(1);
+                let mut row = QueueRow {
+                    name: spec.name,
+                    tenant: spec.tenant,
+                    scope: spec.scope,
+                    queue_epoch: epoch,
+                    service: spec.service,
+                    handler: spec.handler,
+                    default_key: spec.default_key,
+                    limit_key: spec.limit_key,
+                    rate_per_sec: spec.rate_per_sec,
+                    burst,
+                    rate_unit: spec.rate_unit,
+                    batch_size: spec.batch_size.clamp(1, crate::queue::MAX_BATCH_SIZE),
+                    batch_window_ms: spec.batch_window_ms,
+                    max_in_flight: spec.max_in_flight,
+                    max_backlog_bytes: spec.max_backlog_bytes,
+                    paused: spec.paused,
+                    deleting: false,
+                    last_error: None,
+                    hash: [0u8; 16],
+                    created_ms: now_ms,
+                    updated_ms: now_ms,
+                };
+                row.hash = row.config_hash();
+                let head = QueueHeadRow {
+                    queue_epoch: epoch,
+                    tail_seq: 0,
+                    cursor_seq: 0,
+                    cursor_chunk_start: None,
+                    tokens_milli: (burst as u64).saturating_mul(1_000),
+                    last_refill_ms: now_ms,
+                    // Seed fire_seq from queue_epoch so delete+recreate never collides on
+                    // cross-range Table::Inbound dedup key (queue_id, fire_seq).
+                    fire_seq: epoch as u32,
+                    in_flight: 0,
+                    backlog_bytes: 0,
+                    chunk_count: 0,
+                };
+                let mut muts = Mutations::new();
+                self.take_audit_for(&id, &mut muts);
+                muts.put_queue(&id, &row.encode()).put_queue_head(
+                    &id,
+                    None,
+                    u64::MAX,
+                    &head.encode(),
+                );
+                self.writer.commit(muts).await?;
+                Ok(QueueUpsertOutcome::Created(row, head))
+            }
+        }
+    }
+
+    /// Commits one chunk (inline or already PUT to S3) atomically into `id`.
+    pub async fn queue_append_chunk(
+        &mut self,
+        id: InvocationId,
+        req: AppendChunkRequest,
+        now_ms: u64,
+    ) -> Result<AppendChunkOutcome> {
+        if !self.queues {
+            return Ok(AppendChunkOutcome::Disabled);
+        }
+        let Some((row, old_due, mut head)) = self.queue_with_head(&id).await? else {
+            return Ok(AppendChunkOutcome::NotFound);
+        };
+        if row.deleting {
+            return Ok(AppendChunkOutcome::Deleting);
+        }
+        if head.queue_epoch != req.expected_epoch {
+            return Ok(AppendChunkOutcome::EpochMismatch {
+                actual_epoch: head.queue_epoch,
+            });
+        }
+        // Tenant state check (`limited` / `suspended` / `deleting` / `purged` refuse enqueue;
+        // `max-live=` does NOT block enqueue because queued items are not live invocations).
+        let tenant = row.tenant_id();
+        let state = self.tenant_state(&tenant);
+        if state.refuses_new_work() {
+            return Ok(AppendChunkOutcome::TenantRefused(state));
+        }
+
+        // Authoritative idempotency check inside the engine lock.
+        if let Some(hash) = &req.idempotency_hash {
+            if let Some(existing) = self.queue_idempotency(&id, head.queue_epoch, hash).await? {
+                if existing.expires_at_ms > now_ms {
+                    return Ok(AppendChunkOutcome::Duplicate {
+                        start_seq: existing.start_seq,
+                        end_seq: existing.end_seq,
+                        tail_seq: head.tail_seq,
+                    });
+                }
+            }
+        }
+
+        // Orphan-sweep freshness guard (prevents sweep-vs-commit race for segment uploads).
+        if matches!(req.storage, ChunkStorage::Segment { .. })
+            && now_ms.saturating_sub(req.upload_started_ms) >= UPLOAD_FRESHNESS_MS
+        {
+            return Ok(AppendChunkOutcome::UploadStale);
+        }
+
+        if let Some(expected) = req.match_seq {
+            if expected != head.tail_seq {
+                return Ok(AppendChunkOutcome::SeqMismatch {
+                    expected,
+                    actual: head.tail_seq,
+                });
+            }
+        }
+        if row.max_backlog_bytes > 0
+            && head.backlog_bytes.saturating_add(req.raw_bytes) > row.max_backlog_bytes
+        {
+            return Ok(AppendChunkOutcome::BacklogBytesLimit {
+                limit: row.max_backlog_bytes,
+            });
+        }
+
+        let start_seq = head.tail_seq;
+        let end_seq = start_seq.saturating_add(req.count as u64);
+        let chunk_row = QueueChunkRow {
+            count: req.count,
+            committed_ms: now_ms,
+            raw_bytes: req.raw_bytes,
+            storage: req.storage.clone(),
+        };
+
+        head.tail_seq = end_seq;
+        head.backlog_bytes = head.backlog_bytes.saturating_add(req.raw_bytes);
+        head.chunk_count = head.chunk_count.saturating_add(1);
+        if head.cursor_chunk_start.is_none() {
+            head.cursor_chunk_start = Some(start_seq);
+        }
+
+        // Arm Index::QueueDue without stalling full batches or waking paused/saturated queues.
+        let new_due = if !row.paused
+            && !row.deleting
+            && (row.max_in_flight == 0 || head.in_flight < row.max_in_flight)
+        {
+            if head.backlog() >= row.batch_size as u64 {
+                let earliest = next_refill_due_ms(
+                    head.tokens_milli,
+                    head.last_refill_ms,
+                    now_ms,
+                    row.rate_per_sec,
+                    row.burst,
+                    1_000,
+                );
+                old_due.min(earliest)
+            } else if old_due == u64::MAX {
+                now_ms.saturating_add(row.batch_window_ms)
+            } else {
+                old_due
+            }
+        } else {
+            old_due
+        };
+
+        let mut muts = Mutations::new();
+        muts.put_queue_chunk(&id, head.queue_epoch, start_seq, &chunk_row.encode());
+        if let ChunkStorage::Segment { chunk_gen, .. } = req.storage {
+            muts.put_queue_chunk_ref(&id, head.queue_epoch, chunk_gen, start_seq);
+        }
+        if let Some(hash) = &req.idempotency_hash {
+            let ttl = req.idempotency_ttl_ms.unwrap_or(DEFAULT_IDEMP_TTL_MS);
+            let idem = QueueIdempRow {
+                start_seq,
+                end_seq,
+                expires_at_ms: now_ms.saturating_add(ttl),
+            };
+            muts.put_queue_idempotency(&id, head.queue_epoch, hash, &idem.encode());
+        }
+        muts.put_queue_head(&id, Some(old_due), new_due, &head.encode());
+        // Payload-based billing units for new chunk commit (counted only once durable).
+        let units = cairn_store::units::of_payload(req.raw_bytes as usize);
+        muts.meter_units(tenant.as_str(), units);
+
+        self.writer.commit(muts).await?;
+        if new_due != u64::MAX {
+            self.queue_wake.offer(new_due);
+        }
+        Ok(AppendChunkOutcome::Committed {
+            start_seq,
+            end_seq,
+            tail_seq: head.tail_seq,
+        })
+    }
+
+    /// Reads the queue's state and bounded active chunk metadata under the engine lock to
+    /// plan one feed turn (chunk S3 GETs happen outside the engine lock via `&Released`).
+    pub async fn queue_plan_feed(&self, id: &InvocationId, now_ms: u64) -> Result<FeedPlan> {
+        if !self.queues {
+            return Ok(FeedPlan::Disabled);
+        }
+        let Some((row, old_due, head)) = self.queue_with_head(id).await? else {
+            return Ok(FeedPlan::Absent);
+        };
+        if row.deleting {
+            return Ok(FeedPlan::Deleting { old_due, row, head });
+        }
+        if row.paused {
+            return Ok(FeedPlan::Paused { old_due, head });
+        }
+        if head.cursor_seq >= head.tail_seq {
+            return Ok(FeedPlan::Empty { old_due, head });
+        }
+        if row.max_in_flight > 0 && head.in_flight >= row.max_in_flight {
+            return Ok(FeedPlan::SaturatedInFlight { old_due, row, head });
+        }
+        if row.rate_per_sec > 0 {
+            let (avail, _) = refill_tokens(
+                head.tokens_milli,
+                head.last_refill_ms,
+                now_ms,
+                row.rate_per_sec,
+                row.burst,
+            );
+            if avail < 1_000 {
+                let next_due_ms = next_refill_due_ms(
+                    head.tokens_milli,
+                    head.last_refill_ms,
+                    now_ms,
+                    row.rate_per_sec,
+                    row.burst,
+                    1_000,
+                );
+                return Ok(FeedPlan::NeedRefill {
+                    old_due,
+                    head,
+                    next_due_ms,
+                });
+            }
+        }
+        let Some(chunk_start) = head.cursor_chunk_start else {
+            return Ok(FeedPlan::Empty { old_due, head });
+        };
+
+        let mut chunks = Vec::new();
+        let Some(first_raw) = self
+            .writer
+            .queue_chunk(id, head.queue_epoch, chunk_start)
+            .await?
+        else {
+            return Err(EngineError::Store(StoreError::Corrupt(format!(
+                "queue {} missing active chunk row at start_seq {chunk_start}",
+                cairn_store::id_hex(id)
+            ))));
+        };
+        let first = decode_chunk_row(&first_raw)?;
+        let first_end = chunk_start.saturating_add(first.count as u64);
+        let mut avail_items = first_end.saturating_sub(head.cursor_seq);
+        let mut inline_seen = usize::from(matches!(first.storage, ChunkStorage::Inline(_)));
+        let mut segment_seen = usize::from(matches!(first.storage, ChunkStorage::Segment { .. }));
+        chunks.push((chunk_start, first));
+
+        if row.batch_size > 1 && avail_items < row.batch_size as u64 {
+            if let Some(next_from) = chunk_start.checked_add(1) {
+                let scan_cap = MAX_INLINE_CHUNKS_PER_FIRE;
+                let more = self
+                    .writer
+                    .queue_chunks_from(id, head.queue_epoch, next_from, scan_cap)
+                    .await?;
+                for (s, raw) in more {
+                    let c = decode_chunk_row(&raw)?;
+                    match c.storage {
+                        ChunkStorage::Inline(_) => {
+                            if inline_seen >= MAX_INLINE_CHUNKS_PER_FIRE {
+                                break;
+                            }
+                            inline_seen += 1;
+                        }
+                        ChunkStorage::Segment { .. } => {
+                            if segment_seen >= MAX_SEGMENT_CHUNKS_PER_FIRE {
+                                break;
+                            }
+                            segment_seen += 1;
+                        }
+                    }
+                    avail_items = avail_items.saturating_add(c.count as u64);
+                    chunks.push((s, c));
+                    if avail_items >= row.batch_size as u64 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        Ok(FeedPlan::Ready {
+            row,
+            old_due,
+            head,
+            chunks,
+        })
+    }
+
+    /// Stages a [`QueueFeedCommit`] onto `muts` (shared by Path A `Engine::create`, Path A
+    /// `Admission::Attached`, and Path B `OutboxEntry::QueueFire`).
+    pub(super) fn stage_queue_feed(&self, muts: &mut Mutations, commit: &QueueFeedCommit) {
+        for &(start_seq, chunk_gen) in &commit.retired_chunks {
+            muts.delete_queue_chunk(&commit.queue_id, commit.head.queue_epoch, start_seq);
+            if let Some(gen) = chunk_gen {
+                muts.delete_queue_chunk_ref(&commit.queue_id, commit.head.queue_epoch, gen);
+            }
+        }
+        if let Some(inv) = &commit.in_flight_inv {
+            muts.put_queue_in_flight(&commit.queue_id, commit.head.queue_epoch, inv);
+        }
+        muts.put_queue_head(
+            &commit.queue_id,
+            Some(commit.old_due),
+            commit.new_due,
+            &commit.head.encode(),
+        );
+    }
+
+    /// Commits a Path A `Admission::Attached` advance (invocation already existed; advances
+    /// cursor & retires chunks without writing `Table::QueueInFlight` or incrementing `in_flight`).
+    pub async fn queue_commit_attached(&mut self, mut commit: QueueFeedCommit) -> Result<()> {
+        commit.in_flight_inv = None;
+        let new_due = commit.new_due;
+        let mut muts = Mutations::new();
+        self.stage_queue_feed(&mut muts, &commit);
+        self.writer.commit(muts).await?;
+        if new_due != u64::MAX {
+            self.queue_wake.offer(new_due);
+        }
+        Ok(())
+    }
+
+    /// Updates `Index::QueueDue` and `QueueHeadRow` without advancing `cursor_seq` (used for
+    /// `NeedRefill`, `BatchWindowWait`, `Paused`/`Empty`/`SaturatedInFlight` deferrals).
+    pub async fn queue_set_due(
+        &mut self,
+        id: &InvocationId,
+        old_due: u64,
+        new_due: u64,
+        head: &QueueHeadRow,
+    ) -> Result<()> {
+        if old_due == new_due {
+            return Ok(());
+        }
+        let mut muts = Mutations::new();
+        muts.put_queue_head(id, Some(old_due), new_due, &head.encode());
+        self.writer.commit(muts).await?;
+        if new_due != u64::MAX {
+            self.queue_wake.offer(new_due);
+        }
+        Ok(())
+    }
+
+    /// Fail-closed pause on unrecoverable missing/corrupt chunk or permanent target rejection.
+    pub async fn queue_pause_error(
+        &mut self,
+        id: &InvocationId,
+        err: String,
+        now_ms: u64,
+    ) -> Result<bool> {
+        let Some((mut row, old_due, head)) = self.queue_with_head(id).await? else {
+            return Ok(false);
+        };
+        if row.deleting {
+            return Ok(false);
+        }
+        row.paused = true;
+        row.last_error = Some(err);
+        row.updated_ms = now_ms;
+        row.hash = row.config_hash();
+        let mut muts = Mutations::new();
+        muts.put_queue(id, &row.encode()).put_queue_head(
+            id,
+            Some(old_due),
+            u64::MAX,
+            &head.encode(),
+        );
+        self.writer.commit(muts).await?;
+        Ok(true)
+    }
+
+    /// Pauses feeding on `id` (`POST .../pause`). Enqueue continues absorbing bursts.
+    pub async fn queue_pause(
+        &mut self,
+        id: &InvocationId,
+        now_ms: u64,
+    ) -> Result<QueueToggleOutcome> {
+        if !self.queues {
+            return Ok(QueueToggleOutcome::Disabled);
+        }
+        let Some((mut row, old_due, head)) = self.queue_with_head(id).await? else {
+            return Ok(QueueToggleOutcome::NotFound);
+        };
+        if row.deleting {
+            return Ok(QueueToggleOutcome::Deleting);
+        }
+        row.paused = true;
+        row.updated_ms = now_ms;
+        row.hash = row.config_hash();
+        let mut muts = Mutations::new();
+        self.take_audit_for(id, &mut muts);
+        muts.put_queue(id, &row.encode()).put_queue_head(
+            id,
+            Some(old_due),
+            u64::MAX,
+            &head.encode(),
+        );
+        self.writer.commit(muts).await?;
+        Ok(QueueToggleOutcome::Updated(Box::new(row), head))
+    }
+
+    /// Resumes feeding on `id` (`POST .../resume`), clearing `last_error` and re-arming
+    /// `Index::QueueDue` when eligible.
+    pub async fn queue_resume(
+        &mut self,
+        id: &InvocationId,
+        now_ms: u64,
+    ) -> Result<QueueToggleOutcome> {
+        if !self.queues {
+            return Ok(QueueToggleOutcome::Disabled);
+        }
+        let Some((mut row, old_due, head)) = self.queue_with_head(id).await? else {
+            return Ok(QueueToggleOutcome::NotFound);
+        };
+        if row.deleting {
+            return Ok(QueueToggleOutcome::Deleting);
+        }
+        row.paused = false;
+        row.last_error = None;
+        row.updated_ms = now_ms;
+        row.hash = row.config_hash();
+        let new_due = compute_due_after_config(&row, &head, old_due, now_ms);
+        let mut muts = Mutations::new();
+        self.take_audit_for(id, &mut muts);
+        muts.put_queue(id, &row.encode()).put_queue_head(
+            id,
+            Some(old_due),
+            new_due,
+            &head.encode(),
+        );
+        self.writer.commit(muts).await?;
+        if new_due != u64::MAX {
+            self.queue_wake.wake_now();
+        }
+        Ok(QueueToggleOutcome::Updated(Box::new(row), head))
+    }
+
+    /// Marks `id` for crash-safe background deletion (`deleting = true`, `Index::QueueDue = now_ms`).
+    pub async fn queue_mark_deleting(&mut self, id: &InvocationId, now_ms: u64) -> Result<bool> {
+        if !self.queues {
+            return Ok(false);
+        }
+        let Some((mut row, old_due, head)) = self.queue_with_head(id).await? else {
+            return Ok(false);
+        };
+        if !row.deleting {
+            row.deleting = true;
+            row.updated_ms = now_ms;
+            let mut muts = Mutations::new();
+            self.take_audit_for(id, &mut muts);
+            muts.put_queue(id, &row.encode()).put_queue_head(
+                id,
+                Some(old_due),
+                now_ms,
+                &head.encode(),
+            );
+            self.writer.commit(muts).await?;
+            self.queue_wake.wake_now();
+        } else if old_due == u64::MAX {
+            // Re-arm defensively if due somehow became u64::MAX while deleting.
+            let mut muts = Mutations::new();
+            muts.put_queue_head(id, Some(old_due), now_ms, &head.encode());
+            self.writer.commit(muts).await?;
+            self.queue_wake.wake_now();
+        }
+        Ok(true)
+    }
+
+    /// Executes one bounded deletion chunk (at most `limit` row deletes across `QueueChunks`,
+    /// `QueueChunkRefs`, `QueueIdempotency`, and `QueueInFlight`). Once all four tables are
+    /// empty, removes `QueueHead`, `Queues`, and `Index::QueueDue` in one final commit.
+    pub async fn queue_delete_step(
+        &mut self,
+        id: &InvocationId,
+        limit: usize,
+    ) -> Result<DeleteStepOutcome> {
+        let Some((row, old_due, head)) = self.queue_with_head(id).await? else {
+            return Ok(DeleteStepOutcome::NotFound);
+        };
+        if !row.deleting {
+            return Ok(DeleteStepOutcome::NotFound);
+        }
+        let epoch = head.queue_epoch;
+        let cap = limit.max(1);
+        let mut muts = Mutations::new();
+        let mut deleted = 0usize;
+
+        // 1. QueueChunks
+        if deleted < cap {
+            let chunk_keys = self
+                .writer
+                .rows_under(
+                    &keyspace::queue_chunks_prefix(id, epoch),
+                    true,
+                    cap - deleted,
+                )
+                .await?;
+            for (k, _) in chunk_keys {
+                if let Some((_, _, start_seq)) = keyspace::parse_queue_chunk(&k) {
+                    muts.delete_queue_chunk(id, epoch, start_seq);
+                    deleted += 1;
+                }
+            }
+        }
+        // 2. QueueChunkRefs
+        if deleted < cap {
+            let ref_keys = self
+                .writer
+                .rows_under(
+                    &keyspace::queue_chunk_refs_prefix(id, epoch),
+                    true,
+                    cap - deleted,
+                )
+                .await?;
+            for (k, _) in ref_keys {
+                if let Some((_, _, chunk_gen)) = keyspace::parse_queue_chunk_ref(&k) {
+                    muts.delete_queue_chunk_ref(id, epoch, chunk_gen);
+                    deleted += 1;
+                }
+            }
+        }
+        // 3. QueueIdempotency
+        if deleted < cap {
+            let idem_keys = self
+                .writer
+                .rows_under(
+                    &keyspace::queue_idempotency_prefix(id, epoch),
+                    true,
+                    cap - deleted,
+                )
+                .await?;
+            for (k, _) in idem_keys {
+                if let Some((_, _, hash)) = keyspace::parse_queue_idempotency(&k) {
+                    muts.delete_queue_idempotency(id, epoch, &hash);
+                    deleted += 1;
+                }
+            }
+        }
+        // 4. QueueInFlight
+        if deleted < cap {
+            let inflight = self
+                .writer
+                .queue_in_flight_under(id, epoch, cap - deleted)
+                .await?;
+            for inv in inflight {
+                muts.delete_queue_in_flight(id, epoch, &inv);
+                deleted += 1;
+            }
+        }
+
+        if deleted == 0 {
+            muts.remove_queue_head(id, old_due).delete_queue(id);
+            self.writer.commit(muts).await?;
+            return Ok(DeleteStepOutcome::Finished { deleted_rows: 0 });
+        }
+        self.writer.commit(muts).await?;
+        Ok(DeleteStepOutcome::More {
+            deleted_rows: deleted,
+        })
+    }
+
+    /// Operator escape hatch for an unrecoverable missing/corrupt chunk (§10.4): skips past
+    /// `past_start_seq` (must match `head.cursor_chunk_start`), deletes the dangling
+    /// `QueueChunks` + `QueueChunkRefs` rows, updates `cursor_chunk_start`, clears
+    /// `last_error`, and keeps `paused = true` until explicitly resumed.
+    pub async fn queue_advance_past_chunk(
+        &mut self,
+        id: &InvocationId,
+        past_start_seq: u64,
+        apply: bool,
+        now_ms: u64,
+    ) -> Result<AdvanceChunkOutcome> {
+        let Some((mut row, old_due, mut head)) = self.queue_with_head(id).await? else {
+            return Ok(AdvanceChunkOutcome::NotFound);
+        };
+        if row.deleting {
+            return Ok(AdvanceChunkOutcome::Deleting);
+        }
+        if head.cursor_chunk_start != Some(past_start_seq) {
+            return Ok(AdvanceChunkOutcome::ChunkMismatch {
+                cursor_chunk_start: head.cursor_chunk_start,
+            });
+        }
+        let Some(chunk) = self
+            .queue_chunk(id, head.queue_epoch, past_start_seq)
+            .await?
+        else {
+            return Ok(AdvanceChunkOutcome::ChunkNotFound);
+        };
+        let end_seq = past_start_seq.saturating_add(chunk.count as u64);
+        let next_chunk_start = self
+            .next_queue_chunk_start(id, head.queue_epoch, past_start_seq)
+            .await?;
+
+        if !apply {
+            return Ok(AdvanceChunkOutcome::Planned {
+                applied: false,
+                start_seq: past_start_seq,
+                end_seq,
+                count: chunk.count,
+                next_cursor_chunk_start: next_chunk_start,
+            });
+        }
+
+        head.cursor_seq = head.cursor_seq.max(end_seq).min(head.tail_seq);
+        head.cursor_chunk_start = next_chunk_start;
+        head.backlog_bytes = head.backlog_bytes.saturating_sub(chunk.raw_bytes);
+        head.chunk_count = head.chunk_count.saturating_sub(1);
+        row.paused = true;
+        row.last_error = None;
+        row.updated_ms = now_ms;
+        row.hash = row.config_hash();
+
+        let mut muts = Mutations::new();
+        self.take_audit_for(id, &mut muts);
+        muts.delete_queue_chunk(id, head.queue_epoch, past_start_seq);
+        if let ChunkStorage::Segment { chunk_gen, .. } = chunk.storage {
+            muts.delete_queue_chunk_ref(id, head.queue_epoch, chunk_gen);
+        }
+        muts.put_queue(id, &row.encode()).put_queue_head(
+            id,
+            Some(old_due),
+            u64::MAX,
+            &head.encode(),
+        );
+        self.writer.commit(muts).await?;
+        Ok(AdvanceChunkOutcome::Planned {
+            applied: true,
+            start_seq: past_start_seq,
+            end_seq,
+            count: chunk.count,
+            next_cursor_chunk_start: next_chunk_start,
+        })
+    }
+
+    /// Bounded key-order cursor scrub of expired `Table::QueueIdempotency` rows.
+    /// Returns `(deleted_count, next_cursor)` (`None` when the prefix wrapped around).
+    pub async fn queue_scrub_idempotency(
+        &mut self,
+        id: &InvocationId,
+        epoch: u64,
+        after: Option<[u8; 16]>,
+        now_ms: u64,
+        limit: usize,
+    ) -> Result<(usize, Option<[u8; 16]>)> {
+        let rows = self
+            .writer
+            .queue_idempotency_after(id, epoch, after, limit)
+            .await?;
+        let next = if rows.len() == limit {
+            rows.last().map(|(h, _)| *h)
+        } else {
+            None
+        };
+        let mut muts = Mutations::new();
+        let mut deleted = 0usize;
+        for (hash, raw) in rows {
+            if let Ok(row) = QueueIdempRow::decode(&raw) {
+                if row.expires_at_ms <= now_ms {
+                    muts.delete_queue_idempotency(id, epoch, &hash);
+                    deleted += 1;
+                }
+            }
+        }
+        if deleted > 0 {
+            self.writer.commit(muts).await?;
+        }
+        Ok((deleted, next))
+    }
+
+    /// Bounded self-healing reconciliation for `Table::QueueInFlight` (§5.4.5): scans only
+    /// this queue's prefix (bounded by `max_in_flight.max(64) + 64`), prunes any invocation
+    /// already terminal or purged, reconciles `QueueHeadRow.in_flight`, and re-arms
+    /// `Index::QueueDue` if unblocked. Returns the number of drifted rows/counts healed.
+    pub async fn queue_reconcile_inflight(
+        &mut self,
+        id: &InvocationId,
+        now_ms: u64,
+    ) -> Result<u64> {
+        let Some((row, old_due, mut head)) = self.queue_with_head(id).await? else {
+            return Ok(0);
+        };
+        if row.deleting {
+            return Ok(0);
+        }
+        let scan_cap = (row.max_in_flight as usize).saturating_add(256).max(256);
+        let entries = self
+            .writer
+            .queue_in_flight_under(id, head.queue_epoch, scan_cap)
+            .await?;
+        // If the prefix exceeded scan_cap, do not overwrite in_flight with a truncated count;
+        // still prune any stale rows found in this slice.
+        let complete = entries.len() < scan_cap;
+        let mut muts = Mutations::new();
+        let mut stale = 0u64;
+        let mut live = 0u32;
+        for inv in entries {
+            let is_live = self.status(&inv).await?.is_some_and(|s| !s.is_terminal());
+            if is_live {
+                live = live.saturating_add(1);
+            } else {
+                muts.delete_queue_in_flight(id, head.queue_epoch, &inv);
+                stale = stale.saturating_add(1);
+            }
+        }
+        let mut drift = stale;
+        let mut changed_head = false;
+        if complete && head.in_flight != live {
+            drift = drift.saturating_add(head.in_flight.abs_diff(live) as u64);
+            head.in_flight = live;
+            changed_head = true;
+        } else if !complete && stale > 0 {
+            head.in_flight = head.in_flight.saturating_sub(stale as u32);
+            changed_head = true;
+        }
+        if drift == 0 && !changed_head {
+            return Ok(0);
+        }
+        let new_due = if old_due == u64::MAX
+            && !row.paused
+            && !row.deleting
+            && head.cursor_seq < head.tail_seq
+            && (row.max_in_flight == 0 || head.in_flight < row.max_in_flight)
+        {
+            now_ms
+        } else {
+            old_due
+        };
+        muts.put_queue_head(id, Some(old_due), new_due, &head.encode());
+        self.writer.commit(muts).await?;
+        if new_due != u64::MAX {
+            self.queue_wake.wake_now();
+        }
+        Ok(drift)
+    }
+
+    /// Queues due at or before `now_ms`, scanning after optional cursor `after` (exclusive).
+    /// Cleans stale index rows and updates `queue_wake` with `next_due`.
+    pub async fn due_queues_after(
+        &mut self,
+        now_ms: u64,
+        after: Option<(u64, InvocationId)>,
+        limit: usize,
+    ) -> Result<Vec<(u64, InvocationId, QueueHeadRow)>> {
+        let got = self.writer.due_queues_after(now_ms, after, limit).await?;
+        self.queue_wake.offer_scanned(got.next_due);
+        self.forget_stale(got.stale).await?;
+        let mut out = Vec::with_capacity(got.rows.len());
+        for (due, id, raw) in got.rows {
+            match QueueHeadRow::decode(&raw) {
+                Ok(head) => out.push((due, id, head)),
+                Err(e) => tracing::warn!(
+                    queue = %cairn_store::id_hex(&id),
+                    error = %e,
+                    "unreadable queue head row — skipped"
+                ),
+            }
+        }
+        Ok(out)
+    }
+
+    /// One bounded page of this range's queues via `Index::QueueDue`, returning
+    /// `(rows, next_cursor)` for `GET /queues` and `GET /internal/queues/counts`.
+    #[allow(clippy::type_complexity)]
+    pub async fn list_queues_page(
+        &self,
+        after: Option<(u64, InvocationId)>,
+        limit: usize,
+    ) -> Result<(
+        Vec<(u64, InvocationId, QueueRow, QueueHeadRow)>,
+        Option<(u64, InvocationId)>,
+    )> {
+        let index = self.writer.queue_index_after(after, limit).await?;
+        let next = if index.len() == limit {
+            index.last().copied()
+        } else {
+            None
+        };
+        let mut out = Vec::with_capacity(index.len());
+        for (due, id) in index {
+            if let Some((row, head_due, head)) = self.queue_with_head(&id).await? {
+                if head_due == due {
+                    out.push((due, id, row, head));
+                }
+            }
+        }
+        Ok((out, next))
+    }
+
+    /// Bounded per-tenant `(queue_count, backlog_bytes)` aggregation for one page of
+    /// `Index::QueueDue` (callers paginate across chunks releasing the engine between pages).
+    pub async fn queue_counts_page(
+        &self,
+        after: Option<(u64, InvocationId)>,
+        limit: usize,
+    ) -> Result<(BTreeMap<String, (u64, u64)>, Option<(u64, InvocationId)>)> {
+        let (rows, next) = self.list_queues_page(after, limit).await?;
+        let mut counts: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+        for (_, _, row, head) in rows {
+            if row.deleting {
+                continue;
+            }
+            let tenant = row.tenant.unwrap_or_else(|| "default".to_string());
+            let entry = counts.entry(tenant).or_default();
+            entry.0 = entry.0.saturating_add(1);
+            entry.1 = entry.1.saturating_add(head.backlog_bytes);
+        }
+        Ok((counts, next))
+    }
+}
+
+fn compute_due_after_config(row: &QueueRow, head: &QueueHeadRow, old_due: u64, now_ms: u64) -> u64 {
+    if row.paused || row.deleting || head.cursor_seq >= head.tail_seq {
+        return u64::MAX;
+    }
+    if row.max_in_flight > 0 && head.in_flight >= row.max_in_flight {
+        return u64::MAX;
+    }
+    if head.backlog() >= row.batch_size as u64 {
+        let earliest = next_refill_due_ms(
+            head.tokens_milli,
+            head.last_refill_ms,
+            now_ms,
+            row.rate_per_sec,
+            row.burst,
+            1_000,
+        );
+        old_due.min(earliest)
+    } else if old_due == u64::MAX {
+        now_ms.saturating_add(row.batch_window_ms)
+    } else {
+        old_due
+    }
+}
+
+fn fresh_nonzero_epoch() -> u64 {
+    let mut buf = [0u8; 8];
+    cairn_store::entropy::fill(&mut buf);
+    let e = u64::from_le_bytes(buf);
+    if e == 0 {
+        1
+    } else {
+        e
+    }
+}
+
+fn decode_queue_row(raw: &[u8]) -> Result<QueueRow> {
+    QueueRow::decode(raw).map_err(|e: QueueRowError| {
+        EngineError::Store(StoreError::Corrupt(format!("queue row: {e}")))
+    })
+}
+
+fn decode_head_row(raw: &[u8]) -> Result<QueueHeadRow> {
+    QueueHeadRow::decode(raw).map_err(|e: QueueRowError| {
+        EngineError::Store(StoreError::Corrupt(format!("queue head row: {e}")))
+    })
+}
+
+fn decode_chunk_row(raw: &[u8]) -> Result<QueueChunkRow> {
+    QueueChunkRow::decode(raw).map_err(|e: QueueRowError| {
+        EngineError::Store(StoreError::Corrupt(format!("queue chunk row: {e}")))
+    })
+}
+
+fn decode_idemp_row(raw: &[u8]) -> Result<QueueIdempRow> {
+    QueueIdempRow::decode(raw).map_err(|e: QueueRowError| {
+        EngineError::Store(StoreError::Corrupt(format!("queue idempotency row: {e}")))
+    })
+}

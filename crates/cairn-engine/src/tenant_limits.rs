@@ -188,6 +188,12 @@ pub struct TenantLimit {
     /// Maximum total artifact bytes of the tenant — one counting tick late
     /// ([`TenantUsage::artifact_bytes`]).
     pub max_artifact_bytes: Option<u64>,
+    /// Maximum number of durable ingestion queues of the tenant (`PUT /queues/{n}`).
+    pub max_queues: Option<u32>,
+    /// Maximum total uncompressed backlog bytes across all durable queues of the tenant.
+    pub max_queue_bytes: Option<u64>,
+    /// Maximum single enqueue request body bytes (default 2 MiB).
+    pub max_queue_batch_bytes: Option<u64>,
     /// The instant of the most recent permit-refusal episode (`refused-ms=`):
     /// when the tenant entered a permit-refusing state — or the instant of the
     /// previous episode, when that episode's timed rows may still be waiting.
@@ -215,6 +221,10 @@ pub struct TenantUsage {
     /// node's last count: `PUT /schedules` reads this instead of listing the
     /// whole cluster every time.
     pub schedules: u64,
+    /// The tenant's number of durable ingestion queues over every range that answered.
+    pub queues: u64,
+    /// Total uncompressed backlog bytes across all durable ingestion queues of the tenant.
+    pub queue_bytes: u64,
 }
 
 impl TenantLimit {
@@ -241,6 +251,9 @@ impl TenantLimit {
             max_state_keys: self.max_state_keys.or(d.max_state_keys),
             max_stream_ram: self.max_stream_ram.or(d.max_stream_ram),
             max_artifact_bytes: self.max_artifact_bytes.or(d.max_artifact_bytes),
+            max_queues: self.max_queues.or(d.max_queues),
+            max_queue_bytes: self.max_queue_bytes.or(d.max_queue_bytes),
+            max_queue_batch_bytes: self.max_queue_batch_bytes.or(d.max_queue_batch_bytes),
             refused_ms: self.refused_ms,
             lifted_ms: self.lifted_ms,
         }
@@ -315,6 +328,14 @@ impl TenantLimits {
             .filter(|max| self.usage(tenant).artifact_bytes >= *max)
     }
 
+    /// A durable queue enqueue of `tenant` is refused: the total queue backlog bytes have
+    /// reached `max-queue-bytes=`.
+    pub fn queue_bytes_full(&self, tenant: &TenantId) -> Option<u64> {
+        self.of(tenant)
+            .max_queue_bytes
+            .filter(|max| self.usage(tenant).queue_bytes >= *max)
+    }
+
     /// Every tenant the scheduler grants no permits to (`Suspended`, `Deleting`,
     /// `Purged`).
     pub fn turns_refused(&self) -> impl Iterator<Item = &TenantId> {
@@ -338,12 +359,19 @@ impl TenantLimits {
 pub struct TenantLimitsSource {
     generation: Arc<AtomicU64>,
     current: Arc<RwLock<Arc<TenantLimits>>>,
+    changed: Arc<tokio::sync::Notify>,
 }
 
 impl TenantLimitsSource {
     /// The current generation: changes every time [`Self::replace`] swaps in a different snapshot.
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
+    }
+
+    /// Wait until either limits or usage counts change (used by `queue_feeder_loop` to clear
+    /// FL-24 in-RAM deferrals immediately without polling delay).
+    pub fn changed(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.changed)
     }
 
     pub fn snapshot(&self) -> Arc<TenantLimits> {
@@ -366,6 +394,7 @@ impl TenantLimitsSource {
             if **c != next {
                 *c = Arc::new(next);
                 self.generation.fetch_add(1, Ordering::AcqRel);
+                self.changed.notify_waiters();
             }
         }
     }
@@ -381,6 +410,7 @@ impl TenantLimitsSource {
                     defaults: c.defaults,
                 });
                 self.generation.fetch_add(1, Ordering::AcqRel);
+                self.changed.notify_waiters();
             }
         }
     }
@@ -485,6 +515,7 @@ mod tests {
                 live: 2,
                 artifact_bytes: 7,
                 schedules: 1,
+                ..Default::default()
             },
         )]);
         s.replace_usage(usage.clone());
