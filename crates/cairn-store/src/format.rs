@@ -437,6 +437,20 @@ pub const OBJECT_POLICIES: &[ObjectPolicy] = &[
         read: ReadMode::Strict,
         why: "raw bytes; written once with Create",
     },
+    ObjectPolicy {
+        object: "ext/cluster/<rel>",
+        header: "",
+        read: ReadMode::Lenient,
+        why: "cluster-scoped state owned by a node extension: core never reads or overwrites it; \
+              absent ≡ no extension state; included in cluster backups (not copied by `cairn-ctl fork`)",
+    },
+    ObjectPolicy {
+        object: "ext/tenants/<tenant>/<rel>",
+        header: "",
+        read: ReadMode::Lenient,
+        why: "tenant-scoped state owned by a node extension: core never reads or overwrites it; \
+              absent ≡ no extension state; reclaimed automatically on tenant purge (`PrefixKind::Ext`)",
+    },
 ];
 
 /// The rule of `object` (named as in the `object` column of [`OBJECT_POLICIES`]).

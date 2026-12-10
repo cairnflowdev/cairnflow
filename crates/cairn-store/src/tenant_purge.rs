@@ -41,6 +41,8 @@ pub enum PrefixKind {
     Values,
     /// `queues/<t>/` — chunks of durable ingestion queues.
     Queues,
+    /// `ext/tenants/<t>/` — tenant-scoped state owned by node extensions.
+    Ext,
     /// `audit/tenant/<t>/` (deleted together with the purge).
     Audit,
     /// `deployments/<t>/`.
@@ -66,11 +68,12 @@ pub enum PrefixKind {
 }
 
 impl PrefixKind {
-    pub const ALL: [PrefixKind; 14] = [
+    pub const ALL: [PrefixKind; 15] = [
         PrefixKind::Archive,
         PrefixKind::Artifacts,
         PrefixKind::Values,
         PrefixKind::Queues,
+        PrefixKind::Ext,
         PrefixKind::Audit,
         PrefixKind::Deployments,
         PrefixKind::Metering,
@@ -90,6 +93,7 @@ impl PrefixKind {
             PrefixKind::Artifacts => "artifacts",
             PrefixKind::Values => "values",
             PrefixKind::Queues => "queues",
+            PrefixKind::Ext => "ext",
             PrefixKind::Audit => "audit",
             PrefixKind::Deployments => "deployments",
             PrefixKind::Metering => "metering",
@@ -120,6 +124,7 @@ impl PrefixKind {
     pub fn path(self, root: &Path, tenant: &TenantId) -> Path {
         let rel = match self {
             PrefixKind::Audit => format!("{}/{tenant}", crate::audit::DIR),
+            PrefixKind::Ext => format!("ext/tenants/{tenant}"),
             k => format!("{}/{tenant}", k.name()),
         };
         if root.as_ref().is_empty() {
@@ -800,6 +805,7 @@ mod tests {
                 "cell/artifacts/acme",
                 "cell/values/acme",
                 "cell/queues/acme",
+                "cell/ext/tenants/acme",
                 "cell/audit/tenant/acme",
                 "cell/deployments/acme",
                 "cell/metering/acme",

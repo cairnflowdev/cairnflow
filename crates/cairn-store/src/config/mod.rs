@@ -131,6 +131,15 @@ pub struct ObjectStores {
     trash_seen: crate::trash::Seen,
 }
 
+/// Which object-storage tier [`ObjectStores::map_stores`] is wrapping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoreTier {
+    /// Main store: SSTs, manifests, cluster registries, artifacts, values, queues.
+    Main,
+    /// Dedicated WAL store (only visited when configured separately from `Main`).
+    Wal,
+}
+
 impl ObjectStores {
     /// Both tiers on the same store — the `Dev / single node` shape.
     pub fn single(main: StoreLocation) -> Self {
@@ -148,6 +157,22 @@ impl ObjectStores {
             data_dir: None,
             trash_seen: Default::default(),
         }
+    }
+
+    /// Wraps the underlying [`ObjectStore`] of the main tier (and of the separate WAL
+    /// tier, when configured) with `f`. Call **before** [`Self::with_disk_cache`] so the
+    /// disk cache sits above the wrapped store.
+    pub fn map_stores(
+        self,
+        f: impl Fn(StoreTier, Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore>,
+    ) -> Self {
+        let main_store = f(StoreTier::Main, Arc::clone(self.main.store()));
+        let main = self.main.wrap(main_store);
+        let wal = self.wal.map(|w| {
+            let wal_store = f(StoreTier::Wal, Arc::clone(w.store()));
+            w.wrap(wal_store)
+        });
+        Self { main, wal, ..self }
     }
 
     /// **The only node on a local directory**: the main store is `file://` ⇒ take the exclusive

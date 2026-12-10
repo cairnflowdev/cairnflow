@@ -87,8 +87,8 @@ pub use {
         atomic_put_by_scheme, split_keeps_l0_headroom, verified_gcs_endpoint, verified_s3_endpoint,
         verified_s3_server, warm_sst_metadata, CloseMark, CompactionWatch, DbCacheSnapshot,
         FullCompaction, ObjectStores, PollIntervals, RangeCheckpoint, RangePins, RangeRefs,
-        RangeSize, StoreLocation, DEFAULT_FLUSH_INTERVAL, DEFAULT_OPEN_DB_BOUND, DEFAULT_POLLS,
-        S3_CLIENT_RETRY_TIMEOUT, WARM_MEM_DEADLINE,
+        RangeSize, StoreLocation, StoreTier, DEFAULT_FLUSH_INTERVAL, DEFAULT_OPEN_DB_BOUND,
+        DEFAULT_POLLS, S3_CLIENT_RETRY_TIMEOUT, WARM_MEM_DEADLINE,
     },
     deployments::{
         check_id as check_deployment_id, CatalogDoc, DeploymentStore, LoadedCatalog,
