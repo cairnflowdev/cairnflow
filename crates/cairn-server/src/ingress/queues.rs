@@ -162,7 +162,7 @@ struct PutQueueBody {
     #[serde(default, alias = "max_backlog_bytes")]
     max_backlog_bytes: u64,
     #[serde(default)]
-    paused: bool,
+    paused: Option<bool>,
 }
 
 fn parse_put_body(
@@ -370,11 +370,18 @@ async fn put_inner(
     )
     .await?
     {
-        QueueAnswer::Put { view, created, .. } => {
+        QueueAnswer::Put {
+            view,
+            created,
+            changed,
+        } => {
             if created {
                 st.note_queue_delta(&tenant, 1, 0);
             }
-            Ok(Json(render(&view)))
+            let mut out = render(&view);
+            out["created"] = created.into();
+            out["changed"] = changed.into();
+            Ok(Json(out))
         }
         other => Err(unexpected(other)),
     }
@@ -841,6 +848,11 @@ async fn enqueue_inner(
                         "messages[{idx}] header key must be 1..={MAX_HEADER_KEY_BYTES} bytes"
                     )));
                 }
+                if axum::http::header::HeaderName::from_bytes(k.as_bytes()).is_err() {
+                    return Err(bad(format!(
+                        "messages[{idx}] header name {k:?} is not a valid HTTP header name"
+                    )));
+                }
                 if k.to_ascii_lowercase().starts_with("cairnflow-") {
                     return Err(bad(format!(
                         "messages[{idx}] header {k:?} uses reserved prefix \"cairnflow-\""
@@ -849,6 +861,11 @@ async fn enqueue_inner(
                 if v.len() > MAX_HEADER_VALUE_BYTES {
                     return Err(bad(format!(
                         "messages[{idx}] header {k:?} value exceeds {MAX_HEADER_VALUE_BYTES} bytes"
+                    )));
+                }
+                if axum::http::header::HeaderValue::from_str(&v).is_err() {
+                    return Err(bad(format!(
+                        "messages[{idx}] header {k:?} value is not a valid HTTP header value"
                     )));
                 }
                 hdrs.push((k, v));
@@ -894,7 +911,7 @@ async fn enqueue_inner(
                 ),
             ));
         }
-        raw_bytes = raw_bytes.saturating_add(item.payload.len() as u64);
+        raw_bytes = raw_bytes.saturating_add(cairn_store::queue_chunk::item_encoded_bytes(&item));
         items.push(item);
     }
 
@@ -948,8 +965,9 @@ async fn enqueue_inner(
     }
 
     let count = items.len() as u32;
+    let inline_bytes = cairn_store::queue_chunk::chunk_uncompressed_bytes(&items);
     let use_inline =
-        (raw_bytes as usize) <= INLINE_THRESHOLD_BYTES && items.len() < INLINE_THRESHOLD_ITEMS;
+        (inline_bytes as usize) <= INLINE_THRESHOLD_BYTES && items.len() < INLINE_THRESHOLD_ITEMS;
     let pk = cairn_store::partition_key_of(&id);
     let mut expected_epoch = view.row.queue_epoch;
 

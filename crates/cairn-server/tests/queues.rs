@@ -1086,3 +1086,251 @@ async fn follower_forward_does_not_upload_orphan_chunk() -> Result<()> {
     a.node.shutdown().await;
     r
 }
+
+/// 9. `PUT` returns `created`/`changed`, preserves `paused` (and `lastError`) when `paused` is
+///    omitted, rejects invalid HTTP header names/values, and charges encoded header bytes against
+///    both `maxBacklogBytes` and the inline threshold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn put_preserves_paused_returns_flags_and_validates_headers_and_bytes() -> Result<()> {
+    let sdk = FakeSdk::builder()
+        .service("Echo", "run", vec![Step::output("ok")])
+        .spawn()
+        .await?;
+    let bucket = common::bucket();
+    let node = common::start_led(single_cfg(&bucket)).await?;
+    let url = node.url();
+    let http = Client::new();
+
+    let r = common::within(
+        DEADLINE,
+        "put tri-state paused + headers + encoded bytes",
+        async {
+            common::register(&url, &sdk.url).await?;
+
+            // Create paused queue -> created=true, changed=true.
+            let (st, q) = call_json(http.put(format!("{url}/queues/cfgq")).json(&json!({
+                "target": { "service": "Echo", "handler": "run" },
+                "maxBacklogBytes": 8192,
+                "paused": true,
+            })))
+            .await?;
+            ensure!(
+                st == StatusCode::OK
+                    && q["created"] == true
+                    && q["changed"] == true
+                    && q["paused"] == true,
+                "create: {st} {q}"
+            );
+
+            // Re-PUT omitting `paused` with identical config -> paused stays true, created=false, changed=false.
+            let (st, q) = call_json(http.put(format!("{url}/queues/cfgq")).json(&json!({
+                "target": { "service": "Echo", "handler": "run" },
+                "maxBacklogBytes": 8192,
+            })))
+            .await?;
+            ensure!(
+                st == StatusCode::OK
+                    && q["created"] == false
+                    && q["changed"] == false
+                    && q["paused"] == true,
+                "unchanged omitting paused: {st} {q}"
+            );
+
+            // Re-PUT omitting `paused` with updated `ratePerSec` -> paused STILL true, changed=true.
+            let (st, q) = call_json(http.put(format!("{url}/queues/cfgq")).json(&json!({
+                "target": { "service": "Echo", "handler": "run" },
+                "ratePerSec": 10,
+                "maxBacklogBytes": 8192,
+            })))
+            .await?;
+            ensure!(
+                st == StatusCode::OK
+                    && q["created"] == false
+                    && q["changed"] == true
+                    && q["paused"] == true,
+                "update omitting paused: {st} {q}"
+            );
+
+            // Invalid HTTP header name & value (CRLF / whitespace) are rejected synchronously with 400.
+            let (st, _) = call_json(http.post(format!("{url}/queues/cfgq/messages")).json(
+                &json!({
+                    "messages": [{ "body": {}, "headers": { "bad header": "ok" } }]
+                }),
+            ))
+            .await?;
+            ensure!(st == StatusCode::BAD_REQUEST, "bad header name: {st}");
+
+            let (st, _) = call_json(http.post(format!("{url}/queues/cfgq/messages")).json(
+                &json!({
+                    "messages": [{ "body": {}, "headers": { "x-ok": "line1\r\nEvil: 1" } }]
+                }),
+            ))
+            .await?;
+            ensure!(st == StatusCode::BAD_REQUEST, "CRLF header value: {st}");
+
+            // Header-heavy single item with tiny body (`{}`) exceeding 4 KiB MUST take the segment S3
+            // path (not inline WAL) AND count full encoded bytes against `backlogBytes` / `maxBacklogBytes`.
+            let big_hdr = "v".repeat(3000);
+            let (st, enq) = call_json(http.post(format!("{url}/queues/cfgq/messages")).json(
+                &json!({
+                    "messages": [{
+                        "body": {},
+                        "headers": { "x-h1": big_hdr, "x-h2": "w".repeat(2500) }
+                    }]
+                }),
+            ))
+            .await?;
+            ensure!(
+                st == StatusCode::OK && enq["endSeq"] == 1,
+                "header-heavy enqueue: {st} {enq}"
+            );
+
+            // Must have been stored as a segment object on S3 (> 4 KiB encoded), not inline!
+            let chunk_store = QueueChunkStore::new(bucket_store(&bucket), &Path::default());
+            let (dirs, _) = chunk_store.list_page(None, 100).await?;
+            let chunk_objs: usize = dirs.iter().map(|d| d.chunks.len()).sum();
+            ensure!(
+            chunk_objs == 1,
+            "expected header-heavy >4KiB batch to spill to S3 segment, got {chunk_objs} objects"
+        );
+
+            let (_, view) = call_json(http.get(format!("{url}/queues/cfgq"))).await?;
+            let backlog_bytes = view["backlogBytes"].as_u64().unwrap_or(0);
+            ensure!(
+                backlog_bytes >= 5500,
+                "backlogBytes must include headers, got {backlog_bytes}"
+            );
+
+            // A second 3 KiB header-only item pushes backlogBytes > 8192 -> 429 queue_bytes_limit!
+            let (st, err) = call_json(http.post(format!("{url}/queues/cfgq/messages")).json(
+                &json!({
+                    "messages": [{
+                        "body": {},
+                        "headers": { "x-h3": "z".repeat(3000) }
+                    }]
+                }),
+            ))
+            .await?;
+            ensure!(
+                st == StatusCode::TOO_MANY_REQUESTS && err["code"] == "queue_bytes_limit",
+                "expected 429 queue_bytes_limit on header-heavy batch, got {st} {err}"
+            );
+
+            // Explicit `paused: false` resumes the queue and drains the 1 item.
+            let (st, q) = call_json(http.put(format!("{url}/queues/cfgq")).json(&json!({
+                "target": { "service": "Echo", "handler": "run" },
+                "ratePerSec": 10,
+                "maxBacklogBytes": 8192,
+                "paused": false,
+            })))
+            .await?;
+            ensure!(
+                st == StatusCode::OK && q["paused"] == false && q["changed"] == true,
+                "explicit resume: {st} {q}"
+            );
+            wait_until("cfgq drained", Duration::from_secs(15), || async {
+                let (_, q) = call_json(http.get(format!("{url}/queues/cfgq"))).await?;
+                Ok(q["cursorSeq"] == 1 && q["backlog"] == 0)
+            })
+            .await?;
+            Ok(())
+        },
+    )
+    .await;
+
+    node.shutdown().await;
+    r
+}
+
+/// 10. `queue::delete_live` restore tripwire: when a trash hold entry exists for a chunk that
+///     is still referenced by `Table::QueueChunkRefs`, `Sweep::once` refuses to purge, removes
+///     (restores) the hold entry, and leaves the live chunk intact on object storage.
+#[cfg(feature = "testkit")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queue_sweep_releases_live_hold_and_keeps_chunk() -> Result<()> {
+    let sdk = FakeSdk::builder()
+        .service("Echo", "run", vec![Step::output("ok")])
+        .spawn()
+        .await?;
+    let bucket = common::bucket();
+    let mut cfg = single_cfg(&bucket);
+    cfg.queue_sweep = None;
+    let node = common::start_led(cfg).await?;
+    let url = node.url();
+    let http = Client::new();
+
+    let r = common::within(DEADLINE, "queue::delete_live restore tripwire", async {
+        common::register(&url, &sdk.url).await?;
+        let (st, _) = call_json(http.put(format!("{url}/queues/liveq")).json(&json!({
+            "target": { "service": "Echo", "handler": "run" },
+            "paused": true,
+        })))
+        .await?;
+        ensure!(st == StatusCode::OK);
+
+        let msgs: Vec<Value> = (0..40).map(|i| json!({ "body": { "i": i } })).collect();
+        let (st, _) = call_json(
+            http.post(format!("{url}/queues/liveq/messages"))
+                .json(&json!({ "messages": msgs })),
+        )
+        .await?;
+        ensure!(st == StatusCode::OK);
+
+        let store = bucket_store(&bucket);
+        let chunk_store = QueueChunkStore::new(Arc::clone(&store), &Path::default());
+        let (dirs, _) = chunk_store.list_page(None, 100).await?;
+        ensure!(dirs.len() == 1 && dirs[0].chunks.len() == 1);
+        let d = &dirs[0];
+        let live_ref = cairn_store::queue_chunk::QueueChunkRef {
+            tenant: d.tenant.clone(),
+            pk: d.pk,
+            queue_id: d.queue_id,
+            epoch: d.epoch,
+            chunk_gen: d.chunks[0].0,
+        };
+
+        // Plant a mistaken in-place hold entry for the still-referenced chunk.
+        let trash = bucket_stores(&bucket).main_trash();
+        let now_ms = cairn_store::entropy::now_ms();
+        let entry_id = cairn_store::trash::EntryId::new(now_ms);
+        let proof = cairn_store::proof::DeleteProof::assume(
+            cairn_store::trash::Subject::QueueChunk(live_ref.clone()),
+        );
+        trash
+            .hold_in_place(&entry_id, &proof, "simulated mistaken hold")
+            .await?;
+        ensure!(trash.entries().await?.len() == 1);
+
+        // Even past retention, Sweep::once must detect the chunk is still live, fire release(),
+        // remove the hold entry, and keep the live chunk intact.
+        let mut cursor = None;
+        let sweep = Sweep {
+            chunks: &chunk_store,
+            prefix: &Path::default(),
+            trash: &trash,
+            cluster: &node.cluster,
+            handles: &node.partitions,
+            min_age: Duration::from_secs(3600),
+            keep: Duration::from_secs(3600),
+            now_ms: now_ms + 20_000_000,
+        };
+        let round = sweep.once(&mut cursor).await?;
+        ensure!(
+            round.released == 1 && round.purged == 0 && round.held == 0,
+            "expected release tripwire on live hold, got {round:?}"
+        );
+        ensure!(
+            trash.entries().await?.is_empty(),
+            "hold entry must be restored (removed)"
+        );
+        ensure!(
+            chunk_store.get_raw(&live_ref).await?.is_some(),
+            "live chunk object must remain intact on S3"
+        );
+        Ok(())
+    })
+    .await;
+
+    node.shutdown().await;
+    r
+}

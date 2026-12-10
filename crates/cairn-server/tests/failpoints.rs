@@ -14969,8 +14969,8 @@ async fn queue_crash_after_put_mid_delete_and_after_fire_recover_cleanly() -> Re
             );
 
             // 3. Arm `queue::delete::after_mark` (1*return): first DELETE fails after marking
-            //    `deleting = true`; background `queue_feeder_loop` (or a retry DELETE) finishes
-            //    reclaiming the queue cleanly so no zombie `deleting` row remains.
+            //    `deleting = true`. Do NOT retry DELETE: verify the background `queue_feeder_loop`
+            //    reaper itself completes deletion so no zombie `deleting` row remains.
             let (code, body) =
                 call(http.post(&fp).bearer_auth(ADMIN_KEY).json(
                     &json!({ "name": "queue::delete::after_mark", "action": "1*return(boom)" }),
@@ -14991,18 +14991,6 @@ async fn queue_crash_after_put_mid_delete_and_after_fire_recover_cleanly() -> Re
                 "expected 5xx from delete::after_mark, got {code}"
             );
 
-            let (code, body) = call(
-                http.delete(format!("{url}/queues/crashq"))
-                    .bearer_auth(ADMIN_KEY),
-            )
-            .await?;
-            ensure!(
-                matches!(
-                    code,
-                    StatusCode::OK | StatusCode::ACCEPTED | StatusCode::NOT_FOUND
-                ),
-                "retry delete after mark: {code} {body}"
-            );
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
             loop {
                 let (code, _) = call(
@@ -15015,7 +15003,7 @@ async fn queue_crash_after_put_mid_delete_and_after_fire_recover_cleanly() -> Re
                 }
                 ensure!(
                     tokio::time::Instant::now() < deadline,
-                    "queue still exists after delete: {code}"
+                    "background reaper failed to finish deleting queue after crash: {code}"
                 );
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }

@@ -368,7 +368,7 @@ async fn tenant_purge_removes_all_queue_tables_without_unattributed_rows() {
                     batch_window_ms: 0,
                     max_in_flight: 0,
                     max_backlog_bytes: 0,
-                    paused: false,
+                    paused: Some(false),
                 },
                 T0,
             )

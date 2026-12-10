@@ -2474,3 +2474,124 @@ async fn max_schedules_counts_past_other_tenants_rows() -> Result<()> {
     )
     .await
 }
+
+/// Durable ingestion queue tenant limits: `max-queues=`, `max-queue-bytes=`, and
+/// `max-queue-batch-bytes=` are enforced on `PUT /queues/{name}` and `POST /queues/{name}/messages`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queue_tenant_limits_enforce_max_queues_bytes_and_batch_bytes() -> Result<()> {
+    let sdk = napper().spawn().await?;
+    let bucket = common::bucket();
+    let node = authed_one_range(&bucket).await?;
+    let url = node.node.url();
+    within(
+        Duration::from_secs(60),
+        "durable queue tenant limits",
+        async {
+            let acme = As::tenant(&url, "acme", "admin").await?;
+            acme.register(&sdk.url).await?;
+            set_limits(
+                &As::admin(&url),
+                "acme",
+                json!({
+                    "maxQueues": 2,
+                    "maxQueueBytes": 4096,
+                    "maxQueueBatchBytes": 2048,
+                }),
+            )
+            .await?;
+
+            let put_q = |name: &str, rate: u32| {
+                let acme = acme.clone();
+                let url = url.clone();
+                let name = name.to_string();
+                async move {
+                    acme.send(acme.http.put(format!("{url}/queues/{name}")).json(&json!({
+                        "target": { "service": "Echo", "handler": "hi" },
+                        "ratePerSec": rate,
+                        "paused": true,
+                    })))
+                    .await
+                }
+            };
+
+            // 1. max-queues=2: two queues succeed, updating an existing queue still succeeds,
+            //    creating a 3rd queue returns 409 queues_limit.
+            let (c1, v1) = put_q("q1", 0).await?;
+            ensure!(
+                c1 == StatusCode::OK && v1["created"] == true && v1["changed"] == true,
+                "q1: {c1} {v1}"
+            );
+            let (c2, v2) = put_q("q2", 0).await?;
+            ensure!(
+                c2 == StatusCode::OK && v2["created"] == true,
+                "q2: {c2} {v2}"
+            );
+
+            let (cu, vu) = put_q("q1", 5).await?;
+            ensure!(
+                cu == StatusCode::OK && vu["created"] == false && vu["changed"] == true,
+                "update at cap: {cu} {vu}"
+            );
+
+            let (c3, v3) = put_q("q3", 0).await?;
+            ensure!(
+                c3 == StatusCode::CONFLICT && v3["code"] == "queues_limit",
+                "3rd queue must hit max-queues: {c3} {v3}"
+            );
+
+            // 2. max-queue-batch-bytes=2048: single request > 2048 bytes returns 413 payload_too_large.
+            let (cb, vb) = acme
+                .send(
+                    acme.http
+                        .post(format!("{url}/queues/q1/messages"))
+                        .json(&json!({
+                            "messages": [{ "body": { "pad": "a".repeat(2500) } }]
+                        })),
+                )
+                .await?;
+            ensure!(
+                cb == StatusCode::PAYLOAD_TOO_LARGE && vb["code"] == "payload_too_large",
+                "oversized batch must hit max-queue-batch-bytes: {cb} {vb}"
+            );
+
+            // 3. max-queue-bytes=4096: header-heavy enqueues count full encoded bytes across
+            //    the tenant's queues and reject once the cap would be exceeded.
+            for i in 0..3 {
+                let (ce, ve) = acme
+                    .send(
+                        acme.http
+                            .post(format!("{url}/queues/q1/messages"))
+                            .json(&json!({
+                                "messages": [{
+                                    "body": {},
+                                    "headers": { "x-pad": format!("{i}-{}", "h".repeat(1300)) }
+                                }]
+                            })),
+                    )
+                    .await?;
+                ensure!(
+                    ce == StatusCode::OK,
+                    "enqueue {i} within 4096 cap: {ce} {ve}"
+                );
+            }
+            let (cl, vl) = acme
+                .send(
+                    acme.http
+                        .post(format!("{url}/queues/q2/messages"))
+                        .json(&json!({
+                            "messages": [{
+                                "body": {},
+                                "headers": { "x-pad": "z".repeat(1300) }
+                            }]
+                        })),
+                )
+                .await?;
+            ensure!(
+                cl == StatusCode::TOO_MANY_REQUESTS && vl["code"] == "queue_bytes_limit",
+                "tenant backlog across q1+q2 must hit max-queue-bytes: {cl} {vl}"
+            );
+            Ok(())
+        },
+    )
+    .await
+}

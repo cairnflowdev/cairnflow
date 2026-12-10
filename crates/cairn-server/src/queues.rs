@@ -42,7 +42,7 @@ pub struct PutQueue {
     pub batch_window_ms: u64,
     pub max_in_flight: u32,
     pub max_backlog_bytes: u64,
-    pub paused: bool,
+    pub paused: Option<bool>,
 }
 
 /// A durable ingestion queue command dispatched to the owning range actor.

@@ -1408,6 +1408,36 @@ impl<S: RangeStore> PartitionWriter<S> {
         Ok(out)
     }
 
+    /// Bounded expiry-order scan of [`Table::QueueIdempExpiry`] for `(id, epoch)` with
+    /// `expires_at_ms <= now_ms`, returning at most `limit` pairs `(expires_at_ms, key_hash)`.
+    pub async fn queue_idemp_expired(
+        &self,
+        id: &InvocationId,
+        epoch: u64,
+        now_ms: u64,
+        limit: usize,
+    ) -> Result<Vec<(u64, [u8; 16])>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let lo = keyspace::queue_idemp_expiry_prefix(id, epoch);
+        let hi = keyspace::queue_idemp_expiry_upper_bound(id, epoch, now_ms);
+        if lo >= hi {
+            return Ok(Vec::new());
+        }
+        let mut s = self.scan_range(lo, hi, true).await?;
+        let mut out = Vec::new();
+        while out.len() < limit {
+            let Some(kv) = s.next().await? else {
+                break;
+            };
+            if let Some((_, _, exp, hash)) = keyspace::parse_queue_idemp_expiry(&kv.key) {
+                out.push((exp, hash));
+            }
+        }
+        Ok(out)
+    }
+
     /// Whether a [`Table::QueueInFlight`] row exists for `(id, epoch, inv)`.
     pub async fn queue_in_flight_exists(
         &self,

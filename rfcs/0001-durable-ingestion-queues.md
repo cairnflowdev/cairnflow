@@ -1,6 +1,6 @@
 # RFC 0001: Durable Ingestion Queues (Segment-Backed)
 
-- **Status:** Draft
+- **Status:** Implemented
 - **Target format:** `DATA_FORMAT = 10` (frozen; gated behind migration step 13 `queues/table` with `queues=on` in `cluster-version`, plus one `OBJECT_POLICIES` entry)
 - **Crates touched:** `cairn-store`, `cairn-engine`, `cairn-server`, `cairn-query`, `sdk/*`
 
@@ -509,5 +509,10 @@ Each behavior change follows the `test:` (marked `#[ignore = "red until ..."]`) 
 1. **Online `cairn queue advance` & read-only `cairn-ctl verify` (§5.4.5, §7.5, §10.4):**
    - `cairn-ctl verify` stays strictly read-only across the repository (matching `AGENTS.md` and `ctl/value_check.rs`): it reports `queue_orphan`, `queue_dangling`, and `queue_inflight_drift` findings without opening or mutating live range DBs. Self-healing of `Table::QueueInFlight` drift runs online on the range leader inside `queue_feeder_loop` (`Engine::queue_reconcile_inflight`, raising `cairnflow_invariant_violations_total{check="queue_inflight_drift"}` when drift is healed).
    - Skipping a missing or corrupt active chunk (§10.4) is exposed online through the live range leader via `POST [/scope/{scope}]/queues/{name}/advance` (`Operate` capability, dry-run by default `apply: false`, audited in `Table::Audit` when `apply: true`) and the `cairn queue advance <name> [--scope <scope>] --past-chunk <start_seq> [--apply]` CLI command, rather than an offline `cairn-ctl` command writing directly to a range DB.
-2. **HTTP JSON field naming (§6.1):**
+2. **HTTP JSON field naming & `PUT` semantics (§6.1):**
    - HTTP JSON request and response bodies follow Cairnflow's existing camelCase API convention (`ratePerSec`, `batchSize`, `batchWindowMs`, `maxInFlight`, `maxBacklogBytes`, `tailSeq`, `cursorSeq`, `inFlight`, `backlogBytes`, `chunkCount`, `startSeq`, `endSeq`, `lastError`), while request bodies also accept snake_case aliases (`rate_per_sec`, `batch_size`, `idempotency_key`, `match_seq`, `body_base64`, `past_chunk`) for ergonomic compatibility.
+   - `PUT [/scope/{scope}]/queues/{name}` treats `paused` as tri-state: absent defaults to `false` on creation and preserves the current `paused` flag and `lastError` on update; only an explicit `paused: false` resumes a paused queue and clears `lastError`. The response includes `created` and `changed` booleans (matching `PUT /schedules/{name}`).
+3. **Expiry-order idempotency scrubbing (`Table::QueueIdempExpiry` `0x25`, §5.3.4):**
+   - Alongside `Table::QueueIdempotency` (`0x22`, Bulk), every idempotent enqueue writes a companion expiry-ordered row in `Table::QueueIdempExpiry` (`0x25`, Bulk, keyed by `(queue_id, epoch, expires_at_ms BE, key_hash)`). The background scrubber deletes expired entries strictly in expiry order in bounded commits (`IDEMP_SCRUB_LIMIT = 512`, up to 16 commits per pass with fast catch-up when more expired rows remain), keeping `Table::QueueIdempotency` bounded by its TTL at arbitrary enqueue request rates without scanning live rows or bloating `Region::Hot`.
+4. **Full encoded item byte accounting & strict HTTP header validation (§5.1, §6.2, §7.3):**
+   - Enqueue byte accounting (`raw_bytes`, `backlogBytes`, `maxBacklogBytes`, `max-queue-bytes=`, metering units, and the `4 KiB` inline fast-path threshold) charges the full uncompressed `cairnflow-qchunk/1` item/envelope size (payload + `object_key` + headers + framing), not payload alone. Per-item headers are validated against HTTP `HeaderName` and `HeaderValue` rules in addition to length caps and the reserved `cairnflow-*` prefix check.

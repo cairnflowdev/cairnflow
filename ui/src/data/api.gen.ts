@@ -5442,6 +5442,7 @@ export interface components {
       batchWindowMs?: number;
       maxInFlight?: number;
       maxBacklogBytes?: number;
+      /** When omitted on PUT: defaults to false on creation and preserves the existing pause state (and lastError) on update. */
       paused?: boolean;
     };
     Queue: {
@@ -5469,6 +5470,10 @@ export interface components {
       chunkCount: number;
       createdAt: number;
       updatedAt: number;
+      /** PUT: true when a new queue was created */
+      created?: boolean;
+      /** PUT: true when the queue definition changed */
+      changed?: boolean;
     };
     QueueList: {
       queues: (components["schemas"]["Queue"])[];

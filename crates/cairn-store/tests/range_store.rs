@@ -491,6 +491,9 @@ async fn queue_readers_and_rebuild_derived<H: Harness>(mut h: H) {
         .put_queue_chunk_ref(&q1, 7, 9001, 0)
         .put_queue_idempotency(&q1, 7, &[1; 16], b"idem1")
         .put_queue_idempotency(&q1, 7, &[2; 16], b"idem2")
+        .put_queue_idemp_expiry(&q1, 7, 100, &[2; 16])
+        .put_queue_idemp_expiry(&q1, 7, 200, &[1; 16])
+        .put_queue_idemp_expiry(&q1, 7, 500, &[3; 16])
         .put_queue_in_flight(&q1, 7, &inv_a)
         .put_queue_in_flight(&q1, 7, &inv_b);
     w.commit(m).await.unwrap();
@@ -557,6 +560,15 @@ async fn queue_readers_and_rebuild_derived<H: Harness>(mut h: H) {
         .await
         .unwrap();
     assert_eq!(id2, vec![([2; 16], b(b"idem2"))]);
+    assert_eq!(
+        w.queue_idemp_expired(&q1, 7, 200, 1).await.unwrap(),
+        vec![(100, [2; 16])]
+    );
+    assert_eq!(
+        w.queue_idemp_expired(&q1, 7, 200, 10).await.unwrap(),
+        vec![(100, [2; 16]), (200, [1; 16])]
+    );
+    assert_eq!(w.queue_idemp_expired(&q1, 7, 99, 10).await.unwrap(), vec![]);
     assert_eq!(
         w.queue_in_flight_under(&q1, 7, 1).await.unwrap(),
         vec![inv_a]
