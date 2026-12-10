@@ -1336,3 +1336,18 @@ async fn takeover_of_a_dead_bootstrapper_still_writes_the_gate() {
         "has cluster.conf ⇒ no longer new"
     );
 }
+
+#[tokio::test]
+#[ignore = "red until queues/table gate #13"]
+async fn fresh_bucket_enables_queues_gate_and_min_binary_13() {
+    let root = Path::from("");
+    let fresh: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let cv = migrate::run_cluster(&fresh, &root, alone("a"), migrate::MIGRATIONS, POLL)
+        .await
+        .unwrap();
+    let encoded = String::from_utf8(cv.encode()).unwrap();
+    assert!(
+        cv.min_binary >= 13 && encoded.contains("queues=on\n"),
+        "expected queues=on and min_binary >= 13 on fresh bucket, got:\n{encoded}"
+    );
+}

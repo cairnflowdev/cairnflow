@@ -2533,3 +2533,37 @@ async fn old_binary_keeps_lift_marks_and_new_binary_does_not_misfire() -> Result
     b.shutdown().await;
     r
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "red until queues/table gate #13"]
+async fn lower_min_binary_refuses_to_drop_below_queues_gate_floor() -> Result<()> {
+    use slatedb::object_store::{
+        memory::InMemory, path::Path as ObjPath, ObjectStore, ObjectStoreExt, PutPayload,
+    };
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    store
+        .put(
+            &ObjPath::from("cluster-version"),
+            PutPayload::from(
+                "cairnflow-cluster-version/1\nversion=2\nmin_binary=13\nvalues=on\nqueues=on\n",
+            ),
+        )
+        .await?;
+    let cli = cairn_server::ctl::Ctl::new(cairn_store::ObjectStores::single(
+        cairn_store::StoreLocation::from_store(store.clone(), "", "memory://"),
+    ));
+    let opts = cairn_server::ctl::RepairOptions {
+        apply: true,
+        force: false,
+        who: "test@upgrade".into(),
+        command: "cairn-ctl cluster lower-min-binary --apply".into(),
+        expect_version: None,
+        now_ms: cairn_store::entropy::now_ms(),
+    };
+    let rep = cli.lower_min_binary(&opts).await?;
+    ensure!(
+        !rep.applied && rep.after.contains("min_binary=13\n"),
+        "lower-min-binary must not drop below 13 while queues=on: {rep:?}"
+    );
+    Ok(())
+}
