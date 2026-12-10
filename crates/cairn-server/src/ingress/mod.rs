@@ -82,6 +82,9 @@ pub(crate) use schedules::schedule_counts;
 // Durable ingestion queues (RFC 0001).
 mod queues;
 pub(crate) use queues::queue_counts;
+pub use queues::{
+    QueueEnqueueAck, QueueEnqueueRequest, QueueIngress, QueueIngressError, QueueMessage,
+};
 // The tenant's public request-identity keys.
 mod identity;
 // The cell's OIDC relying party configuration.
