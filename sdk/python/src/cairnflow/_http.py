@@ -473,10 +473,19 @@ class Transport:
                 at = self.url
                 followed = False
                 continue
-            if res.status == 429 and "id" not in res.json_object() and not last:
-                after = retry_after_s(res.header("retry-after"), 1.0)
+            if res.status == 429 and not last:
+                obj = res.json_object()
+                if "id" not in obj and obj.get("code") != "queue_bytes_limit":
+                    after = retry_after_s(res.header("retry-after"), 1.0)
+                    await res.aclose()
+                    await self._wait(max(0.0, after) * 1000, started)
+                    continue
+            if res.status == 504 and merged.get("idempotency-key", "").strip() and not last:
                 await res.aclose()
-                await self._wait(max(0.0, after) * 1000, started)
+                resent = True
+                await self._wait(backoff_ms(attempt), started)
+                at = self.url
+                followed = False
                 continue
             return Sent(res, at, resent)
 

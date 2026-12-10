@@ -592,6 +592,145 @@ export interface SchedulesClient {
   list(opts?: TargetOptions): Promise<ScheduleList>;
 }
 
+/** Target of a durable ingestion queue: service/handler, plus an optional default key. */
+export interface QueueTarget {
+  readonly service: string;
+  readonly handler: string;
+  readonly key?: string;
+}
+
+/** Definition for `PUT [/scope/{scope}]/queues/{name}`. */
+export interface QueueDefinition {
+  readonly target: QueueTarget;
+  readonly limitKey?: string;
+  /** Token bucket refill rate (0 = unlimited). */
+  readonly ratePerSec?: number;
+  /** Token bucket burst capacity (defaults to `max(ratePerSec, 1)`). */
+  readonly burst?: number;
+  /** `"invocations"` (default) or `"messages"`. */
+  readonly rateUnit?: "invocations" | "messages";
+  /** Items per fired invocation (`1..=1000`, default 1). */
+  readonly batchSize?: number;
+  /** Max wait (ms) to accumulate a partial batch before firing (0 = fire immediately). */
+  readonly batchWindowMs?: number;
+  /** Max concurrent live invocations (scoped queues only; 0 = unlimited). */
+  readonly maxInFlight?: number;
+  /** Per-queue backlog byte cap (0 = unlimited). */
+  readonly maxBacklogBytes?: number;
+  readonly paused?: boolean;
+}
+
+/** A durable ingestion queue as returned by the server. */
+export interface QueueView {
+  readonly name: string;
+  readonly id: string;
+  readonly scope?: string;
+  readonly target: QueueTarget;
+  readonly limitKey?: string;
+  readonly ratePerSec: number;
+  readonly burst: number;
+  readonly rateUnit: "invocations" | "messages";
+  readonly batchSize: number;
+  readonly batchWindowMs: number;
+  readonly maxInFlight: number;
+  readonly maxBacklogBytes: number;
+  readonly paused: boolean;
+  readonly deleting: boolean;
+  readonly tailSeq: number;
+  readonly cursorSeq: number;
+  readonly backlog: number;
+  readonly inFlight: number;
+  readonly backlogBytes: number;
+  readonly chunkCount: number;
+  readonly lastError?: string;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+  readonly created?: boolean;
+  readonly changed?: boolean;
+}
+
+export interface QueueList {
+  readonly queues: readonly QueueView[];
+  readonly partial: boolean;
+  readonly missing: readonly string[];
+  readonly missingRanges: readonly number[];
+  readonly truncatedRanges?: readonly number[];
+}
+
+/** One item in `POST [/scope/{scope}]/queues/{name}/messages`. */
+export interface QueueMessage {
+  readonly key?: string;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly body?: unknown;
+  readonly bodyBase64?: string;
+}
+
+/** Options for `enqueue()`. */
+export interface EnqueueOptions {
+  /** Idempotency key; when omitted, a UUID is generated and kept across every retry attempt. */
+  readonly idempotencyKey?: string;
+  /** Compare-and-swap precondition against `tailSeq` (`409 seq_mismatch` on mismatch). */
+  readonly matchSeq?: number;
+  readonly signal?: AbortSignal;
+}
+
+/** Reply to `POST [/scope/{scope}]/queues/{name}/messages`. */
+export interface EnqueueAck {
+  readonly startSeq: number;
+  readonly endSeq: number;
+  readonly tailSeq: number;
+  readonly deduplicated: boolean;
+}
+
+/** Reply to `DELETE [/scope/{scope}]/queues/{name}`. */
+export interface QueueDeleteAck {
+  readonly deleted: boolean;
+  readonly deleting: boolean;
+}
+
+/** Reply to `POST [/scope/{scope}]/queues/{name}/advance`. */
+export interface QueueAdvanceAck {
+  readonly applied: boolean;
+  readonly startSeq: number;
+  readonly endSeq: number;
+  readonly count: number;
+  readonly nextCursorChunkStart: number | null;
+}
+
+/** Handle to one durable ingestion queue (`client.queue(name, opts?)`). */
+export interface QueueHandle {
+  /** Enqueues a batch of messages; auto-generates an `Idempotency-Key` when omitted. */
+  enqueue(messages: readonly QueueMessage[], opts?: EnqueueOptions): Promise<EnqueueAck>;
+  /** `undefined` when absent. */
+  get(): Promise<QueueView | undefined>;
+  pause(): Promise<QueueView>;
+  resume(): Promise<QueueView>;
+  /** `undefined` when absent. */
+  delete(): Promise<QueueDeleteAck | undefined>;
+  /** Dry-run by default (`apply: false`); skips past a missing/corrupt chunk when `apply: true`. */
+  advance(pastChunk: number, opts?: { readonly apply?: boolean }): Promise<QueueAdvanceAck>;
+}
+
+/** `c.queues` — durable ingestion queues of the key's tenant. */
+export interface QueuesClient {
+  put(name: string, def: QueueDefinition, opts?: TargetOptions): Promise<QueueView>;
+  get(name: string, opts?: TargetOptions): Promise<QueueView | undefined>;
+  delete(name: string, opts?: TargetOptions): Promise<QueueDeleteAck | undefined>;
+  pause(name: string, opts?: TargetOptions): Promise<QueueView>;
+  resume(name: string, opts?: TargetOptions): Promise<QueueView>;
+  enqueue(
+    name: string,
+    messages: readonly QueueMessage[],
+    opts?: TargetOptions & EnqueueOptions,
+  ): Promise<EnqueueAck>;
+  advance(
+    name: string,
+    pastChunk: number,
+    opts?: TargetOptions & { readonly apply?: boolean },
+  ): Promise<QueueAdvanceAck>;
+  list(opts?: TargetOptions): Promise<QueueList>;
+}
+
 export interface Client {
   /** Plain service (no key). */
   service<D extends ServiceLike = ServiceLike>(name: string, opts?: TargetOptions): ServiceClient<D>;
@@ -612,6 +751,10 @@ export interface Client {
   promise(service: string, key: string, name: string, opts?: TargetOptions): PromiseHandle;
   /** Server-side schedules. */
   readonly schedules: SchedulesClient;
+  /** Durable ingestion queues. */
+  readonly queues: QueuesClient;
+  /** Handle for a single durable ingestion queue. */
+  queue(name: string, opts?: TargetOptions): QueueHandle;
 }
 
 /** Raw output bytes (a string) ⇒ a value: JSON if it parses, otherwise the string itself; empty ⇒ `undefined`. */
@@ -923,6 +1066,63 @@ export function connect(opts: ConnectOptions): Client {
         },
         list: async (o) => json<ScheduleList>(await send(base(o), "GET")),
       } satisfies SchedulesClient;
+    })(),
+    ...(() => {
+      const base = (o: TargetOptions | undefined) =>
+        `${o?.scope === undefined ? "" : `/scope/${encodeURIComponent(o.scope)}`}/queues`;
+      const one = (name: string, o: TargetOptions | undefined) => `${base(o)}/${encodeURIComponent(name)}`;
+      const send = async (
+        path: string,
+        method: string,
+        body?: unknown,
+        extra: Record<string, string> = {},
+        signal?: AbortSignal,
+      ) => {
+        const init: RequestInit = { method, headers: { ...extra } };
+        if (body !== undefined) {
+          init.body = JSON.stringify(body);
+          (init.headers as Record<string, string>)["content-type"] = "application/json";
+        }
+        if (signal !== undefined) init.signal = signal;
+        return (await transport.request(path, init)).res;
+      };
+      const orMissing = async <T, M>(res: Response, missing: M): Promise<T | M> => {
+        if (res.status === 404) {
+          await res.body?.cancel();
+          return missing;
+        }
+        return json<T>(res);
+      };
+      const queues: QueuesClient = {
+        put: async (name, def, o) => json<QueueView>(await send(one(name, o), "PUT", def)),
+        get: async (name, o) => orMissing<QueueView, undefined>(await send(one(name, o), "GET"), undefined),
+        delete: async (name, o) =>
+          orMissing<QueueDeleteAck, undefined>(await send(one(name, o), "DELETE"), undefined),
+        pause: async (name, o) => json<QueueView>(await send(`${one(name, o)}/pause`, "POST")),
+        resume: async (name, o) => json<QueueView>(await send(`${one(name, o)}/resume`, "POST")),
+        enqueue: async (name, messages, o) => {
+          const key = o?.idempotencyKey ?? globalThis.crypto.randomUUID();
+          const body: Record<string, unknown> = { messages };
+          if (o?.matchSeq !== undefined) body["matchSeq"] = o.matchSeq;
+          return json<EnqueueAck>(
+            await send(`${one(name, o)}/messages`, "POST", body, { "idempotency-key": key }, o?.signal),
+          );
+        },
+        advance: async (name, pastChunk, o) =>
+          json<QueueAdvanceAck>(
+            await send(`${one(name, o)}/advance`, "POST", { pastChunk, apply: o?.apply ?? false }),
+          ),
+        list: async (o) => json<QueueList>(await send(base(o), "GET")),
+      };
+      const queue = (name: string, o?: TargetOptions): QueueHandle => ({
+        enqueue: (messages, eo) => queues.enqueue(name, messages, { ...o, ...eo }),
+        get: () => queues.get(name, o),
+        pause: () => queues.pause(name, o),
+        resume: () => queues.resume(name, o),
+        delete: () => queues.delete(name, o),
+        advance: (pastChunk, ao) => queues.advance(name, pastChunk, { ...o, ...ao }),
+      });
+      return { queues, queue };
     })(),
     promise: (service, key, name, o) => {
       const prefix = o?.scope === undefined ? "" : `/scope/${encodeURIComponent(o.scope)}`;

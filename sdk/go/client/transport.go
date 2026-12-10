@@ -297,12 +297,26 @@ func (t *transport) request(ctx context.Context, r request) (*sent, error) {
 			followed = false
 			continue
 		}
-		if res.status == http.StatusTooManyRequests && !hasField(res.object(), "id") && !last {
-			after := retryAfter(res.header, time.Second)
+		if res.status == http.StatusTooManyRequests && !last {
+			obj := res.object()
+			code, _ := stringField(obj, "code")
+			if !hasField(obj, "id") && code != "queue_bytes_limit" {
+				after := retryAfter(res.header, time.Second)
+				res.close()
+				if err := t.wait(ctx, after, started); err != nil {
+					return nil, err
+				}
+				continue
+			}
+		}
+		if res.status == http.StatusGatewayTimeout && strings.TrimSpace(r.header.Get("Idempotency-Key")) != "" && !last {
 			res.close()
-			if err := t.wait(ctx, after, started); err != nil {
+			resent = true
+			if err := t.wait(ctx, backoff(attempt), started); err != nil {
 				return nil, err
 			}
+			at = t.base
+			followed = false
 			continue
 		}
 		return &sent{res: res, node: at, resent: resent}, nil

@@ -65,7 +65,7 @@ import re
 import ssl
 import time
 import uuid
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any, Final, Literal, NotRequired, TypedDict
@@ -347,6 +347,86 @@ class ScheduleTarget:
     service: str
     handler: str
     key: str | None = None
+
+
+class QueueTargetView(TypedDict):
+    service: str
+    handler: str
+    key: NotRequired[str]
+
+
+@dataclass(frozen=True)
+class QueueTarget:
+    """Target of a durable ingestion queue: service/handler, plus an optional default key."""
+
+    service: str
+    handler: str
+    key: str | None = None
+
+
+class QueueView(TypedDict):
+    """A durable ingestion queue as returned by the server."""
+
+    name: str
+    id: str
+    scope: NotRequired[str]
+    target: QueueTargetView
+    limitKey: NotRequired[str]
+    ratePerSec: int
+    burst: int
+    rateUnit: str
+    batchSize: int
+    batchWindowMs: int
+    maxInFlight: int
+    maxBacklogBytes: int
+    paused: bool
+    deleting: bool
+    tailSeq: int
+    cursorSeq: int
+    backlog: int
+    inFlight: int
+    backlogBytes: int
+    chunkCount: int
+    lastError: NotRequired[str]
+    createdAt: int
+    updatedAt: int
+    created: NotRequired[bool]
+    changed: NotRequired[bool]
+
+
+class QueueList(TypedDict):
+    queues: list[QueueView]
+    partial: bool
+    missing: list[str]
+    missingRanges: list[int]
+    truncatedRanges: NotRequired[list[int]]
+
+
+class QueueMessage(TypedDict, total=False):
+    key: str
+    headers: Mapping[str, str]
+    body: Any
+    bodyBase64: str
+
+
+class EnqueueAck(TypedDict):
+    startSeq: int
+    endSeq: int
+    tailSeq: int
+    deduplicated: bool
+
+
+class QueueDeleteAck(TypedDict):
+    deleted: bool
+    deleting: bool
+
+
+class QueueAdvanceAck(TypedDict):
+    applied: bool
+    startSeq: int
+    endSeq: int
+    count: int
+    nextCursorChunkStart: int | None
 
 
 # ---------------------------------------------------------------------------
@@ -851,6 +931,172 @@ class SchedulesClient:
         return v
 
 
+class QueuesClient:
+    """``client.queues``: durable ingestion queues of the key's tenant."""
+
+    def __init__(self, core: _Core) -> None:
+        self._core = core
+
+    @staticmethod
+    def _base(scope: str | None) -> str:
+        return f"{_scope_prefix(scope)}/queues"
+
+    def _one(self, name: str, scope: str | None) -> str:
+        return f"{self._base(scope)}/{_enc(name)}"
+
+    async def put(
+        self,
+        name: str,
+        *,
+        target: QueueTarget | Mapping[str, str],
+        limit_key: str | None = None,
+        rate_per_sec: int | None = None,
+        burst: int | None = None,
+        rate_unit: Literal["invocations", "messages"] | None = None,
+        batch_size: int | None = None,
+        batch_window: Duration | None = None,
+        max_in_flight: int | None = None,
+        max_backlog_bytes: int | None = None,
+        paused: bool | None = None,
+        scope: str | None = None,
+    ) -> QueueView:
+        """Creates or updates a durable ingestion queue (idempotent)."""
+        if isinstance(target, QueueTarget):
+            t: dict[str, str] = {"service": target.service, "handler": target.handler}
+            if target.key is not None:
+                t["key"] = target.key
+        else:
+            t = dict(target)
+        spec: dict[str, Any] = {"target": t}
+        if limit_key is not None:
+            spec["limitKey"] = limit_key
+        if rate_per_sec is not None:
+            spec["ratePerSec"] = rate_per_sec
+        if burst is not None:
+            spec["burst"] = burst
+        if rate_unit is not None:
+            spec["rateUnit"] = rate_unit
+        if batch_size is not None:
+            spec["batchSize"] = batch_size
+        if batch_window is not None:
+            spec["batchWindowMs"] = _ms(batch_window)
+        if max_in_flight is not None:
+            spec["maxInFlight"] = max_in_flight
+        if max_backlog_bytes is not None:
+            spec["maxBacklogBytes"] = max_backlog_bytes
+        if paused is not None:
+            spec["paused"] = paused
+        v: QueueView = _json((await self._core.send(self._one(name, scope), "PUT", spec)).res)
+        return v
+
+    async def get(self, name: str, *, scope: str | None = None) -> QueueView | None:
+        """``None`` when absent."""
+        res = (await self._core.send(self._one(name, scope), "GET")).res
+        if res.status == 404:
+            return None
+        v: QueueView = _json(res)
+        return v
+
+    async def delete(self, name: str, *, scope: str | None = None) -> QueueDeleteAck | None:
+        """``None`` when absent."""
+        res = (await self._core.send(self._one(name, scope), "DELETE")).res
+        if res.status == 404:
+            return None
+        v: QueueDeleteAck = _json(res)
+        return v
+
+    async def pause(self, name: str, *, scope: str | None = None) -> QueueView:
+        v: QueueView = _json(await self._core.post(f"{self._one(name, scope)}/pause"))
+        return v
+
+    async def resume(self, name: str, *, scope: str | None = None) -> QueueView:
+        v: QueueView = _json(await self._core.post(f"{self._one(name, scope)}/resume"))
+        return v
+
+    async def enqueue(
+        self,
+        name: str,
+        messages: Sequence[QueueMessage | Mapping[str, Any]],
+        *,
+        idempotency_key: str | None = None,
+        match_seq: int | None = None,
+        scope: str | None = None,
+    ) -> EnqueueAck:
+        """Appends a batch of messages; auto-generates an ``Idempotency-Key`` when omitted."""
+        key = idempotency_key if idempotency_key is not None else str(uuid.uuid4())
+        body: dict[str, Any] = {"messages": [dict(m) for m in messages]}
+        if match_seq is not None:
+            body["matchSeq"] = match_seq
+        v: EnqueueAck = _json(
+            await self._core.post(
+                f"{self._one(name, scope)}/messages",
+                body,
+                headers={"idempotency-key": key},
+            )
+        )
+        return v
+
+    async def advance(
+        self,
+        name: str,
+        past_chunk: int,
+        *,
+        apply: bool = False,
+        scope: str | None = None,
+    ) -> QueueAdvanceAck:
+        """Dry-run by default (``apply=False``); skips past a missing/corrupt chunk when ``apply=True``."""
+        v: QueueAdvanceAck = _json(
+            await self._core.post(
+                f"{self._one(name, scope)}/advance",
+                {"pastChunk": past_chunk, "apply": apply},
+            )
+        )
+        return v
+
+    async def list(self, *, scope: str | None = None) -> QueueList:
+        v: QueueList = _json(await self._core.get(self._base(scope)))
+        return v
+
+
+class QueueHandle:
+    """Handle to a single durable ingestion queue (``client.queue(name, scope=...)``)."""
+
+    def __init__(self, queues: QueuesClient, name: str, scope: str | None) -> None:
+        self._queues = queues
+        self.name = name
+        self.scope = scope
+
+    async def enqueue(
+        self,
+        messages: Sequence[QueueMessage | Mapping[str, Any]],
+        *,
+        idempotency_key: str | None = None,
+        match_seq: int | None = None,
+    ) -> EnqueueAck:
+        return await self._queues.enqueue(
+            self.name,
+            messages,
+            idempotency_key=idempotency_key,
+            match_seq=match_seq,
+            scope=self.scope,
+        )
+
+    async def get(self) -> QueueView | None:
+        return await self._queues.get(self.name, scope=self.scope)
+
+    async def pause(self) -> QueueView:
+        return await self._queues.pause(self.name, scope=self.scope)
+
+    async def resume(self) -> QueueView:
+        return await self._queues.resume(self.name, scope=self.scope)
+
+    async def delete(self) -> QueueDeleteAck | None:
+        return await self._queues.delete(self.name, scope=self.scope)
+
+    async def advance(self, past_chunk: int, *, apply: bool = False) -> QueueAdvanceAck:
+        return await self._queues.advance(self.name, past_chunk, apply=apply, scope=self.scope)
+
+
 class Client:
     """Created by :func:`connect`."""
 
@@ -858,6 +1104,12 @@ class Client:
         self._core = _Core(transport, attach_wait_ms)
         #: Server-side schedules.
         self.schedules = SchedulesClient(self._core)
+        #: Durable ingestion queues.
+        self.queues = QueuesClient(self._core)
+
+    def queue(self, name: str, *, scope: str | None = None) -> QueueHandle:
+        """Handle for a single durable ingestion queue."""
+        return QueueHandle(self.queues, name, scope)
 
     @property
     def url(self) -> str:

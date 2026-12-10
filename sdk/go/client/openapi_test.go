@@ -117,6 +117,27 @@ func TestEveryPathTheClientCallsIsInOpenAPI(t *testing.T) {
 		check(err)
 		_, err = s.List(bg, opts...)
 		check(err)
+		q := c.Queues()
+		_, err = q.Put(bg, "q1", QueueDefinition{Target: QueueTarget{Service: "S", Handler: "h"}}, opts...)
+		check(err)
+		_, err = q.Get(bg, "q1", opts...)
+		check(err)
+		_, err = q.Delete(bg, "q1", opts...)
+		check(err)
+		_, err = q.Pause(bg, "q1", opts...)
+		check(err)
+		_, err = q.Resume(bg, "q1", opts...)
+		check(err)
+		enqOpts := []EnqueueOption{}
+		if opts != nil {
+			enqOpts = append(enqOpts, scoped)
+		}
+		_, err = q.Enqueue(bg, "q1", []QueueMessage{{Body: 1}}, enqOpts...)
+		check(err)
+		_, err = q.Advance(bg, "q1", 0, false, opts...)
+		check(err)
+		_, err = q.List(bg, opts...)
+		check(err)
 	}
 	h := c.Invocation(testID)
 	_, err := Attach[int](bg, h)

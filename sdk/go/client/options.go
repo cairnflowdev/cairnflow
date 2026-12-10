@@ -182,6 +182,8 @@ func (o ScopeOption) applyTarget(c *targetConfig) { c.scope = o.scope }
 
 func (o ScopeOption) applyTrigger(c *triggerConfig) { c.scope = o.scope }
 
+func (o ScopeOption) applyEnqueue(c *enqueueConfig) { c.scope = o.scope }
+
 // IdempotencyKeyOption sets the Idempotency-Key of a call, a send or a schedule trigger.
 // Made by IdempotencyKey.
 type IdempotencyKeyOption struct{ key string }
@@ -197,6 +199,11 @@ func (o IdempotencyKeyOption) applyCall(c *callConfig) {
 }
 
 func (o IdempotencyKeyOption) applyTrigger(c *triggerConfig) {
+	c.key = o.key
+	c.given = true
+}
+
+func (o IdempotencyKeyOption) applyEnqueue(c *enqueueConfig) {
 	c.key = o.key
 	c.given = true
 }

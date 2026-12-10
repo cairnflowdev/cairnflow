@@ -170,10 +170,23 @@ export class Transport {
         followed = false;
         continue;
       }
-      if (res.status === 429 && (await peekField(res, "id")) === undefined && !last) {
+      if (
+        res.status === 429 &&
+        (await peekField(res, "id")) === undefined &&
+        (await peekField(res, "code")) !== "queue_bytes_limit" &&
+        !last
+      ) {
         const after = Number(res.headers.get("retry-after") ?? "1");
         await res.body?.cancel();
         await this.wait(Math.max(0, Number.isFinite(after) ? after : 1) * 1000, started, signal);
+        continue;
+      }
+      if (res.status === 504 && hasIdempotencyKey(headers) && !last) {
+        await res.body?.cancel();
+        resent = true;
+        await this.wait(backoffMs(attempt), started, signal);
+        at = this.url;
+        followed = false;
         continue;
       }
       return { res, node: at, resent };
@@ -185,6 +198,14 @@ export class Transport {
     const left = this.maxElapsedMs - (Date.now() - started);
     await sleepAbortable(Math.max(0, Math.min(ms, left)), signal);
   }
+}
+
+/** Whether `headers` carries a non-empty `Idempotency-Key` (case-insensitive). */
+function hasIdempotencyKey(headers: Readonly<Record<string, string>>): boolean {
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === "idempotency-key" && v.trim().length > 0) return true;
+  }
+  return false;
 }
 
 /** A field of the JSON body (read from a `clone()`), `undefined` if absent. */
