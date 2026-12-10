@@ -387,6 +387,7 @@ pub(super) async fn cluster_version(
         "audit": cv.audit_on(),
         "tenantPurge": cv.tenant_purge_on(),
         "values": cv.values_on(),
+        "queues": cv.queues_on(),
         "upgrading": cv.upgrading.as_ref().map(|u| serde_json::json!({
             "from": u.from,
             "to": u.to,

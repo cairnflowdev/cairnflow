@@ -107,6 +107,10 @@ fn usage() -> ! {
          \x20                                     checks every session knows step 12, sets\n\
          \x20                                     min_binary=12, writes values=on; ranges seal large values from\n\
          \x20                                     their next open\n\
+         \x20 cluster enable-queues [--apply]      enable the durable queues gate (one-way, step 13):\n\
+         \x20                                     checks every session knows step 13, sets\n\
+         \x20                                     min_binary=13, writes queues=on; ranges run durable queues from\n\
+         \x20                                     their next open\n\
          \x20 keys create <tenant> <role> [--apply]\n\
          \x20                                     create an API key directly in the auth/keys registry (role: invoke | view |\n\
          \x20                                     admin | provision | cluster-admin; view/provision need\n\
@@ -746,7 +750,8 @@ async fn run(a: &Args, result: &mut Option<serde_json::Value>) -> Result<i32, Ct
         | "enable-tenant-state"
         | "enable-audit"
         | "enable-tenant-purge"
-        | "enable-values")] => {
+        | "enable-values"
+        | "enable-queues")] => {
             let r = match *gate {
                 "enable-call-prefix" => ctl.enable_call_prefix(&repair).await?,
                 "enable-streams" => ctl.enable_streams(&repair).await?,
@@ -755,6 +760,7 @@ async fn run(a: &Args, result: &mut Option<serde_json::Value>) -> Result<i32, Ct
                 "enable-audit" => ctl.enable_audit(&repair).await?,
                 "enable-tenant-purge" => ctl.enable_tenant_purge(&repair).await?,
                 "enable-values" => ctl.enable_values(&repair).await?,
+                "enable-queues" => ctl.enable_queues(&repair).await?,
                 _ => ctl.enable_key_roles(&repair).await?,
             };
             keep(serde_json::to_value(&r));

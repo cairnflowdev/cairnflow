@@ -248,6 +248,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: VALUES_NAME,
         run: Run::Gate,
     },
+    Migration {
+        to: QUEUES_TABLE,
+        name: QUEUES_TABLE_NAME,
+        run: Run::Gate,
+    },
 ];
 
 /// The gate step of quiet renewal: `knows ≥` this number ⇔ the binary knows `mode=solo`
@@ -409,6 +414,19 @@ pub const VALUES: u32 = 12;
 /// The name of step [`VALUES`] in the registry.
 pub const VALUES_NAME: &str = "values/segmented";
 
+/// The gate step of **durable ingestion queues**: `knows ≥` this number ⇔ the binary runs
+/// the queue feeder loop, decrements `Table::QueueInFlight` on terminal commits, sweeps
+/// `queues/` chunk objects, and reads `Outbox::QueueFire` / `StartCall` v8.
+///
+/// **Why a gate:** an older binary leading a range with queues would neither drain queued
+/// messages nor decrement `Table::QueueInFlight` nor sweep/purge queue chunks.
+///
+/// The gate is on ⇔ [`ClusterVersion::queues_on`].
+pub const QUEUES_TABLE: u32 = 13;
+
+/// The name of step [`QUEUES_TABLE`] in the registry.
+pub const QUEUES_TABLE_NAME: &str = "queues/table";
+
 /// Step 1: the rule book to `/2` — see [`crate::RuleStore::rewrite_as_v2`].
 /// Idempotent: no rule book, or already at `/2`, writes nothing.
 fn rules_v2(_: u32, ctx: ClusterCtx) -> BoxFuture<'static, Result<()>> {
@@ -557,6 +575,8 @@ pub struct ClusterVersion {
     pub tenant_purge: bool,
     /// The `values=on` line (step [`VALUES`]). Read it through [`Self::values_on`].
     pub values: bool,
+    /// The `queues=on` line (step [`QUEUES_TABLE`]). Read it through [`Self::queues_on`].
+    pub queues: bool,
     /// Unknown lines (added by a newer binary) — written back verbatim, like
     /// `cluster.conf`.
     pub extra: Vec<String>,
@@ -597,6 +617,9 @@ impl ClusterVersion {
         }
         if self.values {
             out.push_str("values=on\n");
+        }
+        if self.queues {
+            out.push_str("queues=on\n");
         }
         for l in &self.extra {
             out.push_str(l);
@@ -702,6 +725,13 @@ impl ClusterVersion {
                         _ => return Err(bad(format!("bad values: {v:?}"))),
                     }
                 }
+                Some(("queues", v)) => {
+                    out.queues = match v {
+                        "on" => true,
+                        "off" => false,
+                        _ => return Err(bad(format!("bad queues: {v:?}"))),
+                    }
+                }
                 _ => out.extra.push(line.to_string()),
             }
         }
@@ -778,6 +808,13 @@ impl ClusterVersion {
     /// reads the tail as the whole value.
     pub fn values_on(&self) -> bool {
         self.values && self.min_binary >= VALUES
+    }
+
+    /// The `queues/table` gate is on: the `queues=on` line **and** `min_binary` already
+    /// blocks every binary that does not know step [`QUEUES_TABLE`] — such a binary would
+    /// neither drain queues nor decrement `Table::QueueInFlight` nor sweep `queues/` chunks.
+    pub fn queues_on(&self) -> bool {
+        self.queues && self.min_binary >= QUEUES_TABLE
     }
 }
 
@@ -1140,6 +1177,12 @@ pub async fn run_cluster_with(
                 locked.values = true;
                 locked.min_binary = locked.min_binary.max(VALUES);
             }
+            // Durable ingestion queues: a new cluster has no binary that stalls feeding or
+            // leaks `queues/` chunks.
+            if knows_gate(migrations, QUEUES_TABLE, QUEUES_TABLE_NAME) {
+                locked.queues = true;
+                locked.min_binary = locked.min_binary.max(QUEUES_TABLE);
+            }
         }
         if write_cluster_version(store, prefix, &locked, tag)
             .await?
@@ -1476,6 +1519,7 @@ mod tests {
             audit: true,
             tenant_purge: true,
             values: true,
+            queues: true,
             extra: vec!["future=1".into()],
         };
         let text = String::from_utf8(cv.encode()).unwrap();
@@ -1486,6 +1530,7 @@ mod tests {
         assert!(text.contains("audit=on\n"), "{text}");
         assert!(text.contains("tenant_purge=on\n"), "{text}");
         assert!(text.contains("values=on\n"), "{text}");
+        assert!(text.contains("queues=on\n"), "{text}");
         assert!(text.contains("upgrading=3->5@host/1/42\n"), "{text}");
         assert!(text.contains("call_prefix=on\n"), "{text}");
         assert!(text.contains("call_placement=on\n"), "{text}");
@@ -1508,6 +1553,7 @@ mod tests {
             b"cairnflow-cluster-version/1\nversion=1\ntenant_state=1\n",
             b"cairnflow-cluster-version/1\nversion=1\naudit=yes\n",
             b"cairnflow-cluster-version/1\nversion=1\ncall_placement=1\n",
+            b"cairnflow-cluster-version/1\nversion=1\nqueues=yes\n",
         ] {
             assert!(ClusterVersion::decode(raw).is_err(), "{raw:?}");
         }
