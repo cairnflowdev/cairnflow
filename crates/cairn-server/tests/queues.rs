@@ -510,8 +510,8 @@ async fn missing_chunk_fails_closed_advance_recovers_and_verify_backup_fork() ->
     let mem = Arc::new(InMemory::new());
     let mut cfg = single_cfg(&mem);
     cfg.node_wal.frame_age_flush = Duration::from_millis(100);
-    let node = common::start_led(cfg).await?;
-    let url = node.url();
+    let mut node = Some(common::start_led(cfg).await?);
+    let mut url = node.as_ref().unwrap().url();
     let http = Client::new();
 
     let r = common::within(
@@ -601,20 +601,31 @@ async fn missing_chunk_fails_closed_advance_recovers_and_verify_backup_fork() ->
                 rep_bad.findings
             );
 
+            // Restart onto a fresh node (cold shared QueueChunkCache) so the feeder must read
+            // `broken_ref` from object storage rather than hitting the write-through upload cache.
+            if let Some(old) = node.take() {
+                old.shutdown().await;
+            }
+            let mut cfg2 = single_cfg(&mem);
+            cfg2.node_wal.frame_age_flush = Duration::from_millis(100);
+            let fresh = common::start_led(cfg2).await?;
+            url = fresh.url();
+            node = Some(fresh);
+
             // Resume `broken`: feeder runs grace retries, fails closed, pauses with lastError.
             let (st, _) = call_json(http.post(format!("{url}/queues/broken/resume"))).await?;
             ensure!(st == StatusCode::OK);
-            wait_until(
-                "broken queue fails closed",
-                Duration::from_secs(15),
-                || async {
+            wait_until("broken queue fails closed", Duration::from_secs(15), || {
+                let url = url.clone();
+                let http = http.clone();
+                async move {
                     let (_, q) = call_json(http.get(format!("{url}/queues/broken"))).await?;
                     Ok(q["paused"] == true
                         && q["lastError"]
                             .as_str()
                             .is_some_and(|s| s.starts_with("missing_chunk:")))
-                },
-            )
+                }
+            })
             .await?;
 
             let metrics_text = http
@@ -664,7 +675,9 @@ async fn missing_chunk_fails_closed_advance_recovers_and_verify_backup_fork() ->
     )
     .await;
 
-    node.shutdown().await;
+    if let Some(n) = node {
+        n.shutdown().await;
+    }
     r
 }
 
@@ -1329,6 +1342,157 @@ async fn queue_sweep_releases_live_hold_and_keeps_chunk() -> Result<()> {
         );
         Ok(())
     })
+    .await;
+
+    node.shutdown().await;
+    r
+}
+
+/// 11. Security & cost: a `matchSeq` mismatch on a segment-sized batch MUST fail with `409`
+///     BEFORE uploading any chunk object to S3 (zero unbilled orphan amplification).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queue_match_seq_mismatch_does_not_upload_orphan_s3_chunk() -> Result<()> {
+    let sdk = FakeSdk::builder()
+        .service("Echo", "run", vec![Step::output("ok")])
+        .spawn()
+        .await?;
+    let bucket = common::bucket();
+    let mut cfg = single_cfg(&bucket);
+    cfg.queue_sweep = None;
+    let node = common::start_led(cfg).await?;
+    let url = node.url();
+    let http = Client::new();
+
+    let r = common::within(DEADLINE, "matchSeq pre-check avoids orphan S3 PUT", async {
+        common::register(&url, &sdk.url).await?;
+        let (st, _) = call_json(http.put(format!("{url}/queues/casq")).json(&json!({
+            "target": { "service": "Echo", "handler": "run" },
+            "paused": true,
+        })))
+        .await?;
+        ensure!(st == StatusCode::OK);
+
+        // 40 items (> INLINE_THRESHOLD_ITEMS = 32) would normally trigger a segment S3 PUT.
+        let msgs: Vec<Value> = (0..40)
+            .map(|i| json!({ "body": { "i": i, "pad": "x".repeat(200) } }))
+            .collect();
+        let (st, err) = call_json(
+            http.post(format!("{url}/queues/casq/messages"))
+                .json(&json!({ "matchSeq": 999, "messages": msgs })),
+        )
+        .await?;
+        ensure!(
+            st == StatusCode::CONFLICT && err["code"] == "seq_mismatch",
+            "expected 409 seq_mismatch, got {st} {err}"
+        );
+
+        let chunk_store = QueueChunkStore::new(bucket_store(&bucket), &Path::default());
+        let (dirs, _) = chunk_store.list_page(None, 100).await?;
+        ensure!(
+            dirs.is_empty(),
+            "matchSeq mismatch must upload 0 orphan S3 chunk objects, found {dirs:?}"
+        );
+        Ok(())
+    })
+    .await;
+
+    node.shutdown().await;
+    r
+}
+
+/// 12. Cost: `queue_sweep` issues zero S3 `HEAD` requests on held chunks that have not yet
+///     passed their trash retention window (`keep`).
+#[cfg(feature = "testkit")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queue_sweep_skips_head_during_trash_retention_window() -> Result<()> {
+    use cairn_store::testkit::{Action, FaultyStore, OpSet, PathMatch, Rule};
+
+    let sdk = FakeSdk::builder()
+        .service("Echo", "run", vec![Step::output("ok")])
+        .spawn()
+        .await?;
+    let bucket = common::bucket();
+    let mut cfg = single_cfg(&bucket);
+    cfg.queue_sweep = None;
+    let node = common::start_led(cfg).await?;
+    let url = node.url();
+    let http = Client::new();
+
+    let r = common::within(
+        DEADLINE,
+        "queue_sweep skips HEAD during keep window",
+        async {
+            common::register(&url, &sdk.url).await?;
+            let (st, _) = call_json(http.put(format!("{url}/queues/sweepq")).json(&json!({
+                "target": { "service": "Echo", "handler": "run" },
+                "batchSize": 40,
+            })))
+            .await?;
+            ensure!(st == StatusCode::OK);
+
+            let msgs: Vec<Value> = (0..40).map(|i| json!({ "body": { "i": i } })).collect();
+            let (st, _) = call_json(
+                http.post(format!("{url}/queues/sweepq/messages"))
+                    .json(&json!({ "messages": msgs })),
+            )
+            .await?;
+            ensure!(st == StatusCode::OK);
+
+            wait_until("sweepq drained", Duration::from_secs(15), || async {
+                let (_, q) = call_json(http.get(format!("{url}/queues/sweepq"))).await?;
+                Ok(q["cursorSeq"] == 40 && q["chunkCount"] == 0)
+            })
+            .await?;
+
+            let raw_store = bucket_store(&bucket);
+            let trash = bucket_stores(&bucket).main_trash();
+            let chunk_store = QueueChunkStore::new(Arc::clone(&raw_store), &Path::default());
+            let now_ms = cairn_store::entropy::now_ms();
+
+            // Round 1 (past min_age): holds the drained chunk in trash.
+            let mut cursor = None;
+            let hold_ms = now_ms + 4_000_000;
+            let sweep1 = Sweep {
+                chunks: &chunk_store,
+                prefix: &Path::default(),
+                trash: &trash,
+                cluster: &node.cluster,
+                handles: &node.partitions,
+                min_age: Duration::from_secs(3600),
+                keep: Duration::from_secs(3600),
+                now_ms: hold_ms,
+            };
+            let r1 = sweep1.once(&mut cursor).await?;
+            ensure!(r1.held == 1 && r1.purged == 0, "expected hold: {r1:?}");
+
+            // Round 2 (still inside keep window): fail every S3 HEAD on `queues/` — Sweep::once
+            // must succeed with 0 HEADs, 0 holds, 0 purges!
+            let faulty = FaultyStore::wrap(Arc::clone(&raw_store));
+            faulty.add_rule(Rule::new(
+                OpSet::HEAD,
+                PathMatch::Contains("queues/".into()),
+                Action::Fail { times: None },
+            ));
+            let faulty_chunks = QueueChunkStore::new(faulty, &Path::default());
+            let mut cursor2 = None;
+            let sweep2 = Sweep {
+                chunks: &faulty_chunks,
+                prefix: &Path::default(),
+                trash: &trash,
+                cluster: &node.cluster,
+                handles: &node.partitions,
+                min_age: Duration::from_secs(3600),
+                keep: Duration::from_secs(3600),
+                now_ms: hold_ms + 1_800_000, // 30m < 60m keep
+            };
+            let r2 = sweep2.once(&mut cursor2).await?;
+            ensure!(
+                r2.held == 0 && r2.purged == 0 && r2.released == 0 && r2.cleared == 0,
+                "expected no-op without HEAD during keep window, got {r2:?}"
+            );
+            Ok(())
+        },
+    )
     .await;
 
     node.shutdown().await;

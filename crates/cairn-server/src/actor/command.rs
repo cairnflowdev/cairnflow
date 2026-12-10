@@ -424,6 +424,7 @@ impl Command {
                         &p.name,
                     )),
                     O::Get(id)
+                    | O::PrepareEnqueue { id, .. }
                     | O::Delete(id)
                     | O::Pause(id)
                     | O::Resume(id)

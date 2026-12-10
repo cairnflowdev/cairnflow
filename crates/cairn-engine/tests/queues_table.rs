@@ -14,8 +14,8 @@ use {
     cairn_engine::{
         queue::{enqueue_idempotency_hash, ChunkStorage, RateUnit, UPLOAD_FRESHNESS_MS},
         AdvanceChunkOutcome, AppendChunkOutcome, AppendChunkRequest, DeleteStepOutcome, Engine,
-        FeedPlan, QueueFeedCommit, QueueToggleOutcome, QueueUpsert, QueueUpsertOutcome,
-        TenantLimit, TenantLimits, TenantState, TenantUsage,
+        FeedPlan, MarkDeletingOutcome, QueueFeedCommit, QueueToggleOutcome, QueueUpsert,
+        QueueUpsertOutcome, TenantLimit, TenantLimits, TenantState, TenantUsage,
     },
     cairn_store::{
         testkit::RangeBucket, LeadershipGrant, PartitionId, PartitionWriter, RangeStore, Scope,
@@ -407,7 +407,14 @@ async fn exercise_queue_lifecycle<S: RangeStore>(mut eng: Engine<S>) {
     assert_eq!(r_resumed.last_error, None);
 
     // 7. Mark deleting arms Index::QueueDue at now_ms; bounded delete_step finishes removal.
-    assert!(eng.queue_mark_deleting(&qid, 13_000).await.unwrap());
+    assert!(matches!(
+        eng.queue_mark_deleting(&qid, 13_000).await.unwrap(),
+        MarkDeletingOutcome::NewlyMarked { .. }
+    ));
+    assert_eq!(
+        eng.queue_mark_deleting(&qid, 13_500).await.unwrap(),
+        MarkDeletingOutcome::AlreadyDeleting
+    );
     assert_eq!(eng.queue_head(&qid).await.unwrap().unwrap().0, 13_000);
     assert_eq!(
         eng.queue_delete_step(&qid, 512).await.unwrap(),

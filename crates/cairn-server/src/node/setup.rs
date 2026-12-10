@@ -797,13 +797,17 @@ pub(super) fn spawn_queue_sweep(
     let cluster = cluster.clone();
     let handles = handles.clone();
     let every = every.max(Duration::from_millis(50));
+    // When a sweep pass hits `MAX_PAGES` (`cursor.is_some()`), continue catching up on a
+    // shorter cadence so high-volume queues are not capped at 100k chunks/hour.
+    let catchup = every.min(Duration::from_secs(30));
     let bound = (every * 4).max(Duration::from_secs(300));
     tasks.push(tokio::spawn(cairn_store::io_source::tagged(
         "queue.sweep",
         async move {
             let mut cursor = None;
             loop {
-                cairn_store::pace::beat(every).await;
+                let wait = if cursor.is_some() { catchup } else { every };
+                cairn_store::pace::beat(wait).await;
                 let sweep = crate::queue_sweep::Sweep {
                     chunks: &chunks,
                     prefix: &prefix,

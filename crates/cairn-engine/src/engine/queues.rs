@@ -45,6 +45,7 @@ pub enum QueueUpsertOutcome {
     Unchanged(QueueRow, QueueHeadRow),
     Deleting,
     Disabled,
+    TenantRefused(crate::TenantState),
 }
 
 /// Request to commit an encoded chunk (inline or already uploaded to S3) to a queue.
@@ -156,11 +157,25 @@ pub enum DeleteStepOutcome {
     Finished { deleted_rows: usize },
 }
 
+/// Result of [`Engine::queue_mark_deleting`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarkDeletingOutcome {
+    NotFound,
+    /// Transitioned `deleting: false -> true`; carries `backlog_bytes` so ingress can
+    /// decrement its soft tenant usage delta exactly once.
+    NewlyMarked {
+        backlog_bytes: u64,
+    },
+    /// Queue was already marked `deleting == true`.
+    AlreadyDeleting,
+}
+
 /// Result of [`Engine::queue_advance_past_chunk`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AdvanceChunkOutcome {
     NotFound,
     Deleting,
+    TenantRefused(crate::TenantState),
     ChunkNotFound,
     ChunkMismatch {
         cursor_chunk_start: Option<u64>,
@@ -181,6 +196,7 @@ pub enum QueueToggleOutcome {
     Disabled,
     NotFound,
     Deleting,
+    TenantRefused(crate::TenantState),
     Updated(Box<QueueRow>, QueueHeadRow),
 }
 
@@ -289,10 +305,21 @@ impl<S: RangeStore> Engine<S> {
         if !self.queues {
             return Ok(QueueUpsertOutcome::Disabled);
         }
+        let tenant = spec
+            .tenant
+            .as_deref()
+            .and_then(|t| cairn_store::TenantId::new(t).ok())
+            .unwrap_or_default();
+        let state = self.tenant_state(&tenant);
         let existing = self.queue_with_head(&id).await?;
         match existing {
             Some((row, _, _)) if row.deleting => Ok(QueueUpsertOutcome::Deleting),
             Some((mut row, old_due, mut head)) => {
+                // Suspended/deleting/purged tenants cannot mutate existing queues; limited
+                // tenants may still update/pause an existing queue to shed load.
+                if state.refuses_turns() {
+                    return Ok(QueueUpsertOutcome::TenantRefused(state));
+                }
                 let next_paused = spec.paused.unwrap_or(row.paused);
                 let mut next = QueueRow {
                     name: row.name.clone(),
@@ -346,6 +373,9 @@ impl<S: RangeStore> Engine<S> {
                 Ok(QueueUpsertOutcome::Updated(row, head))
             }
             None => {
+                if state.refuses_new_work() {
+                    return Ok(QueueUpsertOutcome::TenantRefused(state));
+                }
                 let epoch = fresh_nonzero_epoch();
                 let burst = spec.burst.max(1);
                 let mut row = QueueRow {
@@ -804,6 +834,10 @@ impl<S: RangeStore> Engine<S> {
         if row.deleting {
             return Ok(QueueToggleOutcome::Deleting);
         }
+        let state = self.tenant_state(&row.tenant_id());
+        if state.refuses_turns() {
+            return Ok(QueueToggleOutcome::TenantRefused(state));
+        }
         row.paused = false;
         row.last_error = None;
         row.updated_ms = now_ms;
@@ -825,14 +859,19 @@ impl<S: RangeStore> Engine<S> {
     }
 
     /// Marks `id` for crash-safe background deletion (`deleting = true`, `Index::QueueDue = now_ms`).
-    pub async fn queue_mark_deleting(&mut self, id: &InvocationId, now_ms: u64) -> Result<bool> {
+    pub async fn queue_mark_deleting(
+        &mut self,
+        id: &InvocationId,
+        now_ms: u64,
+    ) -> Result<MarkDeletingOutcome> {
         if !self.queues {
-            return Ok(false);
+            return Ok(MarkDeletingOutcome::NotFound);
         }
         let Some((mut row, old_due, head)) = self.queue_with_head(id).await? else {
-            return Ok(false);
+            return Ok(MarkDeletingOutcome::NotFound);
         };
         if !row.deleting {
+            let backlog_bytes = head.backlog_bytes;
             row.deleting = true;
             row.updated_ms = now_ms;
             let mut muts = Mutations::new();
@@ -845,6 +884,7 @@ impl<S: RangeStore> Engine<S> {
             );
             self.writer.commit(muts).await?;
             self.queue_wake.wake_now();
+            return Ok(MarkDeletingOutcome::NewlyMarked { backlog_bytes });
         } else if old_due == u64::MAX {
             // Re-arm defensively if due somehow became u64::MAX while deleting.
             let mut muts = Mutations::new();
@@ -852,7 +892,7 @@ impl<S: RangeStore> Engine<S> {
             self.writer.commit(muts).await?;
             self.queue_wake.wake_now();
         }
-        Ok(true)
+        Ok(MarkDeletingOutcome::AlreadyDeleting)
     }
 
     /// Executes one bounded deletion chunk (at most `limit` row deletes across `QueueChunks`,
@@ -981,6 +1021,12 @@ impl<S: RangeStore> Engine<S> {
         };
         if row.deleting {
             return Ok(AdvanceChunkOutcome::Deleting);
+        }
+        if apply {
+            let state = self.tenant_state(&row.tenant_id());
+            if state.refuses_turns() {
+                return Ok(AdvanceChunkOutcome::TenantRefused(state));
+            }
         }
         if head.cursor_chunk_start != Some(past_start_seq) {
             return Ok(AdvanceChunkOutcome::ChunkMismatch {

@@ -61,6 +61,11 @@ pub const INLINE_THRESHOLD_ITEMS: usize = 32;
 /// Default node-wide active queue chunk cache cap (64 MiB).
 pub const CACHE_NODE_BYTES: u64 = 64 << 20;
 
+/// Uncompressed/raw threshold above which zstd chunk encoding/decoding is offloaded onto
+/// Tokio's blocking pool (`spawn_blocking`) so the `current_thread` engine pool is never
+/// stalled by multi-megabyte compression (mirrors `invoker::RR_OFFLOAD_MIN`).
+pub const ZSTD_OFFLOAD_MIN: usize = 64 << 10;
+
 /// Hard decompression cap (defense-in-depth against corrupt/malicious zstd frames).
 pub const MAX_DECODED_CHUNK_BYTES: usize = 32 * 1024 * 1024;
 
@@ -139,6 +144,26 @@ pub fn chunk_uncompressed_bytes(items: &[ChunkItem]) -> u64 {
     (MAGIC.len() as u64 + 1 + 4).saturating_add(items_bytes)
 }
 
+/// Approximate in-memory footprint (bytes) of decoded [`ChunkItem`] slice for cache budget
+/// accounting (struct overhead + strings + headers + payload bytes, floored at 1).
+pub fn items_memory_bytes(items: &[ChunkItem]) -> u64 {
+    let struct_size = std::mem::size_of::<ChunkItem>() as u64;
+    let hdr_size = std::mem::size_of::<(String, String)>() as u64;
+    let total = items.iter().fold(0u64, |acc, it| {
+        let mut n = struct_size
+            .saturating_add(it.object_key.len() as u64)
+            .saturating_add(it.payload.len() as u64);
+        for (k, v) in &it.headers {
+            n = n
+                .saturating_add(hdr_size)
+                .saturating_add(k.len() as u64)
+                .saturating_add(v.len() as u64);
+        }
+        acc.saturating_add(n)
+    });
+    total.max(1)
+}
+
 /// Codec errors for `cairnflow-qchunk/1`.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ChunkError {
@@ -178,7 +203,10 @@ pub fn encode_chunk(items: &[ChunkItem], compress: bool) -> std::result::Result<
         return Err(ChunkError::TooManyItems(count));
     }
 
-    let mut body = BytesMut::with_capacity(64 * items.len());
+    let body_cap = chunk_uncompressed_bytes(items)
+        .saturating_sub((MAGIC.len() + 1) as u64)
+        .min(MAX_DECODED_CHUNK_BYTES as u64) as usize;
+    let mut body = BytesMut::with_capacity(body_cap);
     body.put_u32(count);
     for item in items {
         body.put_u64(item.enqueued_ms);
@@ -348,6 +376,40 @@ pub fn decode_chunk(raw: &[u8]) -> std::result::Result<Vec<ChunkItem>, ChunkErro
     Ok(items)
 }
 
+/// Encodes `items` into `cairnflow-qchunk/1`, offloading zstd compression onto
+/// `tokio::task::spawn_blocking` when uncompressed size reaches [`ZSTD_OFFLOAD_MIN`].
+pub async fn encode_chunk_async(
+    items: Arc<[ChunkItem]>,
+    compress: bool,
+) -> std::result::Result<Bytes, ChunkError> {
+    if !compress || chunk_uncompressed_bytes(&items) < ZSTD_OFFLOAD_MIN as u64 {
+        return encode_chunk(&items, compress);
+    }
+    match tokio::task::spawn_blocking(move || encode_chunk(&items, true)).await {
+        Ok(res) => res,
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        Err(e) => Err(ChunkError::Compression(format!(
+            "encode task cancelled: {e}"
+        ))),
+    }
+}
+
+/// Decodes a `cairnflow-qchunk/1` buffer, offloading zstd decompression (or large raw buffers)
+/// onto `tokio::task::spawn_blocking` so `current_thread` engine workers are not stalled.
+pub async fn decode_chunk_async(raw: Bytes) -> std::result::Result<Arc<[ChunkItem]>, ChunkError> {
+    let is_zstd = raw.len() > MAGIC.len() && (raw[MAGIC.len()] & FLAG_ZSTD) != 0;
+    if !is_zstd && raw.len() < ZSTD_OFFLOAD_MIN {
+        return decode_chunk(&raw).map(Arc::from);
+    }
+    match tokio::task::spawn_blocking(move || decode_chunk(&raw).map(Arc::from)).await {
+        Ok(res) => res,
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        Err(e) => Err(ChunkError::Compression(format!(
+            "decode task cancelled: {e}"
+        ))),
+    }
+}
+
 /// Identity of one chunk object on the bucket:
 /// `queues/<tenant>/<pk:016x>/<queue_id_hex>/<epoch:016x>/<chunk_gen:016x>`.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -370,8 +432,32 @@ pub struct ListedQueueChunks {
     pub chunks: Vec<(u64, u64)>,
 }
 
+/// Cached payload inside [`QueueChunkCache`].
+#[derive(Clone, Debug)]
+enum CachedPayload {
+    /// Raw encoded chunk bytes (kept when inserted via [`QueueChunkStore::put`] or
+    /// [`QueueChunkStore::get_verified`]).
+    Raw(Bytes),
+    /// Pre-decoded immutable items (O(1) `Arc::clone`, zero re-SHA256 & zero re-zstd on
+    /// repeated partial drains of the same chunk).
+    Decoded(Arc<[ChunkItem]>),
+}
+
+#[derive(Clone, Debug)]
+struct CacheEntry {
+    stored_bytes: u64,
+    sha256: [u8; 32],
+    payload: CachedPayload,
+    accounted_bytes: u64,
+    tick: u64,
+}
+
 /// Deterministic, path-keyed LRU cache for active queue chunks sharing a node-wide
 /// [`CacheBudget`].
+///
+/// Designed to be shared as one `Arc<QueueChunkCache>` across ingress uploads and every
+/// range actor on the node so hot chunks enjoy write-through hits (zero S3 GETs) and
+/// global LRU eviction prevents one range or ingress from starving the rest of the node.
 ///
 /// Uses `crate::entropy::HashMap` + `BTreeMap<u64, [u8; 32]>` (monotonic access ticks) so
 /// behavior is deterministic under `sim_cluster` (`clippy.toml`).
@@ -383,8 +469,8 @@ pub struct QueueChunkCache {
 
 #[derive(Debug, Default)]
 struct LruInner {
-    /// `path_sha256 -> (bytes, last_access_tick)`
-    map: crate::entropy::HashMap<[u8; 32], (Bytes, u64)>,
+    /// `path_sha256 -> CacheEntry`
+    map: crate::entropy::HashMap<[u8; 32], CacheEntry>,
     /// `last_access_tick -> path_sha256` (oldest first for O(log N) LRU eviction)
     order: BTreeMap<u64, [u8; 32]>,
     next_tick: u64,
@@ -399,73 +485,132 @@ impl QueueChunkCache {
         }
     }
 
+    pub fn budget(&self) -> &CacheBudget {
+        &self.budget
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, LruInner> {
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Looks up `key` and promotes it to most-recently-used.
+    /// Looks up raw bytes under `key` and promotes it to most-recently-used.
     pub fn get(&self, key: &[u8; 32]) -> Option<Bytes> {
         let mut inner = self.lock();
         let (bytes, old_tick) = {
             let entry = inner.map.get(key)?;
-            (entry.0.clone(), entry.1)
+            let CachedPayload::Raw(b) = &entry.payload else {
+                return None;
+            };
+            (b.clone(), entry.tick)
         };
+        Self::touch_locked(&mut inner, key, old_tick);
+        Some(bytes)
+    }
+
+    /// Looks up verified metadata + payload under `key` and promotes it to most-recently-used.
+    fn get_entry(&self, key: &[u8; 32]) -> Option<(u64, [u8; 32], CachedPayload)> {
+        let mut inner = self.lock();
+        let (stored_bytes, sha, payload, old_tick) = {
+            let entry = inner.map.get(key)?;
+            (
+                entry.stored_bytes,
+                entry.sha256,
+                entry.payload.clone(),
+                entry.tick,
+            )
+        };
+        Self::touch_locked(&mut inner, key, old_tick);
+        Some((stored_bytes, sha, payload))
+    }
+
+    fn touch_locked(inner: &mut LruInner, key: &[u8; 32], old_tick: u64) {
         inner.order.remove(&old_tick);
         let tick = inner.next_tick;
         inner.next_tick = inner.next_tick.wrapping_add(1);
         inner.order.insert(tick, *key);
         if let Some(entry) = inner.map.get_mut(key) {
-            entry.1 = tick;
+            entry.tick = tick;
         }
-        Some(bytes)
     }
 
-    /// Inserts `bytes` under `key`, evicting least-recently-used entries of this cache until
-    /// `budget` has room. If `bytes` exceeds the node cap or other ranges hold the budget,
-    /// does not insert.
+    /// Inserts raw `bytes` under `key`, evicting least-recently-used entries until `budget`
+    /// has room.
     pub fn insert(&self, key: [u8; 32], bytes: Bytes) {
-        let n = bytes.len() as u64;
+        let stored_bytes = bytes.len() as u64;
+        let sha = sha256(&bytes);
+        self.insert_entry(
+            key,
+            stored_bytes,
+            sha,
+            CachedPayload::Raw(bytes),
+            stored_bytes,
+        );
+    }
+
+    /// Inserts pre-verified decoded `items` under `key` (replacing any raw entry at `key`).
+    pub fn insert_decoded(
+        &self,
+        key: [u8; 32],
+        stored_bytes: u64,
+        sha: [u8; 32],
+        items: Arc<[ChunkItem]>,
+    ) {
+        let mem = items_memory_bytes(&items);
+        self.insert_entry(key, stored_bytes, sha, CachedPayload::Decoded(items), mem);
+    }
+
+    fn insert_entry(
+        &self,
+        key: [u8; 32],
+        stored_bytes: u64,
+        sha: [u8; 32],
+        payload: CachedPayload,
+        accounted_bytes: u64,
+    ) {
+        let n = accounted_bytes;
         if n > self.budget.cap() {
             return;
         }
         let mut inner = self.lock();
-        if let Some((_, old_tick)) = inner.map.get(&key).cloned() {
-            inner.order.remove(&old_tick);
-            let tick = inner.next_tick;
-            inner.next_tick = inner.next_tick.wrapping_add(1);
-            inner.order.insert(tick, key);
-            if let Some(entry) = inner.map.get_mut(&key) {
-                entry.1 = tick;
-            }
-            return;
+        if let Some(old) = inner.map.remove(&key) {
+            inner.order.remove(&old.tick);
+            inner.bytes -= old.accounted_bytes;
+            self.budget.release(old.accounted_bytes);
         }
         while !self.budget.reserve(n) {
             let Some((_, oldest_key)) = inner.order.pop_first() else {
                 return;
             };
-            if let Some((old_bytes, _)) = inner.map.remove(&oldest_key) {
-                let freed = old_bytes.len() as u64;
-                inner.bytes -= freed;
-                self.budget.release(freed);
+            if let Some(old) = inner.map.remove(&oldest_key) {
+                inner.bytes -= old.accounted_bytes;
+                self.budget.release(old.accounted_bytes);
             }
         }
         let tick = inner.next_tick;
         inner.next_tick = inner.next_tick.wrapping_add(1);
         inner.bytes += n;
         inner.order.insert(tick, key);
-        inner.map.insert(key, (bytes, tick));
+        inner.map.insert(
+            key,
+            CacheEntry {
+                stored_bytes,
+                sha256: sha,
+                payload,
+                accounted_bytes: n,
+                tick,
+            },
+        );
     }
 
     /// Explicitly evicts `key` (called before grace retries on missing or corrupt chunks).
     pub fn evict(&self, key: &[u8; 32]) -> bool {
         let mut inner = self.lock();
-        let Some((old_bytes, old_tick)) = inner.map.remove(key) else {
+        let Some(old) = inner.map.remove(key) else {
             return false;
         };
-        inner.order.remove(&old_tick);
-        let freed = old_bytes.len() as u64;
-        inner.bytes -= freed;
-        self.budget.release(freed);
+        inner.order.remove(&old.tick);
+        inner.bytes -= old.accounted_bytes;
+        self.budget.release(old.accounted_bytes);
         true
     }
 
@@ -488,7 +633,6 @@ pub struct QueueChunkStore {
     store: Arc<dyn ObjectStore>,
     prefix: Path,
     cache: Option<Arc<QueueChunkCache>>,
-    budget: Option<CacheBudget>,
 }
 
 impl std::fmt::Debug for QueueChunkStore {
@@ -505,14 +649,19 @@ impl QueueChunkStore {
             store,
             prefix: prefix.clone(),
             cache: None,
-            budget: None,
         }
     }
 
-    /// Attaches a path-keyed LRU cache sharing `budget`.
+    /// Attaches a fresh path-keyed LRU cache backed by `budget`.
     pub fn with_cache(mut self, budget: CacheBudget) -> Self {
-        self.cache = Some(Arc::new(QueueChunkCache::new(budget.clone())));
-        self.budget = Some(budget);
+        self.cache = Some(Arc::new(QueueChunkCache::new(budget)));
+        self
+    }
+
+    /// Attaches a shared node-wide [`QueueChunkCache`] so ingress uploads warm the exact
+    /// same LRU cache read by range actors with global eviction.
+    pub fn with_shared_cache(mut self, cache: Arc<QueueChunkCache>) -> Self {
+        self.cache = Some(cache);
         self
     }
 
@@ -552,14 +701,34 @@ impl QueueChunkStore {
     }
 
     fn sync_cache_gauge(&self) {
-        if let Some(b) = &self.budget {
-            stats::CACHE_BYTES.store(b.used(), Ordering::Relaxed);
+        if let Some(c) = &self.cache {
+            stats::CACHE_BYTES.store(c.budget().used(), Ordering::Relaxed);
         }
     }
 
-    fn remember(&self, r: &QueueChunkRef, bytes: Bytes) {
+    fn remember_raw(&self, r: &QueueChunkRef, bytes: Bytes, sha: [u8; 32]) {
         if let Some(c) = &self.cache {
-            c.insert(self.cache_key(r), bytes);
+            let stored = bytes.len() as u64;
+            c.insert_entry(
+                self.cache_key(r),
+                stored,
+                sha,
+                CachedPayload::Raw(bytes),
+                stored,
+            );
+            self.sync_cache_gauge();
+        }
+    }
+
+    fn remember_decoded(
+        &self,
+        r: &QueueChunkRef,
+        stored_bytes: u64,
+        sha: [u8; 32],
+        items: Arc<[ChunkItem]>,
+    ) {
+        if let Some(c) = &self.cache {
+            c.insert_decoded(self.cache_key(r), stored_bytes, sha, items);
             self.sync_cache_gauge();
         }
     }
@@ -578,9 +747,34 @@ impl QueueChunkStore {
     /// different bytes ⇒ error without overwriting.
     pub async fn put(&self, r: &QueueChunkRef, bytes: Bytes) -> Result<()> {
         let path = self.path(r);
+        let sha = sha256(&bytes);
         match crate::cas::put_resolving(&self.store, &path, bytes.clone(), PutMode::Create).await {
             Ok(crate::cas::Cas::Written(_)) => {
-                self.remember(r, bytes);
+                self.remember_raw(r, bytes, sha);
+                Ok(())
+            }
+            Ok(crate::cas::Cas::Lost) => Err(StoreError::Io(format!(
+                "{path}: queue chunk already exists with different bytes — not overwriting"
+            ))),
+            Err(e) => Err(io(e)),
+        }
+    }
+
+    /// PUT immutable chunk `r` via [`crate::cas::put_resolving`] (`PutMode::Create`) and warm
+    /// the shared cache directly with the already-decoded `items` (zero S3 GET, zero re-SHA256,
+    /// and zero re-decompression on subsequent drain turns).
+    pub async fn put_with_items(
+        &self,
+        r: &QueueChunkRef,
+        bytes: Bytes,
+        sha: [u8; 32],
+        items: Arc<[ChunkItem]>,
+    ) -> Result<()> {
+        let path = self.path(r);
+        let stored_bytes = bytes.len() as u64;
+        match crate::cas::put_resolving(&self.store, &path, bytes, PutMode::Create).await {
+            Ok(crate::cas::Cas::Written(_)) => {
+                self.remember_decoded(r, stored_bytes, sha, items);
                 Ok(())
             }
             Ok(crate::cas::Cas::Lost) => Err(StoreError::Io(format!(
@@ -603,8 +797,9 @@ impl QueueChunkStore {
         }
     }
 
-    /// Reads chunk `r` (through the LRU cache when enabled) and verifies `stored_bytes` and
-    /// `sha256` match before caching or returning. Returns `Ok(None)` on `404 NotFound`, and
+    /// Reads raw chunk bytes for `r` (through the LRU cache when enabled) and verifies
+    /// `stored_bytes` and `sha256` match. Cache hits trust the stored `(stored_bytes, sha256)`
+    /// verified at insert time without re-hashing. Returns `Ok(None)` on `404 NotFound`, and
     /// `Err(StoreError::Corrupt)` on length or SHA-256 mismatch.
     pub async fn get_verified(
         &self,
@@ -612,10 +807,73 @@ impl QueueChunkStore {
         expected_bytes: u64,
         expected_sha: &[u8; 32],
     ) -> Result<Option<Bytes>> {
-        if let Some(b) = self.cache.as_ref().and_then(|c| c.get(&self.cache_key(r))) {
-            if b.len() as u64 == expected_bytes && sha256(&b) == *expected_sha {
-                stats::add(&stats::CACHE_HITS, 1);
-                return Ok(Some(b));
+        if let Some((stored, sha, payload)) = self
+            .cache
+            .as_ref()
+            .and_then(|c| c.get_entry(&self.cache_key(r)))
+        {
+            if stored == expected_bytes && sha == *expected_sha {
+                if let CachedPayload::Raw(b) = payload {
+                    stats::add(&stats::CACHE_HITS, 1);
+                    return Ok(Some(b));
+                }
+            } else {
+                // Defensively evict a mismatched entry and fall through to S3.
+                self.evict(r);
+            }
+        }
+        stats::add(&stats::CACHE_MISSES, 1);
+        let Some(b) = self.get_raw(r).await? else {
+            return Ok(None);
+        };
+        if b.len() as u64 != expected_bytes {
+            return Err(StoreError::Corrupt(format!(
+                "queue chunk {} length mismatch: got {}, expected {expected_bytes}",
+                self.path(r),
+                b.len()
+            )));
+        }
+        let actual_sha = sha256(&b);
+        if actual_sha != *expected_sha {
+            return Err(StoreError::Corrupt(format!(
+                "queue chunk {} sha256 mismatch",
+                self.path(r),
+            )));
+        }
+        self.remember_raw(r, b.clone(), actual_sha);
+        Ok(Some(b))
+    }
+
+    /// Reads decoded [`ChunkItem`]s for `r` through the shared LRU cache (O(1) `Arc::clone`
+    /// on hit with zero SHA-256 and zero zstd decompression). On cache miss, fetches from S3,
+    /// verifies `stored_bytes` + `sha256`, decodes (offloading zstd via `spawn_blocking`),
+    /// caches the decoded slice, and returns it.
+    pub async fn get_decoded_verified(
+        &self,
+        r: &QueueChunkRef,
+        expected_bytes: u64,
+        expected_sha: &[u8; 32],
+    ) -> Result<Option<Arc<[ChunkItem]>>> {
+        if let Some((stored, sha, payload)) = self
+            .cache
+            .as_ref()
+            .and_then(|c| c.get_entry(&self.cache_key(r)))
+        {
+            if stored == expected_bytes && sha == *expected_sha {
+                match payload {
+                    CachedPayload::Decoded(items) => {
+                        stats::add(&stats::CACHE_HITS, 1);
+                        return Ok(Some(items));
+                    }
+                    CachedPayload::Raw(raw) => {
+                        let items = decode_chunk_async(raw).await.map_err(|e| {
+                            StoreError::Corrupt(format!("queue chunk {}: {e}", self.path(r)))
+                        })?;
+                        self.remember_decoded(r, stored, sha, Arc::clone(&items));
+                        stats::add(&stats::CACHE_HITS, 1);
+                        return Ok(Some(items));
+                    }
+                }
             }
             // Defensively evict a mismatched entry and fall through to S3.
             self.evict(r);
@@ -631,14 +889,18 @@ impl QueueChunkStore {
                 b.len()
             )));
         }
-        if sha256(&b) != *expected_sha {
+        let actual_sha = sha256(&b);
+        if actual_sha != *expected_sha {
             return Err(StoreError::Corrupt(format!(
                 "queue chunk {} sha256 mismatch",
                 self.path(r),
             )));
         }
-        self.remember(r, b.clone());
-        Ok(Some(b))
+        let items = decode_chunk_async(b)
+            .await
+            .map_err(|e| StoreError::Corrupt(format!("queue chunk {}: {e}", self.path(r))))?;
+        self.remember_decoded(r, expected_bytes, actual_sha, Arc::clone(&items));
+        Ok(Some(items))
     }
 
     /// Object metadata (`HEAD`) of `r`; `None` = absent.
@@ -973,5 +1235,77 @@ mod tests {
         let items = sample_items();
         let raw = encode_chunk(&items, false).unwrap();
         assert_eq!(chunk_uncompressed_bytes(&items), raw.len() as u64);
+    }
+
+    #[tokio::test]
+    async fn shared_decoded_cache_serves_write_through_hits_and_evicts_globally() {
+        let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let faulty = FaultyStore::wrap(Arc::clone(&inner));
+        let store_os: Arc<dyn ObjectStore> = faulty.clone();
+
+        let items: Arc<[ChunkItem]> = Arc::from(sample_items());
+        let mem_one = items_memory_bytes(&items);
+        // Budget holds ~1.5 chunks: inserting a 2nd chunk from another handle must evict the 1st.
+        let shared = Arc::new(QueueChunkCache::new(CacheBudget::new(
+            mem_one + mem_one / 2,
+        )));
+        let ingress = QueueChunkStore::new(Arc::clone(&store_os), &Path::from("cell"))
+            .with_shared_cache(Arc::clone(&shared));
+        let range_a = QueueChunkStore::new(Arc::clone(&store_os), &Path::from("cell"))
+            .with_shared_cache(Arc::clone(&shared));
+
+        let qid: InvocationId = [0x77; 24];
+        let pk = crate::partition_key_of(&qid);
+        let r1 = QueueChunkRef {
+            tenant: "acme".into(),
+            pk,
+            queue_id: qid,
+            epoch: 1,
+            chunk_gen: 1,
+        };
+        let encoded = encode_chunk(&items, true).unwrap();
+        let sha = sha256(&encoded);
+        ingress
+            .put_with_items(&r1, encoded.clone(), sha, Arc::clone(&items))
+            .await
+            .unwrap();
+
+        // Fail every S3 GET on `queues/`: range_a must hit the shared decoded cache with 0 GETs!
+        faulty.add_rule(Rule::new(
+            OpSet::GET,
+            PathMatch::Contains("queues/acme".into()),
+            Action::Fail { times: None },
+        ));
+        for _ in 0..5 {
+            let got = range_a
+                .get_decoded_verified(&r1, encoded.len() as u64, &sha)
+                .await
+                .unwrap()
+                .expect("write-through cache hit");
+            assert_eq!(got.as_ref(), items.as_ref());
+        }
+
+        // Inserting a 2nd chunk via ingress must globally evict r1 instead of starving the budget.
+        let r2 = QueueChunkRef {
+            chunk_gen: 2,
+            ..r1.clone()
+        };
+        ingress
+            .put_with_items(&r2, encoded.clone(), sha, Arc::clone(&items))
+            .await
+            .unwrap();
+        assert!(
+            range_a
+                .get_decoded_verified(&r2, encoded.len() as u64, &sha)
+                .await
+                .unwrap()
+                .is_some(),
+            "r2 must be cached after globally evicting r1"
+        );
+        // r1 was evicted, so reading it now hits the FaultyStore GET rule.
+        assert!(range_a
+            .get_decoded_verified(&r1, encoded.len() as u64, &sha)
+            .await
+            .is_err());
     }
 }

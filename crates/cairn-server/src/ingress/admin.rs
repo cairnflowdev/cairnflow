@@ -783,6 +783,15 @@ pub(super) async fn put_tenant_settings(
     let max_queues = u32_field("maxQueues", &body.max_queues)?;
     let max_queue_bytes = u64_field("maxQueueBytes", &body.max_queue_bytes)?;
     let max_queue_batch_bytes = u64_field("maxQueueBatchBytes", &body.max_queue_batch_bytes)?;
+    if let Some(Some(cap)) = max_queue_batch_bytes {
+        let ceiling = cairn_engine::queue::DEFAULT_MAX_BATCH_BYTES;
+        if cap > ceiling {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                format!("maxQueueBatchBytes must be at most {ceiling} bytes"),
+            ));
+        }
+    }
     let deploy_rate = limit_field(
         "deployRate",
         &body.deploy_rate,

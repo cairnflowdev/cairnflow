@@ -16,9 +16,9 @@ use {
         AdvanceChunkOutcome, AppendChunkOutcome, AppendChunkRequest,
     },
     cairn_store::queue_chunk::{
-        encode_chunk, ChunkItem, QueueChunkRef, INLINE_THRESHOLD_BYTES, INLINE_THRESHOLD_ITEMS,
-        MAX_CHUNK_ITEMS, MAX_HEADER_KEY_BYTES, MAX_HEADER_VALUE_BYTES, MAX_ITEM_HEADERS,
-        MAX_OBJECT_KEY_BYTES,
+        encode_chunk, encode_chunk_async, ChunkItem, QueueChunkRef, INLINE_THRESHOLD_BYTES,
+        INLINE_THRESHOLD_ITEMS, MAX_CHUNK_ITEMS, MAX_HEADER_KEY_BYTES, MAX_HEADER_VALUE_BYTES,
+        MAX_ITEM_HEADERS, MAX_OBJECT_KEY_BYTES,
     },
     std::{
         collections::BTreeMap,
@@ -290,6 +290,9 @@ async fn ask(
         .await
         .ok_or_else(range_settling)?;
     let answer = r.map_err(|e| ApiError::from_actor_keyed(e, StatusCode::BAD_GATEWAY, st, pk))?;
+    if let QueueAnswer::TenantRefused(state) = answer {
+        return Err(tenant_refused(cairn_engine::TenantRefusal::State(state)));
+    }
     if let QueueAnswer::Refused {
         status,
         code,
@@ -466,15 +469,25 @@ async fn delete_inner(
     .await?
     {
         QueueAnswer::Deleted(QueueDeleteState::NotFound) => Err(not_found(&name)),
-        QueueAnswer::Deleted(QueueDeleteState::Finished) => {
-            st.note_queue_delta(&tenant, -1, 0);
+        QueueAnswer::Deleted(QueueDeleteState::Finished {
+            newly_marked,
+            freed_bytes,
+        }) => {
+            if newly_marked {
+                st.note_queue_delta(&tenant, -1, -(freed_bytes as i64));
+            }
             Ok((
                 StatusCode::OK,
                 Json(serde_json::json!({ "deleted": true, "deleting": false })),
             ))
         }
-        QueueAnswer::Deleted(QueueDeleteState::Pending) => {
-            st.note_queue_delta(&tenant, -1, 0);
+        QueueAnswer::Deleted(QueueDeleteState::Pending {
+            newly_marked,
+            freed_bytes,
+        }) => {
+            if newly_marked {
+                st.note_queue_delta(&tenant, -1, -(freed_bytes as i64));
+            }
             Ok((
                 StatusCode::ACCEPTED,
                 Json(serde_json::json!({ "deleted": false, "deleting": true })),
@@ -627,6 +640,9 @@ async fn advance_inner(
             Code::QueueDeleting,
             "queue is currently being deleted".into(),
         )),
+        QueueAnswer::Advanced(AdvanceChunkOutcome::TenantRefused(state)) => {
+            Err(tenant_refused(cairn_engine::TenantRefusal::State(state)))
+        }
         QueueAnswer::Advanced(AdvanceChunkOutcome::ChunkNotFound) => Err(ApiError(
             StatusCode::NOT_FOUND,
             format!("no active chunk at start_seq {}", req.past_chunk),
@@ -692,7 +708,7 @@ pub(super) async fn scoped_advance_queue(
 struct EnqueueItemBody {
     key: Option<String>,
     headers: Option<BTreeMap<String, String>>,
-    body: Option<serde_json::Value>,
+    body: Option<Box<serde_json::value::RawValue>>,
     #[serde(alias = "body_base64")]
     body_base64: Option<String>,
 }
@@ -737,13 +753,35 @@ async fn enqueue_inner(
         ));
     }
 
-    // 2. Leader check FIRST (before any S3 PUT or byte reservation): if this node does not
-    //    lead `queue_pk`, `ask` returns `503 NotLeaderAt` with zero S3 upload so `forward.rs`
-    //    relays the raw request verbatim to the leader.
+    // 2. Leader check + queue view + header `Idempotency-Key` pre-check in ONE actor call
+    //    (before any S3 PUT or byte reservation): if this node does not lead `queue_pk`, `ask`
+    //    returns `503 NotLeaderAt` with zero S3 upload so `forward.rs` relays verbatim.
+    let header_idem = headers
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let header_idem_hash = header_idem.as_deref().map(enqueue_idempotency_hash);
     let id = cairn_store::queue_id(&tenant, scope.as_ref(), &name);
-    let view = match ask(&st, &tenant, scope.as_ref(), &name, QueueOp::Get(id), None).await? {
-        QueueAnswer::View(Some(v)) => v,
-        QueueAnswer::View(None) => return Err(not_found(&name)),
+    let (view, prepared_idem) = match ask(
+        &st,
+        &tenant,
+        scope.as_ref(),
+        &name,
+        QueueOp::PrepareEnqueue {
+            id,
+            key_hash: header_idem_hash,
+        },
+        None,
+    )
+    .await?
+    {
+        QueueAnswer::Prepared {
+            view: Some(v),
+            idempotency,
+        } => (v, idempotency),
+        QueueAnswer::Prepared { view: None, .. } => return Err(not_found(&name)),
         other => return Err(unexpected(other)),
     };
     if view.row.deleting {
@@ -775,15 +813,11 @@ async fn enqueue_inner(
         }
     }
 
-    // 5. Parse & synchronously validate all items (§4.2).
+    // 5. Parse & synchronously validate all items (§4.2), using zero-DOM `RawValue` and
+    //    dropping the raw HTTP body immediately after parsing to bound peak RAM.
     let req: EnqueueBody =
         serde_json::from_slice(&body).map_err(|e| bad(format!("invalid enqueue body: {e}")))?;
-    let header_idem = headers
-        .get("idempotency-key")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+    drop(body);
     let idem_key = match (header_idem, req.idempotency_key) {
         (Some(h), Some(b)) if h != b => {
             return Err(bad(
@@ -802,6 +836,16 @@ async fn enqueue_inner(
             "messages contains {} items (maximum {MAX_CHUNK_ITEMS} per request)",
             req.messages.len()
         )));
+    }
+    // Fast-path return when the header `Idempotency-Key` already matched in Step 2 (avoids
+    // item validation, encoding, and S3 PUT on retries).
+    if let Some(hit) = prepared_idem {
+        return Ok(Json(serde_json::json!({
+            "startSeq": hit.start_seq,
+            "endSeq": hit.end_seq,
+            "tailSeq": view.head.tail_seq,
+            "deduplicated": true,
+        })));
     }
 
     let snap = st.router.registry.snapshot();
@@ -877,11 +921,7 @@ async fn enqueue_inner(
                     "messages[{idx}] cannot set both body and bodyBase64"
                 )));
             }
-            (Some(v), None) => {
-                let bytes = serde_json::to_vec(&v)
-                    .map_err(|e| bad(format!("messages[{idx}].body JSON error: {e}")))?;
-                (true, Bytes::from(bytes))
-            }
+            (Some(raw), None) => (true, Bytes::from(raw.get().as_bytes().to_vec())),
             (None, Some(b64)) => {
                 let bytes = base64::engine::general_purpose::STANDARD
                     .decode(b64.as_bytes())
@@ -915,7 +955,54 @@ async fn enqueue_inner(
         items.push(item);
     }
 
-    // 6. Soft tenant-wide `max-queue-bytes=` & rough per-queue `max_backlog_bytes` pre-check.
+    let count = items.len() as u32;
+    let inline_bytes = cairn_store::queue_chunk::chunk_uncompressed_bytes(&items);
+    let use_inline =
+        (inline_bytes as usize) <= INLINE_THRESHOLD_BYTES && items.len() < INLINE_THRESHOLD_ITEMS;
+
+    // 6. Body-only idempotency pre-check before S3 PUT (header keys were already checked in
+    //    Step 2, and inline chunks skip this round-trip because there is no S3 PUT to avoid).
+    let idem_hash = header_idem_hash.or_else(|| idem_key.as_deref().map(enqueue_idempotency_hash));
+    if !use_inline && header_idem_hash.is_none() {
+        if let Some(hash) = idem_hash {
+            if let QueueAnswer::Idempotency(Some(hit)) = ask(
+                &st,
+                &tenant,
+                scope.as_ref(),
+                &name,
+                QueueOp::CheckIdempotency {
+                    id,
+                    epoch: view.row.queue_epoch,
+                    key_hash: hash,
+                },
+                None,
+            )
+            .await?
+            {
+                return Ok(Json(serde_json::json!({
+                    "startSeq": hit.start_seq,
+                    "endSeq": hit.end_seq,
+                    "tailSeq": view.head.tail_seq,
+                    "deduplicated": true,
+                })));
+            }
+        }
+    }
+
+    // 7. Pre-check `matchSeq`, soft tenant-wide `max-queue-bytes=`, and per-queue
+    //    `maxBacklogBytes` BEFORE any S3 PUT to prevent unbilled orphan chunk uploads.
+    if let Some(expected) = req.match_seq {
+        if expected != view.head.tail_seq {
+            return Err(ApiError::coded(
+                StatusCode::CONFLICT,
+                Code::SeqMismatch,
+                format!(
+                    "matchSeq mismatch: expected {expected}, actual tailSeq {}",
+                    view.head.tail_seq
+                ),
+            ));
+        }
+    }
     if let Some(cap) = limits.max_queue_bytes {
         if st.queue_bytes_in_use(&tenant).saturating_add(raw_bytes) > cap {
             return Err(ApiError::coded(
@@ -938,36 +1025,7 @@ async fn enqueue_inner(
         ));
     }
 
-    // 7. Idempotency pre-check before S3 upload (avoids orphan chunk PUT on retries).
-    let idem_hash = idem_key.as_deref().map(enqueue_idempotency_hash);
-    if let Some(hash) = idem_hash {
-        if let QueueAnswer::Idempotency(Some(hit)) = ask(
-            &st,
-            &tenant,
-            scope.as_ref(),
-            &name,
-            QueueOp::CheckIdempotency {
-                id,
-                epoch: view.row.queue_epoch,
-                key_hash: hash,
-            },
-            None,
-        )
-        .await?
-        {
-            return Ok(Json(serde_json::json!({
-                "startSeq": hit.start_seq,
-                "endSeq": hit.end_seq,
-                "tailSeq": view.head.tail_seq,
-                "deduplicated": true,
-            })));
-        }
-    }
-
-    let count = items.len() as u32;
-    let inline_bytes = cairn_store::queue_chunk::chunk_uncompressed_bytes(&items);
-    let use_inline =
-        (inline_bytes as usize) <= INLINE_THRESHOLD_BYTES && items.len() < INLINE_THRESHOLD_ITEMS;
+    let items: Arc<[ChunkItem]> = Arc::from(items);
     let pk = cairn_store::partition_key_of(&id);
     let mut expected_epoch = view.row.queue_epoch;
 
@@ -985,7 +1043,8 @@ async fn enqueue_inner(
                     "this node has no object store configured for queue chunks".into(),
                 )
             })?;
-            let encoded = encode_chunk(&items, true)
+            let encoded = encode_chunk_async(Arc::clone(&items), true)
+                .await
                 .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))?;
             let stored_bytes = encoded.len() as u64;
             let sha = cairn_store::artifact::sha256(&encoded);
@@ -997,7 +1056,10 @@ async fn enqueue_inner(
                 epoch: expected_epoch,
                 chunk_gen,
             };
-            store.put(&chunk_ref, encoded).await.map_err(store_error)?;
+            store
+                .put_with_items(&chunk_ref, encoded, sha, Arc::clone(&items))
+                .await
+                .map_err(store_error)?;
             cairn_store::failpoint!("queue::enqueue::after_put", |m| Err(ApiError(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 m.unwrap_or_else(|| "failpoint: queue::enqueue::after_put".to_string()),

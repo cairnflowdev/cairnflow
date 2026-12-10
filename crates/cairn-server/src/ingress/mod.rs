@@ -163,9 +163,6 @@ pub struct AppState {
     /// `TenantUsage` count** — `max-schedules=` does not wait for the next counting
     /// tick. The counting loop clears this book when it applies new numbers.
     schedule_pending: Arc<std::sync::Mutex<std::collections::BTreeMap<cairn_store::TenantId, i64>>>,
-    /// Queues and backlog bytes this node created/enqueued since the latest `TenantUsage` tick.
-    queue_pending:
-        Arc<std::sync::Mutex<std::collections::BTreeMap<cairn_store::TenantId, (i64, i64)>>>,
     /// Non-blocking node-wide + per-tenant byte cap for in-flight `POST .../messages` requests.
     queue_inflight: Arc<queues::InflightBytes>,
     /// The attachment count reused for `GET /deployments`.
@@ -308,7 +305,6 @@ impl AppState {
             assemble_open: Arc::default(),
             pinned_cache: Arc::default(),
             schedule_pending: Arc::default(),
-            queue_pending: Arc::default(),
             queue_inflight: Arc::new(queues::InflightBytes::new(64 << 20, 0)),
             cluster_secret: None,
             value_urls: Default::default(),
@@ -536,12 +532,16 @@ impl AppState {
         })
     }
 
-    /// Attaches the node-wide queue chunk cache budget to the ingress chunk uploader (call
-    /// after [`Self::with_metering`]).
-    pub fn with_queue_cache(mut self, budget: cairn_store::artifact::CacheBudget) -> Self {
+    /// Attaches the shared node-wide queue chunk LRU cache to the ingress chunk uploader
+    /// (call after [`Self::with_metering`]) so uploaded chunks warm the exact cache read by
+    /// range actors.
+    pub fn with_queue_cache(
+        mut self,
+        cache: Arc<cairn_store::queue_chunk::QueueChunkCache>,
+    ) -> Self {
         self.queue_reader = self.metering.as_ref().map(|(store, prefix)| {
             cairn_store::queue_chunk::QueueChunkStore::new(Arc::clone(store), prefix)
-                .with_cache(budget)
+                .with_shared_cache(cache)
         });
         self
     }
@@ -563,30 +563,20 @@ impl AppState {
     }
 
     pub(crate) fn queues_in_use(&self, tenant: &cairn_store::TenantId) -> u64 {
-        let counted = self
-            .tenant_settings
-            .as_ref()
-            .map(|t| t.limits().snapshot().usage(tenant).queues)
-            .unwrap_or(0);
-        let pending = self
-            .queue_pending
-            .lock()
-            .map(|m| m.get(tenant).map_or(0, |v| v.0))
-            .unwrap_or(0);
+        let Some(ts) = self.tenant_settings.as_ref() else {
+            return 0;
+        };
+        let counted = ts.limits().snapshot().usage(tenant).queues;
+        let pending = ts.limits().queue_pending_of(tenant).0;
         counted.saturating_add_signed(pending)
     }
 
     pub(crate) fn queue_bytes_in_use(&self, tenant: &cairn_store::TenantId) -> u64 {
-        let counted = self
-            .tenant_settings
-            .as_ref()
-            .map(|t| t.limits().snapshot().usage(tenant).queue_bytes)
-            .unwrap_or(0);
-        let pending = self
-            .queue_pending
-            .lock()
-            .map(|m| m.get(tenant).map_or(0, |v| v.1))
-            .unwrap_or(0);
+        let Some(ts) = self.tenant_settings.as_ref() else {
+            return 0;
+        };
+        let counted = ts.limits().snapshot().usage(tenant).queue_bytes;
+        let pending = ts.limits().queue_pending_of(tenant).1;
         counted.saturating_add_signed(pending)
     }
 
@@ -596,16 +586,15 @@ impl AppState {
         queues_delta: i64,
         bytes_delta: i64,
     ) {
-        if let Ok(mut m) = self.queue_pending.lock() {
-            let e = m.entry(tenant.clone()).or_default();
-            e.0 += queues_delta;
-            e.1 += bytes_delta;
+        if let Some(ts) = self.tenant_settings.as_ref() {
+            ts.limits()
+                .note_queue_delta(tenant, queues_delta, bytes_delta);
         }
     }
 
     pub(crate) fn reset_queue_pending(&self) {
-        if let Ok(mut m) = self.queue_pending.lock() {
-            m.clear();
+        if let Some(ts) = self.tenant_settings.as_ref() {
+            ts.limits().reset_queue_pending();
         }
     }
 
