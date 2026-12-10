@@ -4961,6 +4961,12 @@ export interface components {
       maxJournalBytes?: number | null;
       /** the most logical bytes of one value (state, output, a ctx.run result); a number ≥ 1; null = remove the limit */
       maxValueBytes?: number | null;
+      /** the most durable ingestion queues of the tenant; a number ≥ 1; null = remove the limit */
+      maxQueues?: number | null;
+      /** the most total durable ingestion queue backlog bytes of the tenant; a number ≥ 1; null = remove the limit */
+      maxQueueBytes?: number | null;
+      /** the most bytes of one POST .../queues/{name}/messages request body (at most 2 MiB); a number ≥ 1; null = remove the limit */
+      maxQueueBatchBytes?: number | null;
     };
     /** A live capture request */
     CaptureSpec: {

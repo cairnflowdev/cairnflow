@@ -7486,6 +7486,30 @@
               "null"
             ],
             "minimum": 1
+          },
+          "maxQueues": {
+            "description": "the most durable ingestion queues of the tenant; a number ≥ 1; null = remove the limit",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1
+          },
+          "maxQueueBytes": {
+            "description": "the most total durable ingestion queue backlog bytes of the tenant; a number ≥ 1; null = remove the limit",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1
+          },
+          "maxQueueBatchBytes": {
+            "description": "the most bytes of one POST .../queues/{name}/messages request body (at most 2 MiB); a number ≥ 1; null = remove the limit",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1
           }
         }
       },
