@@ -331,3 +331,83 @@ async fn find_tenant_rows_sees_rows_and_deletes_nothing() {
     }
     assert!(lots > 1, "check round needs many batches (8 keys each)");
 }
+
+/// Durable ingestion queue rows (`Queues`, `QueueHead`, `QueueChunks`, `QueueChunkRefs`,
+/// `QueueIdempotency`, `QueueInFlight`, `Index::QueueDue`) resolve cleanly through
+/// `Table::Queues` during tenant purge with zero unattributed rows, leaving other tenants'
+/// queues completely untouched.
+#[tokio::test]
+#[ignore = "red until queue tenant_purge wiring"]
+async fn tenant_purge_removes_all_queue_tables_without_unattributed_rows() {
+    use cairn_engine::{
+        queue::{enqueue_idempotency_hash, ChunkStorage, RateUnit},
+        AppendChunkRequest, QueueUpsert, QueueUpsertOutcome,
+    };
+
+    let mut e = engine().await.with_queues(true);
+    let acme = TenantId::new("acme").unwrap();
+    let other = TenantId::new("other").unwrap();
+    let q_acme = cairn_store::queue_id(&acme, None, "q");
+    let q_other = cairn_store::queue_id(&other, None, "q");
+
+    for (qid, tenant) in [(q_acme, "acme"), (q_other, "other")] {
+        let QueueUpsertOutcome::Created(row, _) = e
+            .queue_upsert(
+                qid,
+                QueueUpsert {
+                    name: "q".into(),
+                    tenant: Some(tenant.into()),
+                    scope: None,
+                    service: "Svc".into(),
+                    handler: "run".into(),
+                    default_key: String::new(),
+                    limit_key: None,
+                    rate_per_sec: 0,
+                    burst: 10,
+                    rate_unit: RateUnit::Invocations,
+                    batch_size: 1,
+                    batch_window_ms: 0,
+                    max_in_flight: 0,
+                    max_backlog_bytes: 0,
+                    paused: false,
+                },
+                T0,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected Created");
+        };
+        e.queue_append_chunk(
+            qid,
+            AppendChunkRequest {
+                expected_epoch: row.queue_epoch,
+                count: 1,
+                raw_bytes: 8_192,
+                storage: ChunkStorage::Segment {
+                    chunk_gen: 77,
+                    stored_bytes: 1_024,
+                    sha256: [5; 32],
+                },
+                upload_started_ms: T0,
+                idempotency_hash: Some(enqueue_idempotency_hash("k1")),
+                idempotency_ttl_ms: None,
+                match_seq: None,
+            },
+            T0 + 1,
+        )
+        .await
+        .unwrap();
+    }
+
+    let (deleted, _lots, unattributed) = purge_all(&mut e, "acme", 2).await;
+    assert_eq!(unattributed, 0, "queue rows became unattributed");
+    assert!(
+        deleted >= 5,
+        "expected acme queue rows deleted, got {deleted}"
+    );
+    assert!(e.queue(&q_acme).await.unwrap().is_none());
+    assert!(e.queue_head(&q_acme).await.unwrap().is_none());
+    assert!(e.queue(&q_other).await.unwrap().is_some());
+    assert!(e.queue_head(&q_other).await.unwrap().is_some());
+}
