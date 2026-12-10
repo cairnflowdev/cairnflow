@@ -415,6 +415,22 @@ pub const NAMES: &[&str] = &[
     // but not yet sealed the `control/registry-gen` generation. `return` ⇒ "dies" in this
     // gap — no seal, no peer notification.
     "registry::between_write_and_seal",
+    // ── Durable ingestion queues (RFC 0001).
+    // Tripwire: an in-place trash hold entry for a queue chunk that is still referenced or
+    // cannot be proven unreferenced — remove the entry (restore, SM-16).
+    "queue::delete_live",
+    // Gap after S3 chunk PUT, before SlateDB commit in `POST .../messages`: `return` ⇒
+    // simulate crash leaving an unreferenced orphan chunk for `queue_sweep`.
+    "queue::enqueue::after_put",
+    // Right before `queue_append_chunk` commits in the engine: tests advance the clock past
+    // `DEFAULT_MIN_AGE / 2` to exercise the freshness guard.
+    "queue::enqueue::before_commit",
+    // Right before / after a Path A or Path B queue fire commit (`turn/queue.rs`).
+    "turn::queue::before_fire",
+    "turn::queue::after_fire",
+    // Right after marking `QueueRow.deleting = true` (`DELETE .../queues/{name}`), before
+    // inline deletion chunks run: simulate crash mid-delete resumed by `queue_feeder_loop`.
+    "queue::delete::after_mark",
 ];
 
 #[cfg(feature = "failpoints")]

@@ -320,6 +320,9 @@ pub type UnreferencedArtifacts =
 /// The first half of a segment deletion proof, or why it cannot be proved.
 pub type ReferencedValues = std::result::Result<cairn_store::proof::ValuesReferenced, String>;
 
+/// The first half of a queue chunk deletion proof, or why it cannot be proved.
+pub type CheckedQueueChunks = std::result::Result<cairn_store::proof::QueueChunksChecked, String>;
+
 /// Leadership of a partition, fully opened and ready to run.
 pub struct Leadership {
     pub engine: Engine,

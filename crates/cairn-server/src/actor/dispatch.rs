@@ -155,6 +155,22 @@ pub(super) fn on_command(
         } => {
             tasks.spawn_local(on_values_referenced(sh.clone(), tenant, pk, owner, reply));
         }
+        Command::QueueChunksReferenced {
+            tenant,
+            queue_id,
+            queue_epoch,
+            candidates,
+            reply,
+        } => {
+            tasks.spawn_local(on_queue_chunks_referenced(
+                sh.clone(),
+                tenant,
+                queue_id,
+                queue_epoch,
+                candidates,
+                reply,
+            ));
+        }
         #[cfg(feature = "testkit")]
         Command::RawCommit { muts, reply, .. } => {
             tasks.spawn_local(on_raw_commit(sh.clone(), muts, reply));
@@ -241,6 +257,9 @@ pub(super) fn on_command(
         }
         Command::Schedule { op, reply } => {
             tasks.spawn_local(on_schedule(sh.clone(), op, reply));
+        }
+        Command::Queue { op, reply } => {
+            tasks.spawn_local(on_queue(sh.clone(), op, reply));
         }
         Command::ListInvocations {
             limit,
@@ -543,6 +562,7 @@ fn on_deployments_changed(
     reply: oneshot::Sender<Result<()>>,
 ) {
     let _ = reply.send(Ok(()));
+    sh.queue_wake.wake_now();
     if !sh.reconcile_pending.replace(true) {
         let sh = sh.clone();
         tasks.spawn_local(crate::lease::holding_as("recover", async move {
@@ -714,6 +734,22 @@ async fn on_values_referenced(
     let engine = Lease::acquire(&sh.engine).await;
     let r = engine
         .values_referenced(&tenant, pk, &owner)
+        .await
+        .map_err(ActorError::from);
+    sh.finish(reply, r, engine).await;
+}
+
+async fn on_queue_chunks_referenced(
+    sh: Shared,
+    tenant: String,
+    queue_id: InvocationId,
+    queue_epoch: u64,
+    candidates: Vec<u64>,
+    reply: oneshot::Sender<Result<CheckedQueueChunks>>,
+) {
+    let engine = Lease::acquire(&sh.engine).await;
+    let r = engine
+        .queue_chunks_referenced(&tenant, queue_id, queue_epoch, &candidates)
         .await
         .map_err(ActorError::from);
     sh.finish(reply, r, engine).await;
@@ -925,6 +961,17 @@ async fn on_schedule(
     let mut engine = Lease::acquire(&sh.engine).await;
     let deployments = sh.registry.snapshot();
     let r = crate::schedules::run(&mut engine, &sh.ctx(&deployments), op).await;
+    sh.finish(reply, r, engine).await;
+}
+
+async fn on_queue(
+    sh: Shared,
+    op: crate::queues::QueueOp,
+    reply: oneshot::Sender<Result<crate::queues::QueueAnswer>>,
+) {
+    let mut engine = Lease::acquire(&sh.engine).await;
+    let deployments = sh.registry.snapshot();
+    let r = crate::queues::run(&mut engine, &sh.ctx(&deployments), op).await;
     sh.finish(reply, r, engine).await;
 }
 

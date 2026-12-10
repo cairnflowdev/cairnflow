@@ -103,6 +103,8 @@ pub(super) struct RangeSpawner {
     pub(super) artifact_cache: cairn_store::artifact::CacheBudget,
     /// The shared limit on the segment caches of every range.
     pub(super) value_cache: cairn_store::artifact::CacheBudget,
+    /// The shared limit on the active queue chunk caches of every range and ingress.
+    pub(super) queue_cache: cairn_store::artifact::CacheBudget,
     pub(super) chained: cairn_engine::ChainedTenants,
     /// Per-tenant limits from the `tenants` book.
     pub(super) tenant_limits: cairn_engine::TenantLimitsSource,
@@ -309,6 +311,9 @@ impl RangeSpawner {
                 // Segmented values: the range seals and writes `SegmentedState`/`ValueRefs`
                 // only if the gate was on at open.
                 let values = cv.values_on();
+                // Durable ingestion queues: writes `Table::Queues`..`QueueInFlight` only when
+                // the `queues/table` gate was on at open.
+                let queues = cv.queues_on();
                 let data = keeper.data();
                 cairn_store::migrate::check_range_data(partition.0, data, knows)?;
                 // Missing range-Db-level steps: they touch the manifest and the owner record,
@@ -459,6 +464,7 @@ impl RangeSpawner {
                     .with_schedules(schedules)
                     .with_audit(audit)
                     .with_values(values)
+                    .with_queues(queues)
                     .with_audit_store(Some(cairn_store::audit::AuditStore::new(
                         Arc::clone(me.stores.main().store()),
                         me.stores.main().prefix(),
@@ -472,6 +478,14 @@ impl RangeSpawner {
                         )
                         // The range's segment cache.
                         .with_cache(me.value_cache.clone()),
+                    ))
+                    // The queue chunk store: inert until `queues/table` is on (`with_queues`).
+                    .with_queue_store(Some(
+                        cairn_store::queue_chunk::QueueChunkStore::new(
+                            Arc::clone(me.stores.main().store()),
+                            me.stores.main().prefix(),
+                        )
+                        .with_cache(me.queue_cache.clone()),
                     ))
                     .with_artifacts(streams.then(|| me.artifacts.clone()))
                     .with_archive_artifacts(me.archive_artifacts)

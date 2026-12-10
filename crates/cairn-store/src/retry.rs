@@ -512,6 +512,8 @@ pub mod ops {
     pub static ARTIFACT_SWEEP: Op = Op::new("artifact.sweep");
     /// One values sweep round (cairn-server `value_sweep.rs`): like [`ARTIFACT_SWEEP`].
     pub static VALUE_SWEEP: Op = Op::new("value.sweep");
+    /// One queue chunk sweep round (cairn-server `queue_sweep.rs`): like [`VALUE_SWEEP`].
+    pub static QUEUE_SWEEP: Op = Op::new("queue.sweep");
     /// Warming the disk cache when acquiring a range (`disk_cache::DiskCache::warm`): once,
     /// bound `WARM_DEADLINE`; past it, give up.
     pub static DISK_CACHE_WARM: Op = Op::new("disk_cache.warm");
@@ -559,11 +561,12 @@ pub mod ops {
     /// and the node's split interval after a restart (cairn-server `autosplit.rs`).
     pub static AUTOSPLIT_LEDGER_READ: Op = Op::new("autosplit.ledger_read");
 
-    pub static ALL: [&Op; 52] = [
+    pub static ALL: [&Op; 53] = [
         &OPEN_IO,
         &DISK_CACHE_WARM,
         &ARTIFACT_SWEEP,
         &VALUE_SWEEP,
+        &QUEUE_SWEEP,
         &SEAL_IO,
         &SESSION_RELEASE,
         &KEEPER_RELEASE,

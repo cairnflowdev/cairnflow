@@ -775,6 +775,66 @@ pub(super) fn spawn_value_sweep(
     )));
 }
 
+/// The queue chunk sweep round ([`crate::queue_sweep`]): like [`spawn_value_sweep`] — every
+/// node sweeps only queue directories whose `pk` it currently leads, checking `GcBarrier`
+/// before permanent deletion. `every_keep` = (tick, retention); `None` ⇒ does not run.
+pub(super) fn spawn_queue_sweep(
+    every_keep: Option<(Duration, Duration)>,
+    min_age: Duration,
+    stores: &ObjectStores,
+    cluster: &ClusterConfig,
+    handles: &Partitions,
+    tasks: &mut Tasks,
+) {
+    let Some((every, keep)) = every_keep else {
+        return;
+    };
+    let main = stores.main();
+    let chunks =
+        cairn_store::queue_chunk::QueueChunkStore::new(Arc::clone(main.store()), main.prefix());
+    let prefix = main.prefix().clone();
+    let trash = stores.main_trash();
+    let cluster = cluster.clone();
+    let handles = handles.clone();
+    let every = every.max(Duration::from_millis(50));
+    let bound = (every * 4).max(Duration::from_secs(300));
+    tasks.push(tokio::spawn(cairn_store::io_source::tagged(
+        "queue.sweep",
+        async move {
+            let mut cursor = None;
+            loop {
+                cairn_store::pace::beat(every).await;
+                let sweep = crate::queue_sweep::Sweep {
+                    chunks: &chunks,
+                    prefix: &prefix,
+                    trash: &trash,
+                    cluster: &cluster,
+                    handles: &handles,
+                    min_age,
+                    keep,
+                    now_ms: cairn_store::entropy::now_ms(),
+                };
+                match cairn_store::retry::deadline(
+                    &cairn_store::retry::ops::QUEUE_SWEEP,
+                    bound,
+                    sweep.once(&mut cursor),
+                )
+                .await
+                {
+                    Ok(Ok(r)) if r != Default::default() => {
+                        tracing::debug!(round = ?r, "queue sweep pass")
+                    }
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => {
+                        tracing::warn!(error = %e, "queue sweep pass failed, retrying on the next tick")
+                    }
+                    Err(e) => tracing::warn!(error = %e, "queue sweep pass exceeded its limit"),
+                }
+            }
+        },
+    )));
+}
+
 /// The two cleanup rounds running on the leader of the lowest range ([`crate::gc::is_runner`]).
 pub(super) fn spawn_gc_loops(
     gc_retired_dbs: Option<crate::gc::GcConfig>,

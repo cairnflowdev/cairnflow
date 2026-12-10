@@ -1965,6 +1965,33 @@ pub mod agent {
                 v::load(&v::FETCHED_BYTES),
             );
         }
+        {
+            let q = cairn_store::queue_chunk::stats::snapshot();
+            super::counter(
+                out,
+                "cairnflow_queue_chunk_cache_hits_total",
+                "Queue chunk reads served by the node's active chunk cache",
+                q.hits,
+            );
+            super::counter(
+                out,
+                "cairnflow_queue_chunk_cache_misses_total",
+                "Queue chunk reads that went to the object store",
+                q.misses,
+            );
+            super::gauge(
+                out,
+                "cairnflow_queue_chunk_cache_bytes",
+                "Queue chunk cache bytes held on this node",
+                q.bytes,
+            );
+            super::counter(
+                out,
+                "cairnflow_queue_chunk_fetched_bytes_total",
+                "Queue chunk bytes read from the object store by the feeder",
+                q.fetched_bytes,
+            );
+        }
         super::counter(
             out,
             "cairnflow_artifact_puts_total",
@@ -2844,6 +2871,7 @@ pub fn render(m: &Metrics, g: &Gauges) -> String {
     );
     crate::l0::render(&mut out, &g.range_l0);
     schedules::render(&mut out, g.schedules);
+    queues::render(&mut out);
     query_index::render(&mut out, &g.query_index);
     if let Some(d) = &g.disk_cache {
         counter(
@@ -3021,6 +3049,89 @@ fn nodewal_floors(out: &mut String, reports: &[cairn_store::nodewal::FloorReport
     let _ = writeln!(out, "# TYPE {name} gauge");
     for range in pinned {
         let _ = writeln!(out, "{name}{{range=\"{range}\"}} 1");
+    }
+}
+
+/// Metrics of durable ingestion queues (RFC 0001).
+pub mod queues {
+    use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+
+    static ENQUEUED_CHUNKS: AtomicU64 = AtomicU64::new(0);
+    static ENQUEUED_MESSAGES: AtomicU64 = AtomicU64::new(0);
+    static ENQUEUED_BYTES: AtomicU64 = AtomicU64::new(0);
+    static FIRED: AtomicU64 = AtomicU64::new(0);
+    static FIRED_MESSAGES: AtomicU64 = AtomicU64::new(0);
+    static HELD: AtomicU64 = AtomicU64::new(0);
+    static ERRORS: AtomicU64 = AtomicU64::new(0);
+    static INFLIGHT_BYTES: AtomicI64 = AtomicI64::new(0);
+
+    pub fn enqueued(messages: u64, raw_bytes: u64) {
+        ENQUEUED_CHUNKS.fetch_add(1, Ordering::Relaxed);
+        ENQUEUED_MESSAGES.fetch_add(messages, Ordering::Relaxed);
+        ENQUEUED_BYTES.fetch_add(raw_bytes, Ordering::Relaxed);
+    }
+
+    pub fn fire(outcome: &'static str, messages: u64) {
+        match outcome {
+            "fired" => {
+                FIRED.fetch_add(1, Ordering::Relaxed);
+                FIRED_MESSAGES.fetch_add(messages, Ordering::Relaxed);
+            }
+            "held" => {
+                HELD.fetch_add(1, Ordering::Relaxed);
+            }
+            "error" => {
+                ERRORS.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn inflight_bytes_add(delta: i64) {
+        INFLIGHT_BYTES.fetch_add(delta, Ordering::Relaxed);
+    }
+
+    pub fn render(out: &mut String) {
+        use std::fmt::Write;
+        super::counter(
+            out,
+            "cairnflow_queue_enqueued_chunks_total",
+            "Durable ingestion queue chunks committed",
+            ENQUEUED_CHUNKS.load(Ordering::Relaxed),
+        );
+        super::counter(
+            out,
+            "cairnflow_queue_enqueued_messages_total",
+            "Durable ingestion queue messages committed",
+            ENQUEUED_MESSAGES.load(Ordering::Relaxed),
+        );
+        super::counter(
+            out,
+            "cairnflow_queue_enqueued_bytes_total",
+            "Uncompressed durable ingestion queue payload bytes committed",
+            ENQUEUED_BYTES.load(Ordering::Relaxed),
+        );
+        super::counter(
+            out,
+            "cairnflow_queue_fired_messages_total",
+            "Durable ingestion queue messages drained into invocations or outbox",
+            FIRED_MESSAGES.load(Ordering::Relaxed),
+        );
+        let name = "cairnflow_queue_fires_total";
+        let _ = writeln!(
+            out,
+            "# HELP {name} Durable ingestion queue fire attempts, by outcome"
+        );
+        let _ = writeln!(out, "# TYPE {name} counter");
+        let _ = writeln!(out, "{name}{{outcome=\"fired\"}} {}", FIRED.load(Ordering::Relaxed));
+        let _ = writeln!(out, "{name}{{outcome=\"held\"}} {}", HELD.load(Ordering::Relaxed));
+        let _ = writeln!(out, "{name}{{outcome=\"error\"}} {}", ERRORS.load(Ordering::Relaxed));
+        super::gauge(
+            out,
+            "cairnflow_queue_inflight_bytes",
+            "In-flight enqueue request bytes currently buffered on this node",
+            INFLIGHT_BYTES.load(Ordering::Relaxed).max(0) as u64,
+        );
     }
 }
 

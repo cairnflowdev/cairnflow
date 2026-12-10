@@ -62,6 +62,8 @@ pub mod range_stats;
 pub mod rate;
 pub mod registry;
 pub mod registry_gen;
+pub mod queue_sweep;
+pub mod queues;
 pub mod registry_sync;
 pub mod replay;
 pub mod replay_budget;

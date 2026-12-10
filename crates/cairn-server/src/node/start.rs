@@ -48,6 +48,11 @@ pub async fn start(cfg: NodeConfig) -> Result<RunningNode, Error> {
         artifact_min_age,
         value_sweep,
         value_min_age,
+        queue_sweep,
+        queue_min_age,
+        queue_trash_keep,
+        max_queue_inflight_bytes: _max_queue_inflight_bytes,
+        max_queue_inflight_bytes_per_tenant: _max_queue_inflight_bytes_per_tenant,
         flush_interval,
         engine_threads,
         mut node_wal,
@@ -406,6 +411,8 @@ pub async fn start(cfg: NodeConfig) -> Result<RunningNode, Error> {
     let pool = pool.with_value_urls(Arc::clone(&value_urls));
     // The node's segment cache limit: shared by the ranges and the ingress read path.
     let value_cache = cairn_store::artifact::CacheBudget::new(cairn_store::value::CACHE_NODE_BYTES);
+    let queue_cache =
+        cairn_store::artifact::CacheBudget::new(cairn_store::queue_chunk::CACHE_NODE_BYTES);
     let warm_tasks = WarmTasks::default();
     let spawner = RangeSpawner {
         active: active.clone(),
@@ -432,6 +439,7 @@ pub async fn start(cfg: NodeConfig) -> Result<RunningNode, Error> {
             cairn_store::artifact::CACHE_NODE_BYTES,
         ),
         value_cache: value_cache.clone(),
+        queue_cache: queue_cache.clone(),
         chained: tenant_settings.chained().clone(),
         tenant_limits: tenant_settings.limits().clone(),
         pool,
@@ -508,6 +516,21 @@ pub async fn start(cfg: NodeConfig) -> Result<RunningNode, Error> {
     spawn_value_sweep(
         value_sweep.zip(trash_keep),
         value_min_age,
+        &stores,
+        &cluster,
+        &handles,
+        &mut tasks,
+    );
+    // `--trash-keep-s 0` (`trash_keep == None`) disables `queue_sweep` even if
+    // `--queue-trash-keep-s` is set; otherwise `--queue-trash-keep-s` overrides with a >= 1 h floor.
+    let effective_queue_keep = trash_keep.map(|tk| {
+        queue_trash_keep
+            .map(|qk| qk.max(crate::queue_sweep::MIN_TRASH_KEEP))
+            .unwrap_or(tk)
+    });
+    spawn_queue_sweep(
+        queue_sweep.zip(effective_queue_keep),
+        queue_min_age,
         &stores,
         &cluster,
         &handles,
