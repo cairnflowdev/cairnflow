@@ -1,0 +1,958 @@
+// Copyright (c) The Cairnflow Authors
+// SPDX-License-Identifier: BUSL-1.1
+//! End-to-end tests for durable ingestion queues (RFC 0001):
+//! - inline fast-path vs segment-backed S3 chunks, raw `batchSize=1` headers & `batchSize>1`
+//!   JSON/base64 batch envelope, `Idempotency-Key` dedup, `matchSeq` CAS, validation
+//! - Path B cross-range `OutboxEntry::QueueFire` v9 -> `StartCall` v8 (headers + `WorkflowRun` dedup)
+//! - Scoped queue `maxInFlight` tracking live jobs (and rejecting `maxInFlight > 0` unscoped)
+//! - Follower `x-cairn-forward: leader` (zero orphan S3 PUT on follower) + `queue_sweep` + `GcBarrier`
+//! - Missing chunk grace retries -> fail-closed pause + `queue_missing_chunk` tripwire + `advance`
+//!   + `cairn-ctl verify` / `backup` / `fork`
+//! - `FL-24` tenant `limited` holds in RAM with zero head-of-line blocking for healthy tenants
+//! - Range split mid-backlog (`rebuild_derived` preserves `Index::QueueDue`)
+
+#![allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "integration test outside sim_cluster uses real wall time and HTTP"
+)]
+
+mod common;
+
+use {
+    anyhow::{ensure, Result},
+    cairn_server::{
+        ctl::{Ctl, VerifyOptions},
+        node::{NodeConfig, NodeMode},
+        queue_sweep::Sweep,
+    },
+    cairn_store::{
+        gc_barrier::{self, GcBarrier, Protects},
+        queue_chunk::QueueChunkStore,
+        ObjectStores, StoreLocation,
+    },
+    common::fake_sdk::{FakeSdk, Step, HOLD_SIGNAL},
+    reqwest::{Client, StatusCode},
+    serde_json::{json, Value},
+    slatedb::object_store::{memory::InMemory, path::Path, ObjectStore, ObjectStoreExt},
+    std::{sync::Arc, time::Duration},
+};
+
+fn bucket_store(bucket: &Arc<InMemory>) -> Arc<dyn ObjectStore> {
+    Arc::clone(bucket) as Arc<dyn ObjectStore>
+}
+
+fn bucket_stores(bucket: &Arc<InMemory>) -> ObjectStores {
+    ObjectStores::single(StoreLocation::from_store(
+        bucket_store(bucket),
+        Path::default(),
+        "memory://test",
+    ))
+}
+
+fn single_cfg(bucket: &Arc<InMemory>) -> NodeConfig {
+    let mut cfg = common::test_config(NodeMode::single(1));
+    cfg.stores = bucket_stores(bucket);
+    cfg
+}
+
+const DEADLINE: Duration = Duration::from_secs(60);
+
+fn decode_journal_payload(entry: &Value) -> String {
+    let hex = entry["payload"].as_str().unwrap_or_default();
+    let bytes: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .filter_map(|i| hex.get(i..i + 2).and_then(|s| u8::from_str_radix(s, 16).ok()))
+        .collect();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+async fn call_json(req: reqwest::RequestBuilder) -> Result<(StatusCode, Value)> {
+    let r = req.send().await?;
+    let st = r.status();
+    let text = r.text().await?;
+    let v = serde_json::from_str(&text).unwrap_or(Value::String(text));
+    Ok((st, v))
+}
+
+async fn wait_until<F, Fut>(desc: &str, timeout: Duration, mut check: F) -> Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<bool>>,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if check().await? {
+            return Ok(());
+        }
+        ensure!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for: {desc}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// 1. Inline fast-path & segment-backed S3 chunks, `batchSize == 1` raw payload + user headers,
+///    `batchSize > 1` JSON + base64 batch envelope, `Idempotency-Key` dedup, `matchSeq` CAS,
+///    and synchronous validation (reserved `cairnflow-*` headers, unscoped `maxInFlight`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queue_inline_segment_batch_headers_idempotency_and_validation() -> Result<()> {
+    let sdk = FakeSdk::builder()
+        .service("Echo", "run", vec![Step::output("ok")])
+        .spawn()
+        .await?;
+    let bucket = common::bucket();
+    let cfg = single_cfg(&bucket);
+    let node = common::start_led(cfg).await?;
+    let url = node.url();
+    let http = Client::new();
+
+    let r = common::within(DEADLINE, "queue inline/segment/batch e2e", async {
+        common::register(&url, &sdk.url).await?;
+
+        // Unscoped queue with maxInFlight > 0 is rejected synchronously with 400.
+        let (st, _) = call_json(http.put(format!("{url}/queues/bad-mif")).json(&json!({
+            "target": { "service": "Echo", "handler": "run" },
+            "maxInFlight": 2,
+        })))
+        .await?;
+        ensure!(st == StatusCode::BAD_REQUEST, "expected 400, got {st}");
+
+        // Create single-item queue (batchSize = 1).
+        let (st, q) = call_json(http.put(format!("{url}/queues/single")).json(&json!({
+            "target": { "service": "Echo", "handler": "run" },
+            "batchSize": 1,
+        })))
+        .await?;
+        ensure!(st == StatusCode::OK, "put single: {st} {q}");
+
+        // Reserved cairnflow-* header rejected synchronously with 400.
+        let (st, _) = call_json(http.post(format!("{url}/queues/single/messages")).json(&json!({
+            "messages": [{
+                "headers": { "Cairnflow-Queue": "spoof" },
+                "body": { "x": 1 }
+            }]
+        })))
+        .await?;
+        ensure!(st == StatusCode::BAD_REQUEST, "reserved header: {st}");
+
+        // Inline fast-path enqueue with Idempotency-Key and valid user header.
+        let (st, enq1) = call_json(
+            http.post(format!("{url}/queues/single/messages"))
+                .header("Idempotency-Key", "req-inline-1")
+                .json(&json!({
+                    "matchSeq": 0,
+                    "messages": [{
+                        "headers": { "x-trace": "t-123" },
+                        "body": { "hello": "world" }
+                    }]
+                })),
+        )
+        .await?;
+        ensure!(st == StatusCode::OK, "enqueue inline: {st} {enq1}");
+        ensure!(enq1["startSeq"] == 0 && enq1["endSeq"] == 1 && enq1["deduplicated"] == false);
+
+        // Retry with same Idempotency-Key deduplicates.
+        let (st, dup) = call_json(
+            http.post(format!("{url}/queues/single/messages"))
+                .header("Idempotency-Key", "req-inline-1")
+                .json(&json!({
+                    "messages": [{ "body": { "hello": "world" } }]
+                })),
+        )
+        .await?;
+        ensure!(st == StatusCode::OK && dup["deduplicated"] == true && dup["startSeq"] == 0);
+
+        // Stale matchSeq returns 409 seq_mismatch.
+        let (st, mm) = call_json(http.post(format!("{url}/queues/single/messages")).json(&json!({
+            "matchSeq": 0,
+            "messages": [{ "body": 2 }]
+        })))
+        .await?;
+        ensure!(st == StatusCode::CONFLICT && mm["code"] == "seq_mismatch", "{st} {mm}");
+
+        // Wait for the inline message to drain and inspect entry 0 headers.
+        wait_until("single queue drained", Duration::from_secs(15), || async {
+            let (_, v) = call_json(http.get(format!("{url}/queues/single"))).await?;
+            Ok(v["cursorSeq"] == 1 && v["backlog"] == 0)
+        })
+        .await?;
+        let (_, invs) = call_json(http.get(format!("{url}/invocations"))).await?;
+        let arr = invs.as_array().cloned().unwrap_or_default();
+        ensure!(arr.len() == 1, "expected 1 invocation, got {}", arr.len());
+        let inv_id = arr[0]["id"].as_str().unwrap();
+        let (_, journal) =
+            call_json(http.get(format!("{url}/invocations/{inv_id}/journal"))).await?;
+        let j0 = decode_journal_payload(&journal[0]);
+        ensure!(j0.contains("cairnflow-queue") && j0.contains("single"), "missing queue header: {j0}");
+        ensure!(j0.contains("x-trace") && j0.contains("t-123"), "missing user header: {j0}");
+
+        // Create batch queue (batchSize = 40) and enqueue 40 items (> INLINE_THRESHOLD_ITEMS = 32)
+        // to exercise segment-backed S3 chunk upload + JSON & base64 batch envelope rendering.
+        let (st, _) = call_json(http.put(format!("{url}/queues/batched")).json(&json!({
+            "target": { "service": "Echo", "handler": "run" },
+            "batchSize": 40,
+            "batchWindowMs": 50,
+        })))
+        .await?;
+        ensure!(st == StatusCode::OK);
+
+        let mut msgs = Vec::new();
+        for i in 0..39 {
+            msgs.push(json!({ "body": { "i": i } }));
+        }
+        msgs.push(json!({ "bodyBase64": "AQID" }));
+        let (st, enq_seg) = call_json(http.post(format!("{url}/queues/batched/messages")).json(&json!({
+            "messages": msgs
+        })))
+        .await?;
+        ensure!(st == StatusCode::OK && enq_seg["endSeq"] == 40, "{st} {enq_seg}");
+
+        // Verify a segment chunk object was written under queues/.
+        let chunk_store = QueueChunkStore::new(bucket_store(&bucket), &Path::default());
+        let (dirs, _) = chunk_store.list_page(None, 100).await?;
+        ensure!(!dirs.is_empty(), "expected segment chunk object on store");
+
+        wait_until("batched queue drained", Duration::from_secs(15), || async {
+            let (_, v) = call_json(http.get(format!("{url}/queues/batched"))).await?;
+            Ok(v["cursorSeq"] == 40 && v["backlog"] == 0 && v["chunkCount"] == 0)
+        })
+        .await?;
+
+        // Verify batched invocation received JSON envelope with 40 items (json + base64).
+        let (_, invs2) = call_json(http.get(format!("{url}/invocations"))).await?;
+        let arr2 = invs2.as_array().cloned().unwrap_or_default();
+        ensure!(arr2.len() == 2, "expected 2 invocations total, got {}", arr2.len());
+        let batch_inv = arr2
+            .iter()
+            .find(|x| x["id"].as_str() != Some(inv_id))
+            .unwrap()["id"]
+            .as_str()
+            .unwrap();
+        let (_, bj) =
+            call_json(http.get(format!("{url}/invocations/{batch_inv}/journal"))).await?;
+        let bj0 = decode_journal_payload(&bj[0]);
+        ensure!(
+            bj0.contains("batched") && bj0.contains("AQID") && bj0.contains("base64"),
+            "batch envelope missing expected content: {bj0}"
+        );
+
+        Ok(())
+    })
+    .await;
+
+    node.shutdown().await;
+    r
+}
+
+/// 2. Path B cross-range `OutboxEntry::QueueFire` (v9) -> `StartCall` (v8): delivers user
+///    headers across ranges and deduplicates `WorkflowRun` via `workflow_invocation_id`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queue_path_b_cross_range_headers_and_workflow_run_dedup() -> Result<()> {
+    let sdk = FakeSdk::builder()
+        .object("Cart", "add", vec![Step::output("added")])
+        .workflow("Order", "run", vec![Step::output("done")])
+        .spawn()
+        .await?;
+    let node = common::start_led(common::solo_config(4)).await?;
+    let url = node.url();
+    let http = Client::new();
+
+    let r = common::within(DEADLINE, "path B cross-range + workflow dedup", async {
+        common::register(&url, &sdk.url).await?;
+
+        // Unscoped queue targeting VirtualObject across 4 partitions (Path B).
+        let (st, _) = call_json(http.put(format!("{url}/queues/cart-events")).json(&json!({
+            "target": { "service": "Cart", "handler": "add" },
+            "batchSize": 1,
+        })))
+        .await?;
+        ensure!(st == StatusCode::OK);
+
+        let msgs: Vec<Value> = (0..12)
+            .map(|i| {
+                json!({
+                    "key": format!("cart-{i}"),
+                    "headers": { "x-origin": format!("o-{i}") },
+                    "body": { "item": i }
+                })
+            })
+            .collect();
+        let (st, _) = call_json(
+            http.post(format!("{url}/queues/cart-events/messages"))
+                .json(&json!({ "messages": msgs })),
+        )
+        .await?;
+        ensure!(st == StatusCode::OK);
+
+        wait_until("12 Cart invocations completed", Duration::from_secs(20), || async {
+            let (_, v) = call_json(http.get(format!("{url}/invocations"))).await?;
+            let done = v
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter(|x| x["service"] == "Cart" && x["status"] == "completed")
+                        .count()
+                })
+                .unwrap_or(0);
+            Ok(done == 12)
+        })
+        .await?;
+
+        // Check one cross-range Cart invocation carries the user header and no parent_id.
+        let (_, invs) = call_json(http.get(format!("{url}/invocations"))).await?;
+        let cart_inv = invs
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["service"] == "Cart")
+            .unwrap();
+        ensure!(cart_inv["parentId"].is_null(), "queue fire must not set parentId: {cart_inv}");
+        let cid = cart_inv["id"].as_str().unwrap();
+        let (_, cj) = call_json(http.get(format!("{url}/invocations/{cid}/journal"))).await?;
+        let cj0 = decode_journal_payload(&cj[0]);
+        ensure!(cj0.contains("x-origin") && cj0.contains("cart-events"), "missing cross-range header: {cj0}");
+
+        // WorkflowRun target with duplicate object_key: runs exactly once via workflow_invocation_id.
+        let (st, _) = call_json(http.put(format!("{url}/queues/orders")).json(&json!({
+            "target": { "service": "Order", "handler": "run" },
+            "batchSize": 1,
+        })))
+        .await?;
+        ensure!(st == StatusCode::OK);
+
+        // WorkflowRun rejects batchSize > 1.
+        let (st, _) = call_json(http.put(format!("{url}/queues/bad-wf")).json(&json!({
+            "target": { "service": "Order", "handler": "run" },
+            "batchSize": 5,
+        })))
+        .await?;
+        ensure!(st == StatusCode::BAD_REQUEST, "expected 400 for WorkflowRun batchSize>1, got {st}");
+
+        let (st, _) = call_json(http.post(format!("{url}/queues/orders/messages")).json(&json!({
+            "messages": [
+                { "key": "ord-42", "body": { "v": 1 } },
+                { "key": "ord-42", "body": { "v": 2 } }
+            ]
+        })))
+        .await?;
+        ensure!(st == StatusCode::OK);
+
+        wait_until("orders queue drained", Duration::from_secs(15), || async {
+            let (_, v) = call_json(http.get(format!("{url}/queues/orders"))).await?;
+            Ok(v["cursorSeq"] == 2 && v["backlog"] == 0)
+        })
+        .await?;
+        // Verify workflow output endpoint resolves and only 1 Order workflow invocation exists.
+        wait_until("Order/ord-42 completed", Duration::from_secs(15), || async {
+            let (st, _) = call_json(http.get(format!("{url}/workflow/Order/ord-42/output"))).await?;
+            Ok(st == StatusCode::OK)
+        })
+        .await?;
+        let (_, all) = call_json(http.get(format!("{url}/invocations"))).await?;
+        let order_count = all
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|x| x["service"] == "Order")
+            .count();
+        ensure!(order_count == 1, "duplicate workflow key spawned {order_count} runs");
+        Ok(())
+    })
+    .await;
+
+    node.shutdown().await;
+    r
+}
+
+/// 3. Scoped queue `maxInFlight` bounds concurrent live invocations across `Suspended` and
+///    immediately re-arms `Index::QueueDue` when a job completes or is cancelled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scoped_queue_max_in_flight_bounds_live_jobs_and_wakes_on_finish() -> Result<()> {
+    let sdk = FakeSdk::builder()
+        .service("Worker", "run", vec![Step::Suspend, Step::output("ok")])
+        .spawn()
+        .await?;
+    let node = common::start_led(common::solo_config(2)).await?;
+    let url = node.url();
+    let http = Client::new();
+
+    let r = common::within(DEADLINE, "scoped maxInFlight", async {
+        common::register(&url, &sdk.url).await?;
+
+        let (st, q) = call_json(
+            http.put(format!("{url}/scope/enrich/queues/jobs"))
+                .json(&json!({
+                    "target": { "service": "Worker", "handler": "run" },
+                    "maxInFlight": 2,
+                })),
+        )
+        .await?;
+        ensure!(st == StatusCode::OK, "{st} {q}");
+
+        let msgs: Vec<Value> = (0..5).map(|i| json!({ "body": { "i": i } })).collect();
+        let (st, _) = call_json(
+            http.post(format!("{url}/scope/enrich/queues/jobs/messages"))
+                .json(&json!({ "messages": msgs })),
+        )
+        .await?;
+        ensure!(st == StatusCode::OK);
+
+        // Wait until exactly 2 jobs are suspended & inFlight == 2, backlog == 3.
+        wait_until("2 jobs in flight, 3 in backlog", Duration::from_secs(15), || async {
+            let (_, q) = call_json(http.get(format!("{url}/scope/enrich/queues/jobs"))).await?;
+            Ok(q["inFlight"] == 2 && q["backlog"] == 3 && q["cursorSeq"] == 2)
+        })
+        .await?;
+        // Sleep briefly to verify no 3rd job starts while the first 2 are suspended.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let (_, q) = call_json(http.get(format!("{url}/scope/enrich/queues/jobs"))).await?;
+        ensure!(q["inFlight"] == 2 && q["backlog"] == 3, "maxInFlight overshot: {q}");
+
+        // Drain all 5 by signalling suspended Worker invocations until backlog == 0 and inFlight == 0.
+        wait_until("all 5 jobs completed via signals", Duration::from_secs(20), || async {
+            let (_, invs) = call_json(http.get(format!("{url}/invocations"))).await?;
+            for inv in invs.as_array().cloned().unwrap_or_default() {
+                if inv["service"] == "Worker" && inv["status"] == "suspended" {
+                    if let Some(id) = inv["id"].as_str() {
+                        let _ = http
+                            .post(format!("{url}/invocations/{id}/signal"))
+                            .json(&json!({ "signal": HOLD_SIGNAL, "value": "go" }))
+                            .send()
+                            .await;
+                    }
+                }
+            }
+            let (_, q) = call_json(http.get(format!("{url}/scope/enrich/queues/jobs"))).await?;
+            Ok(q["cursorSeq"] == 5 && q["backlog"] == 0 && q["inFlight"] == 0)
+        })
+        .await?;
+        Ok(())
+    })
+    .await;
+
+    node.shutdown().await;
+    r
+}
+
+/// 4. Missing chunk fails closed (`paused = true`, `lastError = missing_chunk:...`,
+///    `queue_missing_chunk` tripwire), `cairn-ctl verify` flags `queue_dangling`,
+///    `POST .../advance` dry-run + apply skips past the gap, and `backup` + `fork` preserve
+///    healthy queue chunks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn missing_chunk_fails_closed_advance_recovers_and_verify_backup_fork() -> Result<()> {
+    let sdk = FakeSdk::builder()
+        .service("Echo", "run", vec![Step::output("ok")])
+        .spawn()
+        .await?;
+    let mem = Arc::new(InMemory::new());
+    let mut cfg = single_cfg(&mem);
+    cfg.node_wal.frame_age_flush = Duration::from_millis(100);
+    let node = common::start_led(cfg).await?;
+    let url = node.url();
+    let http = Client::new();
+
+    let r = common::within(DEADLINE, "missing chunk + advance + verify/backup/fork", async {
+        common::register(&url, &sdk.url).await?;
+
+        // Create two paused queues: `healthy` (for backup/fork) and `broken` (for missing chunk).
+        for name in ["healthy", "broken"] {
+            let (st, _) = call_json(http.put(format!("{url}/queues/{name}")).json(&json!({
+                "target": { "service": "Echo", "handler": "run" },
+                "paused": true,
+            })))
+            .await?;
+            ensure!(st == StatusCode::OK);
+        }
+
+        // Enqueue a segment-backed chunk (40 items) into both queues.
+        let msgs: Vec<Value> = (0..40).map(|i| json!({ "body": { "i": i } })).collect();
+        for name in ["healthy", "broken"] {
+            let (st, _) = call_json(
+                http.post(format!("{url}/queues/{name}/messages"))
+                    .json(&json!({ "messages": msgs })),
+            )
+            .await?;
+            ensure!(st == StatusCode::OK);
+        }
+
+        // Wait briefly for WAL flush to L0 so backup/verify see flushed queue rows.
+        let ctl = Ctl::new(bucket_stores(&mem));
+        wait_until("range 0 flushed to L0", Duration::from_secs(15), || async {
+            let floors = ctl.wal_floors().await?;
+            Ok(floors.iter().all(|f| f.pinned_by_range.is_none()))
+        })
+        .await?;
+
+        // Backup & fork while both queues are healthy.
+        let rep_ok = ctl.verify(VerifyOptions::default()).await?;
+        ensure!(rep_ok.findings.is_empty(), "expected clean verify: {:?}", rep_ok.findings);
+
+        let bak_mem = Arc::new(InMemory::new());
+        let bak_loc = StoreLocation::from_store(
+            bak_mem as Arc<dyn ObjectStore>,
+            Path::default(),
+            "memory://bak",
+        );
+        let bak_rep = ctl.backup(&bak_loc, "test@ctl", "cairn-ctl backup").await?;
+        ensure!(bak_rep.objects > 0, "backup copied 0 objects");
+
+        let fork_rep = ctl.fork("forked", "test@ctl", "cairn-ctl fork --to forked").await?;
+        ensure!(fork_rep.queues == 2, "expected fork to copy 2 queue chunks, got {}", fork_rep.queues);
+
+        // Delete the S3 chunk object belonging to `broken` directly from the store.
+        let broken_id = cairn_store::queue_id(&cairn_store::TenantId::default(), None, "broken");
+        let chunk_store = QueueChunkStore::new(bucket_store(&mem), &Path::default());
+        let (dirs, _) = chunk_store.list_page(None, 100).await?;
+        let broken_dir = dirs
+            .into_iter()
+            .find(|d| d.queue_id == broken_id)
+            .expect("broken queue chunk on store");
+        let broken_ref = cairn_store::queue_chunk::QueueChunkRef {
+            tenant: broken_dir.tenant,
+            pk: broken_dir.pk,
+            queue_id: broken_dir.queue_id,
+            epoch: broken_dir.epoch,
+            chunk_gen: broken_dir.chunks[0].0,
+        };
+        mem.delete(&chunk_store.path(&broken_ref)).await?;
+
+        // `cairn-ctl verify` catches `queue_dangling` read-only.
+        let rep_bad = ctl.verify(VerifyOptions::default()).await?;
+        ensure!(
+            rep_bad.findings.iter().any(|f| f.check == "queue_dangling"),
+            "expected queue_dangling finding: {:?}",
+            rep_bad.findings
+        );
+
+        // Resume `broken`: feeder runs grace retries, fails closed, pauses with lastError.
+        let (st, _) = call_json(http.post(format!("{url}/queues/broken/resume"))).await?;
+        ensure!(st == StatusCode::OK);
+        wait_until("broken queue fails closed", Duration::from_secs(15), || async {
+            let (_, q) = call_json(http.get(format!("{url}/queues/broken"))).await?;
+            Ok(q["paused"] == true
+                && q["lastError"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("missing_chunk:")))
+        })
+        .await?;
+
+        let metrics_text = http.get(format!("{url}/metrics")).send().await?.text().await?;
+        ensure!(
+            metrics_text.contains("cairnflow_invariant_violations_total{check=\"queue_missing_chunk\"}"),
+            "missing queue_missing_chunk metric"
+        );
+
+        // Dry-run advance leaves cursorSeq at 0.
+        let (st, dry) = call_json(
+            http.post(format!("{url}/queues/broken/advance"))
+                .json(&json!({ "pastChunk": 0, "apply": false })),
+        )
+        .await?;
+        ensure!(st == StatusCode::OK && dry["applied"] == false && dry["endSeq"] == 40, "{st} {dry}");
+        let (_, q) = call_json(http.get(format!("{url}/queues/broken"))).await?;
+        ensure!(q["cursorSeq"] == 0, "dry-run must not move cursor: {q}");
+
+        // Apply advance skips chunk 0..40, clears lastError, keeps paused = true.
+        let (st, app) = call_json(
+            http.post(format!("{url}/queues/broken/advance"))
+                .json(&json!({ "pastChunk": 0, "apply": true })),
+        )
+        .await?;
+        ensure!(st == StatusCode::OK && app["applied"] == true && app["endSeq"] == 40, "{st} {app}");
+        let (_, q) = call_json(http.get(format!("{url}/queues/broken"))).await?;
+        ensure!(
+            q["cursorSeq"] == 40 && q["paused"] == true && q.get("lastError").is_none(),
+            "unexpected state after advance: {q}"
+        );
+
+        Ok(())
+    })
+    .await;
+
+    node.shutdown().await;
+    r
+}
+
+/// 5. Range split mid-backlog preserves `Table::Queues`, `Table::QueueHead`, `Table::QueueChunks`,
+///    and `rebuild_derived` restores `Index::QueueDue` so all messages drain after resume.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn split_mid_backlog_preserves_queue_and_drains_all_items() -> Result<()> {
+    let sdk = FakeSdk::builder()
+        .service("Echo", "run", vec![Step::output("ok")])
+        .spawn()
+        .await?;
+    let node = common::start_led(common::solo_config(1)).await?;
+    let url = node.url();
+    let http = Client::new();
+
+    let r = common::within(DEADLINE, "split mid-backlog", async {
+        common::register(&url, &sdk.url).await?;
+
+        let (st, _) = call_json(http.put(format!("{url}/queues/splitq")).json(&json!({
+            "target": { "service": "Echo", "handler": "run" },
+            "paused": true,
+            "batchSize": 10,
+        })))
+        .await?;
+        ensure!(st == StatusCode::OK);
+
+        let msgs: Vec<Value> = (0..50).map(|i| json!({ "body": { "i": i } })).collect();
+        let (st, _) = call_json(
+            http.post(format!("{url}/queues/splitq/messages"))
+                .json(&json!({ "messages": msgs })),
+        )
+        .await?;
+        ensure!(st == StatusCode::OK);
+
+        // Split range 0 while the queue holds a 50-item segment backlog.
+        let (st, sp) = call_json(http.post(format!("{url}/ranges/0/split"))).await?;
+        ensure!(st == StatusCode::OK, "split: {st} {sp}");
+
+        // Resume after split: all 50 items drain in 5 batches of 10.
+        let (st, _) = call_json(http.post(format!("{url}/queues/splitq/resume"))).await?;
+        ensure!(st == StatusCode::OK);
+
+        wait_until("splitq drained after split", Duration::from_secs(20), || async {
+            let (_, q) = call_json(http.get(format!("{url}/queues/splitq"))).await?;
+            Ok(q["cursorSeq"] == 50 && q["backlog"] == 0 && q["chunkCount"] == 0)
+        })
+        .await?;
+        Ok(())
+    })
+    .await;
+
+    node.shutdown().await;
+    r
+}
+
+/// 6. `queue_sweep` holds unreferenced chunks in trash, respects active `GcBarrier` before
+///    `purge_in_place`, and purges once the barrier is removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queue_sweep_respects_gc_barrier_before_purge_in_place() -> Result<()> {
+    let sdk = FakeSdk::builder()
+        .service("Echo", "run", vec![Step::output("ok")])
+        .spawn()
+        .await?;
+    let bucket = common::bucket();
+    let mut cfg = single_cfg(&bucket);
+    cfg.queue_sweep = None; // drive Sweep::once deterministically in-test
+    let node = common::start_led(cfg).await?;
+    let url = node.url();
+    let http = Client::new();
+
+    let r = common::within(DEADLINE, "queue_sweep + GcBarrier", async {
+        common::register(&url, &sdk.url).await?;
+        let (st, _) = call_json(http.put(format!("{url}/queues/sweepq")).json(&json!({
+            "target": { "service": "Echo", "handler": "run" },
+            "batchSize": 40,
+        })))
+        .await?;
+        ensure!(st == StatusCode::OK);
+
+        let msgs: Vec<Value> = (0..40).map(|i| json!({ "body": { "i": i } })).collect();
+        let (st, _) = call_json(
+            http.post(format!("{url}/queues/sweepq/messages"))
+                .json(&json!({ "messages": msgs })),
+        )
+        .await?;
+        ensure!(st == StatusCode::OK);
+
+        wait_until("sweepq drained", Duration::from_secs(15), || async {
+            let (_, q) = call_json(http.get(format!("{url}/queues/sweepq"))).await?;
+            Ok(q["cursorSeq"] == 40 && q["chunkCount"] == 0)
+        })
+        .await?;
+
+        let store = bucket_store(&bucket);
+        let chunk_store = QueueChunkStore::new(Arc::clone(&store), &Path::default());
+        let trash = bucket_stores(&bucket).main_trash();
+        let now_ms = cairn_store::entropy::now_ms();
+        let future_hold = now_ms + 4_000_000;
+        let future_purge = future_hold + 10_000_000;
+
+        // Pass 1: hold unreferenced chunk in place.
+        let mut cursor = None;
+        let sweep1 = Sweep {
+            chunks: &chunk_store,
+            prefix: &Path::default(),
+            trash: &trash,
+            cluster: &node.cluster,
+            handles: &node.partitions,
+            min_age: Duration::from_secs(3600),
+            keep: Duration::from_secs(3600),
+            now_ms: future_hold,
+        };
+        let r1 = sweep1.once(&mut cursor).await?;
+        ensure!(r1.held == 1 && r1.purged == 0, "pass 1: {r1:?}");
+
+        // Install an active GcBarrier (simulating `cairn-ctl backup`).
+        gc_barrier::put_barrier(
+            &store,
+            &Path::default(),
+            "backup-test",
+            &GcBarrier {
+                holder: "test".into(),
+                protects: Protects::All,
+                expires_ms: future_purge + 60_000,
+                reason: "test backup".into(),
+            },
+        )
+        .await?;
+
+        // Pass 2 (past retention, barrier active): MUST defer purge!
+        cursor = None;
+        let sweep2 = Sweep {
+            chunks: &chunk_store,
+            prefix: &Path::default(),
+            trash: &trash,
+            cluster: &node.cluster,
+            handles: &node.partitions,
+            min_age: Duration::from_secs(3600),
+            keep: Duration::from_secs(3600),
+            now_ms: future_purge,
+        };
+        let r2 = sweep2.once(&mut cursor).await?;
+        ensure!(r2.purged == 0 && r2.barrier_deferred == 1, "pass 2 with barrier: {r2:?}");
+
+        // Remove barrier -> Pass 3 purges permanently!
+        gc_barrier::delete_barrier(&store, &Path::default(), "backup-test").await?;
+        cursor = None;
+        let r3 = sweep2.once(&mut cursor).await?;
+        ensure!(r3.purged == 1 && r3.barrier_deferred == 0, "pass 3 after barrier: {r3:?}");
+
+        let (dirs, _) = chunk_store.list_page(None, 100).await?;
+        ensure!(dirs.is_empty(), "expected 0 chunk objects after purge, got {}", dirs.len());
+        Ok(())
+    })
+    .await;
+
+    node.shutdown().await;
+    r
+}
+
+/// 7. `FL-24`: a `limited` tenant holds its queue in RAM without dropping messages and without
+///    head-of-line blocking a healthy tenant's queue on the same range.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fl24_limited_tenant_holds_in_ram_without_hol_blocking_healthy_tenant() -> Result<()> {
+    let sdk = FakeSdk::builder()
+        .service("Echo", "run", vec![Step::output("ok")])
+        .spawn()
+        .await?;
+    let bucket = common::bucket();
+    let admin_key = "cf_test_queues_fl24_cluster_admin_001";
+    let mut cfg = single_cfg(&bucket);
+    cfg.auth = cairn_server::auth::AuthConfig {
+        required: true,
+        admin_key: Some(admin_key.into()),
+        cluster_secret: None,
+        metrics_key: None,
+        admin_key_sha256: None,
+        provision_key_sha256: None,
+    };
+    let node = common::start_led(cfg).await?;
+    let url = node.url();
+    let http = Client::new();
+
+    let r = common::within(DEADLINE, "FL-24 no HOL blocking", async {
+        // Create admin keys for `alpha` and `bravo`.
+        let (_, ka) = call_json(
+            http.post(format!("{url}/admin/keys"))
+                .bearer_auth(admin_key)
+                .json(&json!({ "tenant": "alpha", "role": "admin" })),
+        )
+        .await?;
+        let alpha_key = ka["secret"].as_str().unwrap().to_string();
+        let (_, kb) = call_json(
+            http.post(format!("{url}/admin/keys"))
+                .bearer_auth(admin_key)
+                .json(&json!({ "tenant": "bravo", "role": "admin" })),
+        )
+        .await?;
+        let bravo_key = kb["secret"].as_str().unwrap().to_string();
+
+        // Register SDK for both tenants.
+        for key in [&alpha_key, &bravo_key] {
+            let (st, v) = call_json(
+                http.post(format!("{url}/deployments"))
+                    .bearer_auth(key)
+                    .json(&json!({ "uri": sdk.url })),
+            )
+            .await?;
+            ensure!(st.is_success(), "deploy: {st} {v}");
+        }
+
+        // Create paused queue for `alpha`, enqueue 3 messages, then set `alpha` to `limited` and resume.
+        let (st, _) = call_json(
+            http.put(format!("{url}/queues/aq"))
+                .bearer_auth(&alpha_key)
+                .json(&json!({ "target": { "service": "Echo", "handler": "run" }, "paused": true })),
+        )
+        .await?;
+        ensure!(st == StatusCode::OK);
+        let (st, _) = call_json(
+            http.post(format!("{url}/queues/aq/messages"))
+                .bearer_auth(&alpha_key)
+                .json(&json!({ "messages": [{ "body": 1 }, { "body": 2 }, { "body": 3 }] })),
+        )
+        .await?;
+        ensure!(st == StatusCode::OK);
+
+        let (st, v) = call_json(
+            http.put(format!("{url}/admin/tenants/alpha/state"))
+                .bearer_auth(admin_key)
+                .json(&json!({ "state": "limited" })),
+        )
+        .await?;
+        ensure!(st.is_success(), "limit alpha: {st} {v}");
+
+        // Enqueue into `alpha` while limited is refused with 429 tenant_limited.
+        let (st, ref_v) = call_json(
+            http.post(format!("{url}/queues/aq/messages"))
+                .bearer_auth(&alpha_key)
+                .json(&json!({ "messages": [{ "body": 4 }] })),
+        )
+        .await?;
+        ensure!(st == StatusCode::TOO_MANY_REQUESTS && ref_v["code"] == "tenant_limited", "{st} {ref_v}");
+
+        // Resume `alpha` while limited: must hold in RAM (backlog stays 3).
+        let (st, _) = call_json(
+            http.post(format!("{url}/queues/aq/resume"))
+                .bearer_auth(&alpha_key),
+        )
+        .await?;
+        ensure!(st == StatusCode::OK);
+
+        // Meanwhile `bravo` creates and enqueues into `bq` on the SAME range: must drain immediately!
+        let (st, _) = call_json(
+            http.put(format!("{url}/queues/bq"))
+                .bearer_auth(&bravo_key)
+                .json(&json!({ "target": { "service": "Echo", "handler": "run" } })),
+        )
+        .await?;
+        ensure!(st == StatusCode::OK);
+        let (st, _) = call_json(
+            http.post(format!("{url}/queues/bq/messages"))
+                .bearer_auth(&bravo_key)
+                .json(&json!({ "messages": [{ "body": 10 }, { "body": 11 }] })),
+        )
+        .await?;
+        ensure!(st == StatusCode::OK);
+
+        wait_until("bravo queue drained while alpha limited", Duration::from_secs(15), || async {
+            let (_, q) = call_json(
+                http.get(format!("{url}/queues/bq"))
+                    .bearer_auth(&bravo_key),
+            )
+            .await?;
+            Ok(q["cursorSeq"] == 2 && q["backlog"] == 0)
+        })
+        .await?;
+
+        // Alpha still holds all 3 messages intact (nothing dropped).
+        let (_, aq) = call_json(
+            http.get(format!("{url}/queues/aq"))
+                .bearer_auth(&alpha_key),
+        )
+        .await?;
+        ensure!(aq["cursorSeq"] == 0 && aq["backlog"] == 3, "alpha moved while limited: {aq}");
+
+        // Restore `alpha` to `active` -> drains immediately via `TenantLimitsSource::changed()`!
+        let (st, _) = call_json(
+            http.put(format!("{url}/admin/tenants/alpha/state"))
+                .bearer_auth(admin_key)
+                .json(&json!({ "state": "active" })),
+        )
+        .await?;
+        ensure!(st.is_success());
+
+        wait_until("alpha queue drained after active", Duration::from_secs(15), || async {
+            let (_, q) = call_json(
+                http.get(format!("{url}/queues/aq"))
+                    .bearer_auth(&alpha_key),
+            )
+            .await?;
+            Ok(q["cursorSeq"] == 3 && q["backlog"] == 0)
+        })
+        .await?;
+        Ok(())
+    })
+    .await;
+
+    node.shutdown().await;
+    r
+}
+
+/// 8. Enqueueing a segment-backed batch via a non-leader node forwards raw JSON to the
+///    range leader BEFORE uploading any chunk, so only 1 chunk object is written to S3.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn follower_forward_does_not_upload_orphan_chunk() -> Result<()> {
+    let sdk = FakeSdk::builder()
+        .service("Echo", "run", vec![Step::output("ok")])
+        .spawn()
+        .await?;
+    let bucket = common::bucket();
+    let a = common::start_cluster_node(&bucket, "node-a", 1, Duration::from_secs(2)).await?;
+    let b = common::start_cluster_node(&bucket, "node-b", 1, Duration::from_secs(2)).await?;
+    let http = Client::new();
+
+    let r = common::within(DEADLINE, "follower forward zero orphan PUT", async {
+        // Wait until one node leads range 0 and find the follower.
+        let p0 = cairn_store::PartitionId(0);
+        wait_until("node-a or node-b leads range 0", Duration::from_secs(15), || async {
+            Ok(a.node.partitions.get(p0).is_some() || b.node.partitions.get(p0).is_some())
+        })
+        .await?;
+        let (leader_url, follower_url) = if a.node.partitions.get(p0).is_some() {
+            (a.node.url(), b.node.url())
+        } else {
+            (b.node.url(), a.node.url())
+        };
+        common::register(&leader_url, &sdk.url).await?;
+
+        // Create paused queue via follower with x-cairn-forward: leader.
+        let (st, q) = call_json(
+            http.put(format!("{follower_url}/queues/fwdq"))
+                .header("x-cairn-forward", "leader")
+                .json(&json!({
+                    "target": { "service": "Echo", "handler": "run" },
+                    "paused": true,
+                })),
+        )
+        .await?;
+        ensure!(st == StatusCode::OK, "put via follower: {st} {q}");
+
+        // Without x-cairn-forward, follower rejects with 503 BEFORE any S3 PUT.
+        let msgs: Vec<Value> = (0..40).map(|i| json!({ "body": { "i": i } })).collect();
+        let (st_no_fwd, _) = call_json(
+            http.post(format!("{follower_url}/queues/fwdq/messages"))
+                .json(&json!({ "messages": msgs })),
+        )
+        .await?;
+        ensure!(st_no_fwd == StatusCode::SERVICE_UNAVAILABLE, "expected 503 without forward, got {st_no_fwd}");
+        let chunk_store = QueueChunkStore::new(bucket_store(&bucket), &Path::default());
+        let (dirs_before, _) = chunk_store.list_page(None, 100).await?;
+        ensure!(dirs_before.is_empty(), "follower uploaded orphan chunk on 503: {dirs_before:?}");
+
+        // With x-cairn-forward: leader, follower forwards raw JSON to leader -> exactly 1 chunk on S3.
+        let (st, enq) = call_json(
+            http.post(format!("{follower_url}/queues/fwdq/messages"))
+                .header("x-cairn-forward", "leader")
+                .json(&json!({ "messages": msgs })),
+        )
+        .await?;
+        ensure!(st == StatusCode::OK && enq["endSeq"] == 40, "enqueue via follower: {st} {enq}");
+
+        // Exactly 1 chunk object exists on S3 (zero orphan upload by the follower).
+        let (dirs, _) = chunk_store.list_page(None, 100).await?;
+        let total_chunks: usize = dirs.iter().map(|d| d.chunks.len()).sum();
+        ensure!(total_chunks == 1, "expected exactly 1 chunk on S3, got {total_chunks}");
+        Ok(())
+    })
+    .await;
+
+    b.node.shutdown().await;
+    a.node.shutdown().await;
+    r
+}
