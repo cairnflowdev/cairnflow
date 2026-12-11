@@ -44,7 +44,7 @@ from ._wire import (
 )
 from ._values import Segments, ValueOptions
 from ._wire import ValueLayoutError, decode_segment_urls
-from .context import LOG_ORDER, Context, ContinueAsNew
+from .context import LOG_ORDER, Context, ContinueAsNew, QueueMark
 from .errors import JournalMismatch, PauseError, SegmentedValueError, Suspend, TerminalError
 
 #: The wire version this SDK speaks at most.
@@ -53,6 +53,8 @@ MIN_PROTOCOL_VERSION = 1
 
 LOG_LEVEL_HEADER = "cairnflow-log-level"
 SCHEDULE_HEADER = "cairnflow-schedule"
+QUEUE_HEADER = "cairnflow-queue"
+QUEUE_SEQ_HEADER = "cairnflow-queue-seq"
 
 Handler = Callable[..., Any]
 
@@ -67,6 +69,26 @@ def _parse_schedule(v: str | None) -> tuple[str, int] | None:
         return v[:i], int(v[i + 1 :])
     except ValueError:
         return None
+
+
+def _parse_queue(headers: dict[str, str]) -> QueueMark | None:
+    name = headers.get(QUEUE_HEADER)
+    if not name:
+        return None
+    seq = headers.get(QUEUE_SEQ_HEADER)
+    if not seq or ".." not in seq:
+        return None
+    parts = seq.split("..")
+    if (
+        len(parts) != 2
+        or not (parts[0].isascii() and parts[0].isdigit())
+        or not (parts[1].isascii() and parts[1].isdigit())
+    ):
+        return None
+    start_seq, end_seq = int(parts[0]), int(parts[1])
+    if end_seq < start_seq:
+        return None
+    return QueueMark(name=name, start_seq=start_seq, end_seq=end_seq)
 
 
 async def run_once(
@@ -110,6 +132,8 @@ async def run_once(
             if level in LOG_ORDER:
                 turn.min_log_level = level
             turn.schedule = _parse_schedule(headers.get(SCHEDULE_HEADER))
+            turn.queue = _parse_queue(headers)
+            turn.headers = dict(headers)
             break
 
     ctx = Context(turn, start, wire_version)

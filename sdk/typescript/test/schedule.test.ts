@@ -58,6 +58,45 @@ test("ctx.schedule: cairnflow-schedule header ⇒ { name, at }; absent ⇒ undef
   assert.deepEqual(await output(h, { "cairnflow-schedule": "nightly@x" }), { s: null });
 });
 
+test("ctx.queue and ctx.headers: entry-0 queue metadata and user headers", async () => {
+  const h: Handler = async (ctx) => ({ q: ctx.queue ?? null, h: ctx.headers });
+  assert.deepEqual(
+    await output(h, {
+      "cairnflow-queue": "enrich-docs",
+      "cairnflow-queue-seq": "10..20",
+      "x-source": "webhook",
+    }),
+    {
+      q: { name: "enrich-docs", startSeq: 10, endSeq: 20 },
+      h: {
+        "cairnflow-queue": "enrich-docs",
+        "cairnflow-queue-seq": "10..20",
+        "x-source": "webhook",
+      },
+    },
+  );
+  assert.deepEqual(await output(h, {}), { q: null, h: {} });
+  // Missing or malformed seq header ⇒ ctx.queue is undefined, no throw.
+  assert.deepEqual(await output(h, { "cairnflow-queue": "enrich-docs" }), {
+    q: null,
+    h: { "cairnflow-queue": "enrich-docs" },
+  });
+  assert.deepEqual(
+    await output(h, { "cairnflow-queue": "enrich-docs", "cairnflow-queue-seq": "20..10" }),
+    {
+      q: null,
+      h: { "cairnflow-queue": "enrich-docs", "cairnflow-queue-seq": "20..10" },
+    },
+  );
+  assert.deepEqual(
+    await output(h, { "cairnflow-queue": "enrich-docs", "cairnflow-queue-seq": "bad" }),
+    {
+      q: null,
+      h: { "cairnflow-queue": "enrich-docs", "cairnflow-queue-seq": "bad" },
+    },
+  );
+});
+
 interface Call {
   url: string;
   method: string;

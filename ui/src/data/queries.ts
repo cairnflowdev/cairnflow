@@ -273,6 +273,17 @@ export const queries = {
       "SELECT name, ok, value, failure_code FROM sys_promise WHERE service = $1 AND key = $2 ORDER BY name",
       [service, key],
     ),
+  /** Paused or failed invocations explicitly attributed to one durable queue (`queue/<id>/...`, question 46). */
+  queueFailures: (queueId: string, service: string, handler: string, limit: number) =>
+    q(
+      [46],
+      `SELECT id, class, key, idempotency_key, failure_code, failure_message, created_at
+       FROM sys_invocation
+       WHERE service = $1 AND handler = $2 AND class IN ('paused', 'failed') AND idempotency_key LIKE $3
+       ORDER BY created_at DESC, id
+       LIMIT $4`,
+      [service, handler, `queue/${queueId}/%`, limit],
+    ),
 } satisfies Record<string, (...a: never[]) => Query>;
 
 /** Invocation list filters: each field is one fixed WHERE fragment. */

@@ -77,8 +77,23 @@ fn usage() -> ! {
          \x20 limits                               usage/limit/available per tier\n\
          \x20 vqueues                              queues that have work\n\
          \x20 scheduler                            queue depth and what is blocking\n\
-         \x20 queue advance <name> [--scope S]     skip a missing/corrupt chunk (dry-run by\n\
-         \x20       --past-chunk SEQ [--apply]     default; pass --apply to commit)\n\
+         \x20 queues [ls] [--scope S]              list durable ingestion queues\n\
+         \x20 queues get <name> [--scope S]        show one queue (backlog, in-flight, errors)\n\
+         \x20 queues put <name> --target S/H       create or replace a queue (unspecified options reset\n\
+         \x20        [--rate N] [--burst N]        to defaults; --key K, --scope S, --rate-unit invocations|messages,\n\
+         \x20        [--batch N] [--window MS]     --max-in-flight N, --max-backlog-bytes N, --limit-key L, --paused)\n\
+         \x20 queues enqueue <name>                enqueue JSON (--data JSON|- or --file NDJSON|-,\n\
+         \x20        [--scope S] [--key K]         --header K=V, --idempotency-key ID, --match-seq N)\n\
+         \x20 queues pause|resume|rm <name> [--scope S] pause, resume, or delete a queue\n\
+         \x20 queues advance <name> [--scope S]    skip a missing/corrupt chunk (dry-run by\n\
+         \x20        --past-chunk SEQ [--apply]    default; pass --apply to commit)\n\
+         \x20 schedules [ls] [--scope S]           list server-side schedules\n\
+         \x20 schedules get <name> [--scope S]     show one schedule (next/recent fires, counters)\n\
+         \x20 schedules put <name> --target S/H    create or replace a schedule (unspecified options reset\n\
+         \x20        [--tz ZONE] [--key K]         to defaults; --cron EXPR | --every-ms N, --input JSON,\n\
+         \x20        [--overlap skip|allow]        --jitter-ms MS, --limit-key L, --scope S, --paused)\n\
+         \x20 schedules pause|resume|rm <name> [--scope S] pause, resume, or delete a schedule\n\
+         \x20 schedules trigger <name> [--scope S] [--idempotency-key ID] fire a schedule once now\n\
          \x20 keys                                 the cluster's API keys (secrets not shown)\n\
          \x20 keys create <tenant> <role>          create a key; role: invoke | view | admin |\n\
          \x20                                      provision | cluster-admin (view and provision\n\
@@ -130,16 +145,20 @@ impl Cli {
     /// Sends the request, **following the `leader` field of a `503`** — the API's
     /// machine-readable contract (see `ErrorBody`). Once is enough: if the new leader also
     /// returns 503 the cluster is electing, just tell the user the truth.
-    async fn request(
+    async fn request_with_headers(
         &self,
         method: reqwest::Method,
         path: &str,
         body: Option<(Vec<u8>, &str)>,
+        headers: &[(&str, &str)],
     ) -> Result<(reqwest::StatusCode, String)> {
         let mut base = self.server.clone();
         for hop in 0..2 {
             let url = format!("{base}{path}");
             let mut req = self.authed(self.client.request(method.clone(), &url));
+            for (k, v) in headers {
+                req = req.header(*k, *v);
+            }
             if let Some((b, content_type)) = &body {
                 req = req
                     .header(reqwest::header::CONTENT_TYPE, *content_type)
@@ -162,6 +181,15 @@ impl Cli {
         unreachable!("the loop above always returns on hop 1");
     }
 
+    async fn request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<(Vec<u8>, &str)>,
+    ) -> Result<(reqwest::StatusCode, String)> {
+        self.request_with_headers(method, path, body, &[]).await
+    }
+
     async fn get(&self, path: &str) -> Result<(reqwest::StatusCode, String)> {
         self.request(reqwest::Method::GET, path, None).await
     }
@@ -182,6 +210,21 @@ impl Cli {
             reqwest::Method::POST,
             path,
             Some((body, "application/json")),
+        )
+        .await
+    }
+
+    async fn post_json_headers(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+        headers: &[(&str, &str)],
+    ) -> Result<(reqwest::StatusCode, String)> {
+        self.request_with_headers(
+            reqwest::Method::POST,
+            path,
+            Some((body, "application/json")),
+            headers,
         )
         .await
     }
@@ -824,19 +867,264 @@ fn render_ranges(v: &Value) -> String {
     out
 }
 
+fn scope_prefix(scope: Option<&str>) -> String {
+    match scope {
+        Some(sc) => format!("/scope/{sc}"),
+        None => String::new(),
+    }
+}
+
+fn parse_target(spec: &str) -> Result<(String, String)> {
+    let Some((svc, h)) = spec.split_once('/') else {
+        return Err(CliError(format!(
+            "--target must be Service/handler (got {spec:?})"
+        )));
+    };
+    if svc.is_empty() || h.is_empty() || h.contains('/') {
+        return Err(CliError(format!(
+            "--target must be Service/handler (got {spec:?})"
+        )));
+    }
+    Ok((svc.to_string(), h.to_string()))
+}
+
+fn parse_u64_flag(val: Option<String>, flag: &str) -> Result<Option<u64>> {
+    val.map(|raw| {
+        raw.parse::<u64>()
+            .map_err(|_| CliError(format!("invalid {flag}: {raw}")))
+    })
+    .transpose()
+}
+
+fn parse_u32_flag(val: Option<String>, flag: &str) -> Result<Option<u32>> {
+    val.map(|raw| {
+        raw.parse::<u32>()
+            .map_err(|_| CliError(format!("invalid {flag}: {raw}")))
+    })
+    .transpose()
+}
+
+fn take_repeated_flag(args: &mut Vec<String>, flag: &str) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    while let Some(v) = take_flag(args, flag)? {
+        out.push(v);
+    }
+    Ok(out)
+}
+
+fn parse_header_kv(raw: &str) -> Result<(String, String)> {
+    let Some((k, v)) = raw.split_once('=') else {
+        return Err(CliError(format!(
+            "--header must be key=value (got {raw:?})"
+        )));
+    };
+    if k.is_empty() {
+        return Err(CliError(format!(
+            "--header name cannot be empty (got {raw:?})"
+        )));
+    }
+    Ok((k.to_string(), v.to_string()))
+}
+
+fn read_text_or_stdin(path: &str) -> Result<String> {
+    if path == "-" {
+        use std::io::Read;
+        let mut buf = String::new();
+        std::io::stdin().read_to_string(&mut buf)?;
+        Ok(buf)
+    } else {
+        Ok(std::fs::read_to_string(path)?)
+    }
+}
+
+fn parse_ndjson_bodies(raw: &str) -> Result<Vec<Value>> {
+    let mut items = Vec::new();
+    for (idx, line) in raw.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let v: Value = serde_json::from_str(trimmed)
+            .map_err(|e| CliError(format!("invalid JSON on line {}: {e}", idx + 1)))?;
+        items.push(v);
+    }
+    if items.is_empty() {
+        return Err(CliError("input contains no JSON messages".into()));
+    }
+    Ok(items)
+}
+
+fn render_queue_row(q: &Value) -> String {
+    let name = s(q, "name");
+    let scope = q
+        .get("scope")
+        .and_then(Value::as_str)
+        .map(|sc| format!(" [{sc}]"))
+        .unwrap_or_default();
+    let target = q.get("target");
+    let svc = target.map(|t| s(t, "service")).unwrap_or("-");
+    let handler = target.map(|t| s(t, "handler")).unwrap_or("-");
+    let key = target
+        .and_then(|t| t.get("key"))
+        .and_then(Value::as_str)
+        .map(|k| format!("/{k}"))
+        .unwrap_or_default();
+    let rate = n(q, "ratePerSec");
+    let batch = n(q, "batchSize").max(1);
+    let max_if = n(q, "maxInFlight");
+    let state = if q.get("deleting").and_then(Value::as_bool) == Some(true) {
+        "  [deleting]"
+    } else if let Some(err) = q.get("lastError").and_then(Value::as_str) {
+        return format!(
+            "{name}{scope}  {svc}/{handler}{key}  rate={rate}/s batch={batch}  backlog={} ({} B)  in_flight={}{}  [ERROR: {err}]",
+            n(q, "backlog"),
+            n(q, "backlogBytes"),
+            n(q, "inFlight"),
+            if max_if > 0 { format!("/{max_if}") } else { String::new() },
+        );
+    } else if q.get("paused").and_then(Value::as_bool) == Some(true) {
+        "  [paused]"
+    } else {
+        ""
+    };
+    format!(
+        "{name}{scope}  {svc}/{handler}{key}  rate={rate}/s batch={batch}  backlog={} ({} B)  in_flight={}{}{state}",
+        n(q, "backlog"),
+        n(q, "backlogBytes"),
+        n(q, "inFlight"),
+        if max_if > 0 { format!("/{max_if}") } else { String::new() },
+    )
+}
+
+fn render_queues(v: &Value) -> String {
+    let rows = v
+        .get("queues")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if rows.is_empty() {
+        return "(no durable queues)".into();
+    }
+    let mut lines: Vec<String> = rows.iter().map(render_queue_row).collect();
+    if v.get("partial").and_then(Value::as_bool) == Some(true) {
+        lines.push("(partial: some ranges could not be reached)".into());
+    }
+    lines.join("\n")
+}
+
+fn render_schedule_row(sc: &Value) -> String {
+    let name = s(sc, "name");
+    let scope = sc
+        .get("scope")
+        .and_then(Value::as_str)
+        .map(|x| format!(" [{x}]"))
+        .unwrap_or_default();
+    let target = sc.get("target");
+    let svc = target.map(|t| s(t, "service")).unwrap_or("-");
+    let handler = target.map(|t| s(t, "handler")).unwrap_or("-");
+    let key = target
+        .and_then(|t| t.get("key"))
+        .and_then(Value::as_str)
+        .map(|k| format!("/{k}"))
+        .unwrap_or_default();
+    let timing = if let Some(cron) = sc.get("cron").and_then(Value::as_str) {
+        let tz = sc.get("timeZone").and_then(Value::as_str).unwrap_or("UTC");
+        format!("cron={cron:?} ({tz})")
+    } else {
+        format!("every={}ms", n(sc, "everyMs"))
+    };
+    let paused = if sc.get("paused").and_then(Value::as_bool) == Some(true) {
+        "  [paused]"
+    } else {
+        ""
+    };
+    format!(
+        "{name}{scope}  {svc}/{handler}{key}  {timing}  fired={} missed={} skipped={}{paused}",
+        n(sc, "fired"),
+        n(sc, "missed"),
+        n(sc, "skipped"),
+    )
+}
+
+fn render_schedules(v: &Value) -> String {
+    let rows = v
+        .get("schedules")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if rows.is_empty() {
+        return "(no schedules)".into();
+    }
+    let mut lines: Vec<String> = rows.iter().map(render_schedule_row).collect();
+    if v.get("partial").and_then(Value::as_bool) == Some(true) {
+        lines.push("(partial: some ranges could not be reached)".into());
+    }
+    lines.join("\n")
+}
+
 // ─────────────────────────────────────────────────────────── commands
 
-/// Takes `--flag value` out of `args`, returning the value if present.
+/// Takes `--flag value` or `--flag=value` out of `args`, returning the value if present.
 fn take_flag(args: &mut Vec<String>, flag: &str) -> Result<Option<String>> {
-    if let Some(i) = args.iter().position(|a| a == flag) {
-        if i + 1 >= args.len() {
-            return Err(CliError(format!("{flag} needs a value")));
+    if let Some(i) = args.iter().position(|a| {
+        a == flag
+            || a.strip_prefix(flag)
+                .is_some_and(|rest| rest.starts_with('='))
+    }) {
+        if args[i] == flag {
+            if i + 1 >= args.len() {
+                return Err(CliError(format!("{flag} needs a value")));
+            }
+            let v = args.remove(i + 1);
+            args.remove(i);
+            return Ok(Some(v));
         }
-        let v = args.remove(i + 1);
-        args.remove(i);
-        return Ok(Some(v));
+        let arg = args.remove(i);
+        let (_, val) = arg.split_once('=').expect("checked '=' above");
+        return Ok(Some(val.to_string()));
     }
     Ok(None)
+}
+
+/// Resolves an optional subcommand for list-defaulting commands (`queues`, `schedules`).
+/// When the first argument is absent or starts with `-` (e.g. `cairn queues --scope llm`),
+/// defaults to `"ls"` without consuming the flag.
+fn resolve_list_subcommand(args: &mut Vec<String>) -> String {
+    match args.first().map(String::as_str) {
+        None => "ls".into(),
+        Some(s) if s.starts_with('-') => "ls".into(),
+        Some(_) => args.remove(0),
+    }
+}
+
+/// Parses a strict JSON flag (rejects malformed JSON instead of silently stringifying it).
+fn parse_strict_json(raw: &str, flag: &str) -> Result<Value> {
+    serde_json::from_str(raw).map_err(|e| CliError(format!("invalid JSON for {flag}: {e}")))
+}
+
+/// Reject any remaining unrecognized flag or unexpected positional argument.
+fn reject_remaining(args: &[String]) -> Result<()> {
+    if let Some(flag) = args.iter().find(|a| a.starts_with('-')) {
+        return Err(CliError(format!("unknown flag: {flag}")));
+    }
+    if let Some(extra) = args.first() {
+        return Err(CliError(format!("unexpected argument: {extra}")));
+    }
+    Ok(())
+}
+
+/// Take exactly one required positional name, rejecting unknown flags and extra arguments.
+fn take_single_name(args: &mut Vec<String>) -> Result<String> {
+    if let Some(flag) = args.iter().find(|a| a.starts_with('-')) {
+        return Err(CliError(format!("unknown flag: {flag}")));
+    }
+    if args.is_empty() {
+        usage();
+    }
+    if args.len() > 1 {
+        return Err(CliError(format!("unexpected argument: {}", args[1])));
+    }
+    Ok(args.remove(0))
 }
 
 /// `--value` takes JSON. If it does not parse, it is taken as a **string** — someone
@@ -1387,63 +1675,369 @@ async fn run() -> Result<()> {
             let (st, text) = cli.get("/scheduler").await?;
             emit(&cli, st, &text, render_scheduler)
         }
-        "queue" => match args.first().map(String::as_str) {
-            Some("advance") => {
-                let name = args.get(1).cloned().unwrap_or_else(|| usage());
-                let mut scope: Option<String> = None;
-                let mut past_chunk: Option<u64> = None;
-                let mut apply = false;
-                let mut i = 2;
-                while i < args.len() {
-                    match args[i].as_str() {
-                        "--scope" => {
-                            i += 1;
-                            scope = Some(args.get(i).cloned().unwrap_or_else(|| usage()));
-                        }
-                        "--past-chunk" => {
-                            i += 1;
-                            let raw = args.get(i).cloned().unwrap_or_else(|| usage());
-                            past_chunk =
-                                Some(raw.parse::<u64>().map_err(|_| {
-                                    CliError(format!("invalid --past-chunk: {raw}"))
-                                })?);
-                        }
-                        "--apply" => apply = true,
-                        _ => usage(),
-                    }
-                    i += 1;
+        "queues" | "queue" => {
+            let sub = resolve_list_subcommand(&mut args);
+            match sub.as_str() {
+                "ls" | "list" => {
+                    let scope = take_flag(&mut args, "--scope")?;
+                    reject_remaining(&args)?;
+                    let path = format!("{}/queues", scope_prefix(scope.as_deref()));
+                    let (st, text) = cli.get(&path).await?;
+                    emit(&cli, st, &text, render_queues)
                 }
-                let past_chunk = past_chunk.unwrap_or_else(|| usage());
-                let path = match &scope {
-                    Some(sc) => format!("/scope/{sc}/queues/{name}/advance"),
-                    None => format!("/queues/{name}/advance"),
-                };
-                let body = serde_json::to_vec(&serde_json::json!({
-                    "pastChunk": past_chunk,
-                    "apply": apply,
-                }))?;
-                let (st, text) = cli.post_json(&path, body).await?;
-                emit(&cli, st, &text, |v| {
-                    let applied = v["applied"].as_bool().unwrap_or(false);
-                    let start = v["startSeq"].as_u64().unwrap_or(0);
-                    let end = v["endSeq"].as_u64().unwrap_or(0);
-                    let count = v["count"].as_u64().unwrap_or(0);
-                    let next = v["nextCursorChunkStart"]
-                        .as_u64()
-                        .map_or_else(|| "none".to_string(), |n| n.to_string());
-                    if applied {
-                        format!(
-                            "advanced queue {name:?} past chunk {start}..{end} ({count} items); next cursor chunk: {next} (queue stays paused until resumed)"
-                        )
-                    } else {
-                        format!(
-                            "dry-run: would advance queue {name:?} past chunk {start}..{end} ({count} items); next cursor chunk: {next} (re-run with --apply to commit)"
-                        )
+                "get" => {
+                    let scope = take_flag(&mut args, "--scope")?;
+                    let name = take_single_name(&mut args)?;
+                    let path = format!("{}/queues/{name}", scope_prefix(scope.as_deref()));
+                    let (st, text) = cli.get(&path).await?;
+                    emit(&cli, st, &text, render_queue_row)
+                }
+                "put" => {
+                    let scope = take_flag(&mut args, "--scope")?;
+                    let target_spec = take_flag(&mut args, "--target")?.unwrap_or_else(|| usage());
+                    let (service, handler) = parse_target(&target_spec)?;
+                    let key = take_flag(&mut args, "--key")?;
+                    let limit_key = take_flag(&mut args, "--limit-key")?;
+                    let rate = parse_u32_flag(take_flag(&mut args, "--rate")?, "--rate")?;
+                    let burst = parse_u32_flag(take_flag(&mut args, "--burst")?, "--burst")?;
+                    let rate_unit = take_flag(&mut args, "--rate-unit")?;
+                    let batch = parse_u32_flag(take_flag(&mut args, "--batch")?, "--batch")?;
+                    let window = parse_u64_flag(take_flag(&mut args, "--window")?, "--window")?;
+                    let max_in_flight = parse_u32_flag(
+                        take_flag(&mut args, "--max-in-flight")?,
+                        "--max-in-flight",
+                    )?;
+                    let max_backlog_bytes = parse_u64_flag(
+                        take_flag(&mut args, "--max-backlog-bytes")?,
+                        "--max-backlog-bytes",
+                    )?;
+                    let paused = take_switch(&mut args, "--paused");
+                    let name = take_single_name(&mut args)?;
+
+                    let mut target = serde_json::json!({ "service": service, "handler": handler });
+                    if let Some(k) = key {
+                        target["key"] = Value::String(k);
                     }
-                })
+                    let mut body = serde_json::json!({ "target": target });
+                    if let Some(lk) = limit_key {
+                        body["limitKey"] = Value::String(lk);
+                    }
+                    if let Some(r) = rate {
+                        body["ratePerSec"] = r.into();
+                    }
+                    if let Some(b) = burst {
+                        body["burst"] = b.into();
+                    }
+                    if let Some(ru) = rate_unit {
+                        body["rateUnit"] = Value::String(ru);
+                    }
+                    if let Some(bs) = batch {
+                        body["batchSize"] = bs.into();
+                    }
+                    if let Some(w) = window {
+                        body["batchWindowMs"] = w.into();
+                    }
+                    if let Some(mif) = max_in_flight {
+                        body["maxInFlight"] = mif.into();
+                    }
+                    if let Some(mbb) = max_backlog_bytes {
+                        body["maxBacklogBytes"] = mbb.into();
+                    }
+                    if paused {
+                        body["paused"] = Value::Bool(true);
+                    }
+                    let path = format!("{}/queues/{name}", scope_prefix(scope.as_deref()));
+                    let (st, text) = cli.put_json(&path, serde_json::to_vec(&body)?).await?;
+                    emit(&cli, st, &text, render_queue_row)
+                }
+                "enqueue" => {
+                    let scope = take_flag(&mut args, "--scope")?;
+                    let data = take_flag(&mut args, "--data")?;
+                    let file = take_flag(&mut args, "--file")?;
+                    let key = take_flag(&mut args, "--key")?;
+                    let raw_headers = take_repeated_flag(&mut args, "--header")?;
+                    let idemp = take_flag(&mut args, "--idempotency-key")?;
+                    let match_seq =
+                        parse_u64_flag(take_flag(&mut args, "--match-seq")?, "--match-seq")?;
+                    let name = take_single_name(&mut args)?;
+
+                    let mut hdr_map = serde_json::Map::new();
+                    for raw in raw_headers {
+                        let (k, v) = parse_header_kv(&raw)?;
+                        hdr_map.insert(k, Value::String(v));
+                    }
+                    let bodies: Vec<Value> = match (data, file) {
+                        (Some(_), Some(_)) | (None, None) => {
+                            return Err(CliError(
+                                "specify exactly one of --data JSON|- or --file NDJSON|-".into(),
+                            ));
+                        }
+                        (Some(d), None) => {
+                            let raw = if d == "-" {
+                                read_text_or_stdin("-")?
+                            } else {
+                                d
+                            };
+                            vec![parse_strict_json(&raw, "--data")?]
+                        }
+                        (None, Some(path)) => {
+                            let raw = read_text_or_stdin(&path)?;
+                            parse_ndjson_bodies(&raw)?
+                        }
+                    };
+                    let path = format!("{}/queues/{name}/messages", scope_prefix(scope.as_deref()));
+                    let total_items = bodies.len();
+                    let total_batches = total_items.div_ceil(1000);
+                    let mut enqueued_items = 0usize;
+                    let mut batch_json_results: Vec<Value> = Vec::new();
+                    for (batch_idx, chunk) in bodies.chunks(1000).enumerate() {
+                        let messages: Vec<Value> = chunk
+                            .iter()
+                            .map(|b| {
+                                let mut m = serde_json::Map::new();
+                                m.insert("body".into(), b.clone());
+                                if let Some(k) = &key {
+                                    m.insert("key".into(), Value::String(k.clone()));
+                                }
+                                if !hdr_map.is_empty() {
+                                    m.insert("headers".into(), Value::Object(hdr_map.clone()));
+                                }
+                                Value::Object(m)
+                            })
+                            .collect();
+                        let mut payload = serde_json::json!({ "messages": messages });
+                        if batch_idx == 0 {
+                            if let Some(seq) = match_seq {
+                                payload["matchSeq"] = seq.into();
+                            }
+                        }
+                        let batch_idemp = idemp.as_ref().map(|k| {
+                            if total_batches > 1 {
+                                format!("{k}-{batch_idx}")
+                            } else {
+                                k.clone()
+                            }
+                        });
+                        let hdrs: Vec<(&str, &str)> = batch_idemp
+                            .as_deref()
+                            .map(|k| vec![("idempotency-key", k)])
+                            .unwrap_or_default();
+                        let send_res = async {
+                            let (st, text) = cli
+                                .post_json_headers(&path, serde_json::to_vec(&payload)?, &hdrs)
+                                .await?;
+                            if cli.json && total_batches > 1 {
+                                if !st.is_success() {
+                                    let msg = serde_json::from_str::<Value>(&text)
+                                        .ok()
+                                        .and_then(|v| {
+                                            v.get("error").and_then(Value::as_str).map(String::from)
+                                        })
+                                        .unwrap_or(text);
+                                    return Err(CliError(format!("{}: {msg}", st.as_u16())));
+                                }
+                                let v: Value =
+                                    serde_json::from_str(&text).unwrap_or(Value::String(text));
+                                batch_json_results.push(v);
+                                return Ok(());
+                            }
+                            emit(&cli, st, &text, |v| {
+                                let dedup = if v.get("deduplicated").and_then(Value::as_bool)
+                                    == Some(true)
+                                {
+                                    " (deduplicated)"
+                                } else {
+                                    ""
+                                };
+                                format!(
+                                    "enqueued {name}  seq {}..{}  tail={}{dedup}",
+                                    n(v, "startSeq"),
+                                    n(v, "endSeq"),
+                                    n(v, "tailSeq"),
+                                )
+                            })
+                        }
+                        .await;
+                        if let Err(err) = send_res {
+                            if total_batches > 1 {
+                                return Err(CliError(format!(
+                                    "batch {}/{total_batches} failed after {enqueued_items}/{total_items} messages enqueued: {}",
+                                    batch_idx + 1,
+                                    err.0,
+                                )));
+                            }
+                            return Err(err);
+                        }
+                        enqueued_items += chunk.len();
+                    }
+                    if cli.json && total_batches > 1 {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&Value::Array(batch_json_results))?
+                        );
+                    }
+                    Ok(())
+                }
+                "pause" | "resume" => {
+                    let scope = take_flag(&mut args, "--scope")?;
+                    let name = take_single_name(&mut args)?;
+                    let path = format!("{}/queues/{name}/{sub}", scope_prefix(scope.as_deref()));
+                    let (st, text) = cli.post(&path, Vec::new()).await?;
+                    emit(&cli, st, &text, render_queue_row)
+                }
+                "rm" | "delete" => {
+                    let scope = take_flag(&mut args, "--scope")?;
+                    let name = take_single_name(&mut args)?;
+                    let path = format!("{}/queues/{name}", scope_prefix(scope.as_deref()));
+                    let (st, text) = cli.delete(&path).await?;
+                    emit(&cli, st, &text, |v| {
+                        if v.get("deleting").and_then(Value::as_bool) == Some(true) {
+                            format!("deleting queue {name} (reclaiming chunks in background)")
+                        } else {
+                            format!("deleted queue {name}")
+                        }
+                    })
+                }
+                "advance" => {
+                    let scope = take_flag(&mut args, "--scope")?;
+                    let past_chunk =
+                        parse_u64_flag(take_flag(&mut args, "--past-chunk")?, "--past-chunk")?
+                            .unwrap_or_else(|| usage());
+                    let apply = take_switch(&mut args, "--apply");
+                    let name = take_single_name(&mut args)?;
+                    let path = format!("{}/queues/{name}/advance", scope_prefix(scope.as_deref()));
+                    let body = serde_json::to_vec(&serde_json::json!({
+                        "pastChunk": past_chunk,
+                        "apply": apply,
+                    }))?;
+                    let (st, text) = cli.post_json(&path, body).await?;
+                    emit(&cli, st, &text, |v| {
+                        let applied = v["applied"].as_bool().unwrap_or(false);
+                        let start = v["startSeq"].as_u64().unwrap_or(0);
+                        let end = v["endSeq"].as_u64().unwrap_or(0);
+                        let count = v["count"].as_u64().unwrap_or(0);
+                        let next = v["nextCursorChunkStart"]
+                            .as_u64()
+                            .map_or_else(|| "none".to_string(), |n| n.to_string());
+                        if applied {
+                            format!(
+                                "advanced queue {name:?} past chunk {start}..{end} ({count} items); next cursor chunk: {next} (queue stays paused until resumed)"
+                            )
+                        } else {
+                            format!(
+                                "dry-run: would advance queue {name:?} past chunk {start}..{end} ({count} items); next cursor chunk: {next} (re-run with --apply to commit)"
+                            )
+                        }
+                    })
+                }
+                _ => usage(),
             }
-            _ => usage(),
-        },
+        }
+        "schedules" | "schedule" => {
+            let sub = resolve_list_subcommand(&mut args);
+            match sub.as_str() {
+                "ls" | "list" => {
+                    let scope = take_flag(&mut args, "--scope")?;
+                    reject_remaining(&args)?;
+                    let path = format!("{}/schedules", scope_prefix(scope.as_deref()));
+                    let (st, text) = cli.get(&path).await?;
+                    emit(&cli, st, &text, render_schedules)
+                }
+                "get" => {
+                    let scope = take_flag(&mut args, "--scope")?;
+                    let name = take_single_name(&mut args)?;
+                    let path = format!("{}/schedules/{name}", scope_prefix(scope.as_deref()));
+                    let (st, text) = cli.get(&path).await?;
+                    emit(&cli, st, &text, render_schedule_row)
+                }
+                "put" => {
+                    let scope = take_flag(&mut args, "--scope")?;
+                    let target_spec = take_flag(&mut args, "--target")?.unwrap_or_else(|| usage());
+                    let (service, handler) = parse_target(&target_spec)?;
+                    let cron = take_flag(&mut args, "--cron")?;
+                    let every_ms =
+                        parse_u64_flag(take_flag(&mut args, "--every-ms")?, "--every-ms")?;
+                    let tz = take_flag(&mut args, "--tz")?;
+                    let key = take_flag(&mut args, "--key")?;
+                    let input = take_flag(&mut args, "--input")?;
+                    let overlap = take_flag(&mut args, "--overlap")?;
+                    let jitter_ms =
+                        parse_u64_flag(take_flag(&mut args, "--jitter-ms")?, "--jitter-ms")?;
+                    let limit_key = take_flag(&mut args, "--limit-key")?;
+                    let paused = take_switch(&mut args, "--paused");
+                    let name = take_single_name(&mut args)?;
+                    if cron.is_some() == every_ms.is_some() {
+                        return Err(CliError(
+                            "specify exactly one of --cron EXPR or --every-ms N".into(),
+                        ));
+                    }
+                    let mut target = serde_json::json!({ "service": service, "handler": handler });
+                    if let Some(k) = key {
+                        target["key"] = Value::String(k);
+                    }
+                    let mut body = serde_json::json!({ "target": target });
+                    if let Some(c) = cron {
+                        body["cron"] = Value::String(c);
+                    }
+                    if let Some(ms) = every_ms {
+                        body["everyMs"] = ms.into();
+                    }
+                    if let Some(z) = tz {
+                        body["timeZone"] = Value::String(z);
+                    }
+                    if let Some(raw_in) = input {
+                        body["input"] = parse_strict_json(&raw_in, "--input")?;
+                    }
+                    if let Some(ov) = overlap {
+                        body["overlap"] = Value::String(ov);
+                    }
+                    if let Some(j) = jitter_ms {
+                        body["jitterMs"] = j.into();
+                    }
+                    if let Some(lk) = limit_key {
+                        body["limitKey"] = Value::String(lk);
+                    }
+                    if paused {
+                        body["paused"] = Value::Bool(true);
+                    }
+                    let path = format!("{}/schedules/{name}", scope_prefix(scope.as_deref()));
+                    let (st, text) = cli.put_json(&path, serde_json::to_vec(&body)?).await?;
+                    emit(&cli, st, &text, render_schedule_row)
+                }
+                "pause" | "resume" => {
+                    let scope = take_flag(&mut args, "--scope")?;
+                    let name = take_single_name(&mut args)?;
+                    let path = format!("{}/schedules/{name}/{sub}", scope_prefix(scope.as_deref()));
+                    let (st, text) = cli.post(&path, Vec::new()).await?;
+                    emit(&cli, st, &text, render_schedule_row)
+                }
+                "trigger" => {
+                    let scope = take_flag(&mut args, "--scope")?;
+                    let idemp = take_flag(&mut args, "--idempotency-key")?;
+                    let name = take_single_name(&mut args)?;
+                    let path = format!(
+                        "{}/schedules/{name}/trigger",
+                        scope_prefix(scope.as_deref())
+                    );
+                    let hdrs: Vec<(&str, &str)> = idemp
+                        .as_deref()
+                        .map(|k| vec![("idempotency-key", k)])
+                        .unwrap_or_default();
+                    let (st, text) = cli.post_json_headers(&path, b"{}".to_vec(), &hdrs).await?;
+                    emit(&cli, st, &text, |v| {
+                        format!("triggered {name}  invocation {}", s(v, "id"))
+                    })
+                }
+                "rm" | "delete" => {
+                    let scope = take_flag(&mut args, "--scope")?;
+                    let name = take_single_name(&mut args)?;
+                    let path = format!("{}/schedules/{name}", scope_prefix(scope.as_deref()));
+                    let (st, text) = cli.delete(&path).await?;
+                    emit(&cli, st, &text, |_| format!("deleted schedule {name}"))
+                }
+                _ => usage(),
+            }
+        }
         "keys" => match args.first().map(String::as_str) {
             None => {
                 let (st, text) = cli.get("/admin/keys").await?;
@@ -1550,5 +2144,119 @@ async fn main() {
     if let Err(e) = run().await {
         eprintln!("cairn: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_target_accepts_service_slash_handler() {
+        assert_eq!(
+            parse_target("Enricher/process").unwrap(),
+            ("Enricher".to_string(), "process".to_string())
+        );
+        assert!(parse_target("Enricher").is_err());
+        assert!(parse_target("Enricher/").is_err());
+        assert!(parse_target("/process").is_err());
+        assert!(parse_target("A/B/C").is_err());
+    }
+
+    #[test]
+    fn parse_ndjson_bodies_reads_multiple_lines_and_rejects_empty() {
+        let items = parse_ndjson_bodies("{\"a\":1}\n\n{\"a\":2}\n").unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["a"], 1);
+        assert_eq!(items[1]["a"], 2);
+        assert!(parse_ndjson_bodies("   \n\n").is_err());
+        assert!(parse_ndjson_bodies("{bad json").is_err());
+    }
+
+    #[test]
+    fn render_queue_and_schedule_rows_are_readable() {
+        let q = serde_json::json!({
+            "name": "enrich-docs",
+            "scope": "llm",
+            "target": { "service": "Enricher", "handler": "process" },
+            "ratePerSec": 20,
+            "batchSize": 10,
+            "backlog": 42,
+            "backlogBytes": 4096,
+            "inFlight": 3,
+            "maxInFlight": 8,
+            "paused": false,
+            "deleting": false
+        });
+        let rendered = render_queue_row(&q);
+        assert!(rendered.contains("enrich-docs [llm]"));
+        assert!(rendered.contains("Enricher/process"));
+        assert!(rendered.contains("backlog=42 (4096 B)"));
+        assert!(rendered.contains("in_flight=3/8"));
+
+        let sc = serde_json::json!({
+            "name": "nightly",
+            "target": { "service": "Report", "handler": "build" },
+            "cron": "0 2 * * *",
+            "timeZone": "UTC",
+            "fired": 5,
+            "missed": 0,
+            "skipped": 1,
+            "paused": true
+        });
+        let rendered_sc = render_schedule_row(&sc);
+        assert!(rendered_sc.contains("nightly"));
+        assert!(rendered_sc.contains("Report/build"));
+        assert!(rendered_sc.contains("[paused]"));
+    }
+
+    #[test]
+    fn take_single_name_rejects_unknown_flags_and_extra_args() {
+        let mut typo = vec!["--max-infligt".into(), "5".into(), "orders".into()];
+        let err = take_single_name(&mut typo).unwrap_err();
+        assert!(err.0.contains("unknown flag: --max-infligt"), "{}", err.0);
+
+        let mut extra = vec!["orders".into(), "extra".into()];
+        let err = take_single_name(&mut extra).unwrap_err();
+        assert!(err.0.contains("unexpected argument: extra"), "{}", err.0);
+
+        let mut ok = vec!["orders".into()];
+        assert_eq!(take_single_name(&mut ok).unwrap(), "orders");
+        assert!(reject_remaining(&[]).is_ok());
+        assert!(reject_remaining(&["--bad".into()]).is_err());
+        assert!(reject_remaining(&["extra".into()]).is_err());
+    }
+
+    #[test]
+    fn resolve_list_subcommand_preserves_flags_and_supports_flag_equals_syntax() {
+        let mut scoped_list = vec!["--scope".into(), "llm".into()];
+        assert_eq!(resolve_list_subcommand(&mut scoped_list), "ls");
+        assert_eq!(
+            take_flag(&mut scoped_list, "--scope").unwrap(),
+            Some("llm".into())
+        );
+        assert!(reject_remaining(&scoped_list).is_ok());
+
+        let mut eq_flag = vec!["--scope=llm".into(), "orders".into()];
+        assert_eq!(resolve_list_subcommand(&mut eq_flag), "ls");
+        assert_eq!(
+            take_flag(&mut eq_flag, "--scope").unwrap(),
+            Some("llm".into())
+        );
+        assert_eq!(take_single_name(&mut eq_flag).unwrap(), "orders");
+
+        let mut explicit_get = vec!["get".into(), "orders".into()];
+        assert_eq!(resolve_list_subcommand(&mut explicit_get), "get");
+        assert_eq!(take_single_name(&mut explicit_get).unwrap(), "orders");
+    }
+
+    #[test]
+    fn parse_strict_json_rejects_malformed_payloads() {
+        assert_eq!(
+            parse_strict_json(r#"{"ok":true}"#, "--data").unwrap()["ok"],
+            true
+        );
+        let err = parse_strict_json("{bad json", "--data").unwrap_err();
+        assert!(err.0.contains("invalid JSON for --data"), "{}", err.0);
     }
 }

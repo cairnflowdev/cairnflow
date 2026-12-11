@@ -67,6 +67,15 @@ from ._values import WIRE_SEGMENTED, Assembled, reusable_prefix
 from ._wire import SegmentRef
 from .errors import RunFailure, TerminalError
 
+
+@dataclass(frozen=True, slots=True)
+class QueueMark:
+    """Durable queue origin of a run (``cairnflow-queue`` and ``cairnflow-queue-seq``)."""
+
+    name: str
+    start_seq: int
+    end_seq: int
+
 T = TypeVar("T")
 
 #: Wire v2: ``scope``/``limit_key`` on calls.
@@ -562,6 +571,16 @@ class Context:
     def schedule(self) -> tuple[str, int] | None:
         """``(name, time ms)`` when the run was fired by a server-side schedule."""
         return self._turn.schedule
+
+    @property
+    def queue(self) -> QueueMark | None:
+        """Queue origin (``name``, ``start_seq``, ``end_seq``) when spawned by a durable queue."""
+        return self._turn.queue
+
+    @property
+    def headers(self) -> dict[str, str]:
+        """Entry-0 invocation headers (copy), including custom queue message headers."""
+        return dict(self._turn.headers)
 
     @property
     def idempotency_key(self) -> str | None:

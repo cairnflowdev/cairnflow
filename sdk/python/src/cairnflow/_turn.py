@@ -20,7 +20,10 @@ import contextvars
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .context import QueueMark
 
 from ._loop import DeterministicLoop
 from ._wire import (
@@ -160,6 +163,8 @@ class Turn:
         self.attempt = 0
         self.min_log_level = "info"
         self.schedule: tuple[str, int] | None = None
+        self.queue: QueueMark | None = None
+        self.headers: dict[str, str] = {}
         #: The SDK's wall clock (ms). Fixed by the conformance runner.
         self.now: Callable[[], int] = lambda: int(time.time() * 1000)
         self._pending_streams: dict[str, tuple[bool, list[StreamRecord], list[bool]]] = {}

@@ -1,7 +1,14 @@
 // Copyright (c) The Cairnflow Authors
 // SPDX-License-Identifier: BUSL-1.1
 import { describe, expect, it } from "vitest";
-import { describePacing, formatQueueBytes, queueRowKey } from "./ingestion-queue";
+import {
+  buildEnqueueCurlSnippet,
+  buildEnqueueSdkSnippet,
+  describePacing,
+  formatQueueBytes,
+  parseHeaderLines,
+  queueRowKey,
+} from "./ingestion-queue";
 
 describe("ingestion-queue helpers", () => {
   it("formats byte counts cleanly", () => {
@@ -27,5 +34,34 @@ describe("ingestion-queue helpers", () => {
   it("builds unique row keys", () => {
     expect(queueRowKey({ id: "abc", name: "jobs" })).toBe("abc");
     expect(queueRowKey({ id: "", name: "jobs", scope: "s1" })).toBe("s1/jobs");
+  });
+
+  it("parses header lines and rejects malformed input", () => {
+    expect(parseHeaderLines("x-source: github\nx-env=prod\n")).toEqual({
+      "x-source": "github",
+      "x-env": "prod",
+    });
+    expect(parseHeaderLines("")).toEqual({});
+    expect(() => parseHeaderLines("bad-line")).toThrow();
+  });
+
+  it("generates live SDK and cURL enqueue snippets", () => {
+    const sdk = buildEnqueueSdkSnippet({
+      name: "enrich",
+      scope: "llm",
+      messages: [{ body: { id: 1 } }],
+      idempotencyKey: "req-1",
+    });
+    expect(sdk).toContain('c.queue("enrich", { scope: "llm" })');
+    expect(sdk).toContain('idempotencyKey: "req-1"');
+
+    const curl = buildEnqueueCurlSnippet({
+      name: "enrich",
+      scope: "llm",
+      messages: [{ body: { id: 1 } }],
+      idempotencyKey: "req-1",
+    });
+    expect(curl).toContain("/scope/llm/queues/enrich/messages");
+    expect(curl).toContain("Idempotency-Key: req-1");
   });
 });

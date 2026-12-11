@@ -158,7 +158,7 @@ export function BulkBar({
   );
 }
 
-function BulkDialog({
+export function BulkDialog({
   op,
   count: initialCount,
   pages,

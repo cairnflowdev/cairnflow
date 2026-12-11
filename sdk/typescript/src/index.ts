@@ -43,6 +43,7 @@ export {
   type RunOptions,
   runBidi,
   runTurn,
+  type QueueMark,
   type ScheduleMark,
   ScopedContext,
   type ServiceContext,
