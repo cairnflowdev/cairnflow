@@ -1860,3 +1860,142 @@ async fn dlq_retry_exhaustion_pause_cancel_and_deleted_target() -> Result<()> {
     node.shutdown().await;
     r
 }
+
+/// Multi-node cluster DLQ routing: when a failing queue invocation lives on `node-a` and its
+/// configured `deadLetterQueue` lives on a partition led by `node-b`, `outbox_queue_dlq`
+/// forwards across nodes via HMAC-signed `POST /internal/queues/dlq` instead of retrying 503 forever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multi_node_dlq_forwards_across_nodes() -> Result<()> {
+    let sdk = FakeSdk::builder()
+        .service(
+            "Orders",
+            "fail",
+            vec![Step::FailTerminal(422, "cross-node failure".into())],
+        )
+        .service("DlqSink", "handle", vec![Step::output("received")])
+        .spawn()
+        .await?;
+    let bucket = common::bucket();
+    let a = common::start_cluster_node(&bucket, "node-a", 4, Duration::from_secs(2)).await?;
+    let b = common::start_cluster_node(&bucket, "node-b", 4, Duration::from_secs(2)).await?;
+    let http = Client::new();
+
+    let r = common::within(
+        Duration::from_secs(60),
+        "cross-node DLQ forwarding",
+        async {
+            wait_until(
+                "all 4 partitions led across both nodes",
+                Duration::from_secs(20),
+                || async {
+                    let mut a_parts = 0usize;
+                    let mut b_parts = 0usize;
+                    for i in 0..4u32 {
+                        let p = cairn_store::PartitionId(i);
+                        if a.node
+                            .routing
+                            .leader_of(p)
+                            .is_some_and(|l| l.node_id == "node-a")
+                        {
+                            a_parts += 1;
+                        }
+                        if a.node
+                            .routing
+                            .leader_of(p)
+                            .is_some_and(|l| l.node_id == "node-b")
+                        {
+                            b_parts += 1;
+                        }
+                    }
+                    Ok(a_parts + b_parts == 4 && a_parts >= 1 && b_parts >= 1)
+                },
+            )
+            .await?;
+
+            let tenant = cairn_store::TenantId::default();
+            let mut src_name = None;
+            let mut dlq_name = None;
+            for i in 0..200u32 {
+                let cand = format!("q-cross-{i}");
+                let pk = cairn_store::partition_key_for_queue(&tenant, None, &cand);
+                let p = a.node.cluster.partition_of_key(pk);
+                if let Some(leader) = a.node.routing.leader_of(p) {
+                    if leader.node_id == "node-a" && src_name.is_none() {
+                        src_name = Some(cand);
+                    } else if leader.node_id == "node-b" && dlq_name.is_none() {
+                        dlq_name = Some(cand);
+                    }
+                }
+                if src_name.is_some() && dlq_name.is_some() {
+                    break;
+                }
+            }
+            let src_name = src_name.expect("found queue on node-a");
+            let dlq_name = dlq_name.expect("found queue on node-b");
+
+            common::register(&a.node.url(), &sdk.url).await?;
+            wait_until(
+                "node-b sees deployment",
+                Duration::from_secs(10),
+                || async {
+                    let (_, v) =
+                        call_json(http.get(format!("{}/deployments", b.node.url()))).await?;
+                    Ok(v.as_array().is_some_and(|arr| !arr.is_empty()))
+                },
+            )
+            .await?;
+
+            let (st, v) = call_json(
+                http.put(format!("{}/queues/{dlq_name}", a.node.url()))
+                    .header("x-cairn-forward", "leader")
+                    .json(&json!({
+                        "target": { "service": "DlqSink", "handler": "handle" },
+                    })),
+            )
+            .await?;
+            ensure!(st == StatusCode::OK, "create dlq {dlq_name}: {st} {v}");
+
+            let (st, v) = call_json(
+                http.put(format!("{}/queues/{src_name}", a.node.url()))
+                    .header("x-cairn-forward", "leader")
+                    .json(&json!({
+                        "target": { "service": "Orders", "handler": "fail" },
+                        "deadLetterQueue": dlq_name,
+                    })),
+            )
+            .await?;
+            ensure!(st == StatusCode::OK, "create src {src_name}: {st} {v}");
+
+            let (st, v) = call_json(
+                http.post(format!("{}/queues/{src_name}/messages", a.node.url()))
+                    .header("x-cairn-forward", "leader")
+                    .json(&json!({ "messages": [{ "body": { "x": 42 } }] })),
+            )
+            .await?;
+            ensure!(st == StatusCode::OK, "enqueue {src_name}: {st} {v}");
+
+            wait_until(
+                "cross-node DLQ delivered and drained",
+                Duration::from_secs(20),
+                || async {
+                    let (_, q) = call_json(
+                        http.get(format!("{}/queues/{dlq_name}", b.node.url()))
+                            .header("x-cairn-forward", "leader"),
+                    )
+                    .await?;
+                    Ok(q["tailSeq"] == 1
+                        && q["cursorSeq"] == 1
+                        && sdk.starts_count_of("DlqSink", "handle") == 1)
+                },
+            )
+            .await?;
+
+            Ok(())
+        },
+    )
+    .await;
+
+    a.node.shutdown().await;
+    b.node.shutdown().await;
+    r
+}
