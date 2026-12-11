@@ -488,3 +488,137 @@ async fn queue_ingress_enforces_header_bytes_in_batch_limit() -> Result<()> {
     running.shutdown().await;
     Ok(())
 }
+
+/// `ExtensionContext::cluster` lets a `NodeExtension` discover peer nodes and call
+/// HMAC-authenticated `/internal/*` routes mounted via `ExtensionRoutes::internal`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn extension_cluster_peers_discovers_and_calls_signed_internal_route() -> Result<()> {
+    struct PeerExt {
+        peers: Mutex<Option<cairn_server::ext::ClusterPeers>>,
+    }
+    impl PeerExt {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                peers: Mutex::new(None),
+            })
+        }
+    }
+    impl NodeExtension for PeerExt {
+        fn name(&self) -> &'static str {
+            "peer-echo"
+        }
+        fn routes(&self, ctx: &ExtensionContext) -> ExtensionRoutes {
+            let nid = ctx.node_id.clone();
+            let internal = Router::new().route(
+                "/internal/ext-test/echo",
+                post(move |body: String| {
+                    let nid = nid.clone();
+                    async move { format!("{nid}:{body}") }
+                }),
+            );
+            ExtensionRoutes {
+                internal: Some(internal),
+                ..Default::default()
+            }
+        }
+        fn start<'a>(&'a self, ctx: &'a ExtensionContext) -> BoxFuture<'a, Result<(), String>> {
+            *self.peers.lock().unwrap() = Some(ctx.cluster.clone());
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let bucket = common::bucket();
+    let secret = "ext-cluster-secret-0123456789abcdef";
+
+    let ext_a = PeerExt::new();
+    let ext_a_c = ext_a.clone();
+    let node_a = common::start_cluster_node_tweaked(
+        &bucket,
+        "node-a",
+        2,
+        Duration::from_secs(10),
+        move |cfg| {
+            cfg.auth.cluster_secret = Some(secret.into());
+            cfg.extensions.push(ext_a_c);
+        },
+    )
+    .await?;
+
+    let ext_b = PeerExt::new();
+    let ext_b_c = ext_b.clone();
+    let node_b = common::start_cluster_node_tweaked(
+        &bucket,
+        "node-b",
+        2,
+        Duration::from_secs(10),
+        move |cfg| {
+            cfg.auth.cluster_secret = Some(secret.into());
+            cfg.extensions.push(ext_b_c);
+        },
+    )
+    .await?;
+
+    let cluster_a = ext_a
+        .peers
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("node-a ClusterPeers");
+    let cluster_b = ext_b
+        .peers
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("node-b ClusterPeers");
+
+    let discovered = cluster_a.discover_peer_addresses().await;
+    ensure!(
+        discovered.iter().any(|p| p == cluster_b.self_address()),
+        "node-a did not discover node-b ({}) in {discovered:?}",
+        cluster_b.self_address()
+    );
+    ensure!(
+        !discovered.iter().any(|p| p == cluster_a.self_address()),
+        "discover_peer_addresses must exclude self ({})",
+        cluster_a.self_address()
+    );
+
+    // Unsigned request directly to node-b's internal port must fail closed (401).
+    let unsigned = reqwest::Client::new()
+        .post(format!(
+            "{}/internal/ext-test/echo",
+            cluster_b.self_address()
+        ))
+        .body("hi")
+        .send()
+        .await?;
+    ensure!(
+        unsigned.status() == reqwest::StatusCode::UNAUTHORIZED,
+        "unsigned internal extension route must return 401, got {}",
+        unsigned.status()
+    );
+
+    // Signed request via `ClusterPeers::send_internal` succeeds.
+    let signed = cluster_a
+        .send_internal(
+            cluster_a
+                .internal_client()
+                .post(format!(
+                    "{}/internal/ext-test/echo",
+                    cluster_b.self_address()
+                ))
+                .body("hello-peer"),
+        )
+        .await?;
+    ensure!(
+        signed.status().is_success(),
+        "signed internal request failed: {}",
+        signed.status()
+    );
+    let reply = signed.text().await?;
+    ensure!(reply == "node-b:hello-peer", "unexpected reply: {reply:?}");
+
+    node_b.node.shutdown().await;
+    node_a.node.shutdown().await;
+    Ok(())
+}
