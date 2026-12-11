@@ -287,12 +287,24 @@ pub(super) struct QueueFailurePolicy {
     pub inline_input: Option<Bytes>,
 }
 
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
 /// Extracts opt-in DLQ / `onFailure` policy from entry 0. Returns `None` immediately when:
 /// - entry 0 has `cairnflow-dlq-origin` (loop prevention, RFC 0003 §5.3), OR
 /// - neither `cairnflow-queue-dlq` nor `cairnflow-queue-on-failure` is present.
 pub(super) fn queue_failure_policy_of(entry: &JournalEntry) -> Option<QueueFailurePolicy> {
     use cairn_protocol::{Flags, Frame, MessageType};
     if entry.ty != MessageType::INPUT {
+        return None;
+    }
+    // Fast zero-allocation pre-check: avoid full protobuf decode on ordinary failed
+    // invocations that carry neither opt-in failure-routing header.
+    let raw = entry.payload.as_ref();
+    if !contains_subslice(raw, crate::queue::HDR_QUEUE_DLQ.as_bytes())
+        && !contains_subslice(raw, crate::queue::HDR_QUEUE_ON_FAILURE.as_bytes())
+    {
         return None;
     }
     let frame = Frame::new(MessageType::INPUT, Flags::NONE, entry.payload.clone());

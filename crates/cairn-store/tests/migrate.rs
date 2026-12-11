@@ -1338,7 +1338,7 @@ async fn takeover_of_a_dead_bootstrapper_still_writes_the_gate() {
 }
 
 #[tokio::test]
-async fn fresh_bucket_enables_queues_gate_and_min_binary_13() {
+async fn fresh_bucket_enables_queues_and_dlq_gates_and_min_binary_14() {
     let root = Path::from("");
     let fresh: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let cv = migrate::run_cluster(&fresh, &root, alone("a"), migrate::MIGRATIONS, POLL)

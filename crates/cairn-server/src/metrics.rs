@@ -3064,6 +3064,21 @@ pub mod queues {
     static HELD: AtomicU64 = AtomicU64::new(0);
     static ERRORS: AtomicU64 = AtomicU64::new(0);
     static INFLIGHT_BYTES: AtomicI64 = AtomicI64::new(0);
+    static DLQ_ROUTED: AtomicU64 = AtomicU64::new(0);
+    static DLQ_DROPPED: AtomicU64 = AtomicU64::new(0);
+    static DLQ_RETRIED: AtomicU64 = AtomicU64::new(0);
+
+    pub fn dlq_routed() {
+        DLQ_ROUTED.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn dlq_dropped() {
+        DLQ_DROPPED.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn dlq_retried() {
+        DLQ_RETRIED.fetch_add(1, Ordering::Relaxed);
+    }
 
     pub fn enqueued(messages: u64, raw_bytes: u64) {
         ENQUEUED_CHUNKS.fetch_add(1, Ordering::Relaxed);
@@ -3143,6 +3158,27 @@ pub mod queues {
             "cairnflow_queue_inflight_bytes",
             "In-flight enqueue request bytes currently buffered on this node",
             INFLIGHT_BYTES.load(Ordering::Relaxed).max(0) as u64,
+        );
+        let dlq_name = "cairnflow_queue_dlq_total";
+        let _ = writeln!(
+            out,
+            "# HELP {dlq_name} Durable queue dead-letter routing attempts, by outcome"
+        );
+        let _ = writeln!(out, "# TYPE {dlq_name} counter");
+        let _ = writeln!(
+            out,
+            "{dlq_name}{{outcome=\"routed\"}} {}",
+            DLQ_ROUTED.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "{dlq_name}{{outcome=\"dropped\"}} {}",
+            DLQ_DROPPED.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "{dlq_name}{{outcome=\"retried\"}} {}",
+            DLQ_RETRIED.load(Ordering::Relaxed)
         );
     }
 }

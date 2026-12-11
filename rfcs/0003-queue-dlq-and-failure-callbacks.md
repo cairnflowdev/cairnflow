@@ -1,6 +1,6 @@
 # RFC 0003: Opt-In Physical Dead-Letter Queues and Failure Callbacks for Durable Queues
 
-- **Status:** Draft
+- **Status:** Accepted
 - **Scope:** `cairn-store`, `cairn-engine`, `cairn-server`, `cairn-query`, SDKs (`typescript`, `python`, `go`), CLI (`cairn`), Console UI (`ui/`)
 - **Format impact:** None (`DATA_FORMAT = 10` remains frozen). Introduces one-way migration gate `queues/dlq` (step 14 of `MIGRATIONS`) gating `QueueRow` v2 and `OutboxEntry::QueueDlq` (v10).
 
@@ -152,3 +152,13 @@ When an invocation transitions from a non-terminal status to `InvocationStatus::
    - Loop prevention: `orders-dlq` configured with `deadLetterQueue: "orders"` stops after 1 hop.
    - Deleted DLQ target (`404`) drops the outbox entry gracefully without stalling the partition.
 4. **Control-plane gate sync:** Update `GATES` in downstream control planes when bumping to a binary with `knows >= 14`.
+
+---
+
+## 8. Deviations from the accepted version
+
+1. **`cairnflow-queue-on-failure` header wire encoding (§4):** Uses a compact length-prefixed encoding (`<svc_len>:<svc><hdl_len>:<hdl><key_len>:<key>`) rather than JSON inside entry-0 headers, avoiding escaping overhead and delimiter ambiguity.
+2. **Non-JSON / binary inputs in the DLQ envelope (§5.1):** Valid RFC 8259 JSON inputs (<= `MAX_DLQ_INPUT_BYTES`) are spliced under `"input"`; non-JSON or non-UTF-8 inputs (<= `MAX_DLQ_INPUT_BYTES`) are base64-encoded under `"inputBase64"` so the envelope is always strictly valid JSON. If the full envelope exceeds `MAX_DLQ_ENVELOPE_BYTES` (512 KiB) or the tenant's `max-payload` returns `413`, the envelope falls back to `"input": null, "inputTruncated": true`.
+3. **Permanent `OutboxEntry::QueueDlq` drop codes & metrics (§5.1):** In addition to `404` and `400`, permanent rejections `409` (e.g. DLQ currently deleting) and `413` (after one retry with `inputTruncated: true`) drop the outbox row with a warning log and increment `cairnflow_queue_dlq_total{outcome="dropped"}` (alongside `routed` and `retried`).
+4. **Validation error code & `GET /queues` omission (§5.3, §6):** `PUT /queues/{name}` rejects `deadLetterQueue == name` with standard `400 Bad Request` rather than a custom `invalid_dlq` code; `GET /queues` omits `deadLetterQueue` and `onFailure` when unset (matching `scope`, `limitKey`, and `lastError`), while `sys_queue` returns `NULL`.
+5. **CLI & SDK ergonomics (§6):** Engine, HTTP API, OpenAPI, and `sys_queue` land in this PR; CLI flags (`cairn queues put --dlq / --on-failure`), Console form fields, and SDK type fields follow once PR #49 (`queues` CLI/UI DX) merges so `PUT` replacement preserves both fields cleanly.

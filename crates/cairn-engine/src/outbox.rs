@@ -1105,4 +1105,31 @@ mod tests {
             Err(OutboxError::Truncated)
         );
     }
+
+    #[test]
+    fn queue_dlq_v10_roundtrips() {
+        for (tenant, scope, key) in [
+            (None, None, None),
+            (
+                Some("acme".into()),
+                Some("prod".into()),
+                Some("ord-1".into()),
+            ),
+        ] {
+            let entry = OutboxEntry::QueueDlq(Box::new(OutboundQueueDlq {
+                failed_invocation: A,
+                tenant,
+                scope,
+                source_queue: "orders".into(),
+                dlq_queue: "orders-dlq".into(),
+                key,
+                payload: Bytes::from_static(b"{\"queue\":\"orders\",\"inputTruncated\":false}"),
+            }));
+            let raw = entry.encode();
+            assert_eq!(raw[0], VERSION_QUEUE_DLQ);
+            assert_eq!(raw[1], KIND_QUEUE_DLQ);
+            assert_eq!(OutboxEntry::decode(raw).unwrap(), entry);
+            assert_eq!(entry.caller(), A);
+        }
+    }
 }

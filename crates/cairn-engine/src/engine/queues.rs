@@ -1274,7 +1274,7 @@ impl<S: RangeStore> Engine<S> {
         message: &str,
         now_ms: u64,
     ) -> Result<()> {
-        if !self.queues_dlq || code == 572 {
+        if !self.queues_dlq || code == super::types::CANCELLED {
             return Ok(());
         }
         let Some(policy) = queue_failure_policy_of(first) else {
