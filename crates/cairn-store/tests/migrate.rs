@@ -751,8 +751,8 @@ async fn gate_steps_are_skipped_by_the_cluster_runner() {
     assert_eq!((latest_data(TAIL), latest_data(MIDDLE)), (1, 3));
     assert_eq!(
         (migrate::VERSION, migrate::KNOWS),
-        (migrate::QUIET_LEASE - 1, migrate::QUEUES_TABLE),
-        "real ledger: eleven gate steps lease/quiet, calls/prefix, calls/placement, streams/table, schedules/table, auth/keys-v2, tenants/state, audit/table, tenants/purge, values/segmented, queues/table at the tail"
+        (migrate::QUIET_LEASE - 1, migrate::QUEUES_DLQ),
+        "real ledger: twelve gate steps lease/quiet, calls/prefix, calls/placement, streams/table, schedules/table, auth/keys-v2, tenants/state, audit/table, tenants/purge, values/segmented, queues/table, queues/dlq at the tail"
     );
 
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -1346,7 +1346,7 @@ async fn fresh_bucket_enables_queues_gate_and_min_binary_13() {
         .unwrap();
     let encoded = String::from_utf8(cv.encode()).unwrap();
     assert!(
-        cv.queues_on() && cv.min_binary >= 13 && encoded.contains("queues=on\n"),
-        "expected queues=on and min_binary >= 13 on fresh bucket, got:\n{encoded}"
+        cv.queues_on() && cv.queues_dlq_on() && cv.min_binary >= 14 && encoded.contains("queues=on\n") && encoded.contains("queues_dlq=on\n"),
+        "expected queues=on, queues_dlq=on and min_binary >= 14 on fresh bucket, got:\n{encoded}"
     );
 }

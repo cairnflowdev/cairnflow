@@ -15,8 +15,10 @@ use {
     sha2::{Digest, Sha256},
 };
 
-/// Current row format version for all four queue tables.
+/// Current row format version for all four queue tables (v1); `QueueRow` uses v2 only when
+/// `dead_letter_queue` or `on_failure` is set (RFC 0003, gated by `queues/dlq`).
 const ROW_VERSION: u8 = 1;
+const ROW_VERSION_V2: u8 = 2;
 
 /// Entry-0 header naming the queue that spawned an invocation.
 pub const HDR_QUEUE: &str = "cairnflow-queue";
@@ -27,6 +29,22 @@ pub const HDR_QUEUE_SEQ: &str = "cairnflow-queue-seq";
 /// Entry-0 header identifying the scoped queue epoch owning a `Table::QueueInFlight` row:
 /// `"<queue_id_hex>@<epoch:016x>"`.
 pub const HDR_QUEUE_ORIGIN: &str = "cairnflow-queue-origin";
+
+/// Entry-0 header naming the opt-in physical dead-letter queue for terminal failures (RFC 0003).
+pub const HDR_QUEUE_DLQ: &str = "cairnflow-queue-dlq";
+
+/// Entry-0 header carrying the JSON-encoded `FailureTarget` callback for terminal failures (RFC 0003).
+pub const HDR_QUEUE_ON_FAILURE: &str = "cairnflow-queue-on-failure";
+
+/// Loop-prevention header stamped on every DLQ envelope and `onFailure` invocation (RFC 0003).
+/// Any invocation carrying this header never triggers downstream DLQ or `onFailure` routing.
+pub const HDR_DLQ_ORIGIN: &str = "cairnflow-dlq-origin";
+
+/// Maximum original input size embedded verbatim inside a DLQ/onFailure JSON envelope (256 KiB).
+pub const MAX_DLQ_INPUT_BYTES: usize = 256 * 1024;
+
+/// Maximum total DLQ/onFailure JSON envelope size (512 KiB).
+pub const MAX_DLQ_ENVELOPE_BYTES: usize = 512 * 1024;
 
 /// Default request-level enqueue idempotency TTL (24 hours).
 pub const DEFAULT_IDEMP_TTL_MS: u64 = 24 * 60 * 60 * 1_000;
@@ -141,6 +159,169 @@ pub enum QueueRowError {
     Corrupt(&'static str),
 }
 
+/// Opt-in failure callback target invoked when a queue-spawned invocation fails terminally (RFC 0003).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FailureTarget {
+    pub service: String,
+    pub handler: String,
+    pub key: String,
+}
+
+/// Encodes a [`FailureTarget`] into an unambiguous length-prefixed UTF-8 header value:
+/// `"<service_len>:<service>:<handler_len>:<handler>:<key>"`.
+pub fn format_failure_target(ft: &FailureTarget) -> String {
+    format!(
+        "{}:{}:{}:{}:{}",
+        ft.service.len(),
+        ft.service,
+        ft.handler.len(),
+        ft.handler,
+        ft.key
+    )
+}
+
+/// Parses a [`FailureTarget`] previously encoded by [`format_failure_target`].
+pub fn parse_failure_target(s: &str) -> Option<FailureTarget> {
+    let (slen, rest) = s.split_once(':')?;
+    let slen: usize = slen.parse().ok()?;
+    if rest.len() <= slen || !rest.is_char_boundary(slen) {
+        return None;
+    }
+    let service = &rest[..slen];
+    let rest = rest[slen..].strip_prefix(':')?;
+    let (hlen, rest) = rest.split_once(':')?;
+    let hlen: usize = hlen.parse().ok()?;
+    if rest.len() <= hlen || !rest.is_char_boundary(hlen) {
+        return None;
+    }
+    let handler = &rest[..hlen];
+    let key = rest[hlen..].strip_prefix(':')?;
+    if service.is_empty() || handler.is_empty() {
+        return None;
+    }
+    Some(FailureTarget {
+        service: service.to_string(),
+        handler: handler.to_string(),
+        key: key.to_string(),
+    })
+}
+
+/// Escapes a Rust `&str` as a JSON string literal (including surrounding quotes) per RFC 8259.
+fn push_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0C}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// Minimal standard base64 encoder (RFC 4648) used only when embedding non-UTF8 / non-JSON
+/// raw bytes in a DLQ envelope without adding external crate dependencies to `cairn-engine`.
+fn encode_b64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Builds the structured JSON envelope delivered to a physical DLQ queue or `onFailure` handler
+/// (RFC 0003 §5.1). Never assembles segmented values (`inline_input: None` ⇒ `inputTruncated: true`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_dlq_envelope(
+    queue: &str,
+    scope: Option<&str>,
+    invocation_id: &InvocationId,
+    service: &str,
+    handler: &str,
+    key: &str,
+    seq: &str,
+    err_code: u32,
+    err_message: &str,
+    failed_at_ms: u64,
+    inline_input: Option<&[u8]>,
+) -> Bytes {
+    let mut out = String::with_capacity(256);
+    out.push_str("{\"queue\":");
+    push_json_str(&mut out, queue);
+    out.push_str(",\"scope\":");
+    match scope {
+        Some(s) => push_json_str(&mut out, s),
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"invocationId\":");
+    push_json_str(&mut out, &cairn_store::id_hex(invocation_id));
+    out.push_str(",\"target\":{\"service\":");
+    push_json_str(&mut out, service);
+    out.push_str(",\"handler\":");
+    push_json_str(&mut out, handler);
+    if !key.is_empty() {
+        out.push_str(",\"key\":");
+        push_json_str(&mut out, key);
+    }
+    out.push_str("},\"seq\":");
+    push_json_str(&mut out, seq);
+    out.push_str(&format!(",\"error\":{{\"code\":{err_code},\"message\":"));
+    push_json_str(&mut out, err_message);
+    out.push_str(&format!("}},\"failedAtMs\":{failed_at_ms}"));
+
+    match inline_input {
+        Some(raw) if raw.len() <= MAX_DLQ_INPUT_BYTES => {
+            if let Ok(text) = std::str::from_utf8(raw) {
+                let trimmed = text.trim();
+                let looks_json = matches!(
+                    trimmed.as_bytes().first(),
+                    Some(b'{' | b'[' | b'"' | b't' | b'f' | b'n' | b'-' | b'0'..=b'9')
+                );
+                if looks_json {
+                    out.push_str(",\"input\":");
+                    out.push_str(trimmed);
+                } else {
+                    out.push_str(",\"inputBase64\":");
+                    push_json_str(&mut out, &encode_b64(raw));
+                }
+            } else {
+                out.push_str(",\"inputBase64\":");
+                push_json_str(&mut out, &encode_b64(raw));
+            }
+            out.push_str(",\"inputTruncated\":false}");
+        }
+        _ => {
+            out.push_str(",\"input\":null,\"inputTruncated\":true}");
+        }
+    }
+    Bytes::from(out)
+}
+
 /// Queue definition row stored in `Table::Queues` (`0x1F`, Hot, no due prefix).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueueRow {
@@ -172,6 +353,10 @@ pub struct QueueRow {
     pub hash: [u8; 16],
     pub created_ms: u64,
     pub updated_ms: u64,
+    /// Opt-in physical dead-letter queue in the same tenant (and scope, if scoped) — RFC 0003.
+    pub dead_letter_queue: Option<String>,
+    /// Opt-in failure callback handler fired on terminal failure — RFC 0003.
+    pub on_failure: Option<FailureTarget>,
 }
 
 impl QueueRow {
@@ -190,6 +375,19 @@ impl QueueRow {
         b.put_u32(self.max_in_flight);
         b.put_u64(self.max_backlog_bytes);
         b.put_u8(u8::from(self.paused));
+        if self.dead_letter_queue.is_some() || self.on_failure.is_some() {
+            b.put_slice(b"\x00dlq/2");
+            put_opt_str(&mut b, self.dead_letter_queue.as_deref());
+            match &self.on_failure {
+                Some(ft) => {
+                    b.put_u8(1);
+                    put_str(&mut b, &ft.service);
+                    put_str(&mut b, &ft.handler);
+                    put_str(&mut b, &ft.key);
+                }
+                None => b.put_u8(0),
+            }
+        }
         let mut h = Sha256::new();
         h.update(b"cairnflow-queue-def/1");
         h.update(&b);
@@ -207,8 +405,9 @@ impl QueueRow {
     }
 
     pub fn encode(&self) -> Vec<u8> {
+        let v2 = self.dead_letter_queue.is_some() || self.on_failure.is_some();
         let mut b = BytesMut::with_capacity(192);
-        b.put_u8(ROW_VERSION);
+        b.put_u8(if v2 { ROW_VERSION_V2 } else { ROW_VERSION });
         put_str(&mut b, &self.name);
         put_opt_str(&mut b, self.tenant.as_deref());
         put_opt_str(&mut b, self.scope.as_deref());
@@ -230,11 +429,26 @@ impl QueueRow {
         b.put_slice(&self.hash);
         b.put_u64(self.created_ms);
         b.put_u64(self.updated_ms);
+        if v2 {
+            put_opt_str(&mut b, self.dead_letter_queue.as_deref());
+            match &self.on_failure {
+                Some(ft) => {
+                    b.put_u8(1);
+                    put_str(&mut b, &ft.service);
+                    put_str(&mut b, &ft.handler);
+                    put_str(&mut b, &ft.key);
+                }
+                None => b.put_u8(0),
+            }
+        }
         b.to_vec()
     }
 
     pub fn decode(mut b: &[u8]) -> Result<Self, QueueRowError> {
-        check_version(&mut b)?;
+        let ver = get_u8(&mut b)?;
+        if ver != ROW_VERSION && ver != ROW_VERSION_V2 {
+            return Err(QueueRowError::UnknownVersion(ver));
+        }
         let name = get_str(&mut b)?;
         let tenant = get_opt_str(&mut b)?;
         let scope = get_opt_str(&mut b)?;
@@ -263,6 +477,21 @@ impl QueueRow {
         let hash = get_fixed::<16>(&mut b)?;
         let created_ms = get_u64(&mut b)?;
         let updated_ms = get_u64(&mut b)?;
+        let (dead_letter_queue, on_failure) = if ver == ROW_VERSION_V2 {
+            let dlq = get_opt_str(&mut b)?;
+            let on_f = match get_u8(&mut b)? {
+                0 => None,
+                1 => Some(FailureTarget {
+                    service: get_str(&mut b)?,
+                    handler: get_str(&mut b)?,
+                    key: get_str(&mut b)?,
+                }),
+                _ => return Err(QueueRowError::Corrupt("bad on_failure tag")),
+            };
+            (dlq, on_f)
+        } else {
+            (None, None)
+        };
         check_eof(b)?;
         Ok(Self {
             name,
@@ -286,6 +515,8 @@ impl QueueRow {
             hash,
             created_ms,
             updated_ms,
+            dead_letter_queue,
+            on_failure,
         })
     }
 }
@@ -647,17 +878,33 @@ mod tests {
             hash: [0u8; 16],
             created_ms: 1000,
             updated_ms: 2000,
+            dead_letter_queue: None,
+            on_failure: None,
         };
         row.hash = row.config_hash();
         let enc = row.encode();
+        assert_eq!(enc[0], ROW_VERSION);
         assert_eq!(QueueRow::decode(&enc), Ok(row.clone()));
 
         let mut bad_ver = enc.clone();
-        bad_ver[0] = 2;
+        bad_ver[0] = 3;
         assert_eq!(
             QueueRow::decode(&bad_ver),
-            Err(QueueRowError::UnknownVersion(2))
+            Err(QueueRowError::UnknownVersion(3))
         );
+
+        let mut row_v2 = row.clone();
+        row_v2.dead_letter_queue = Some("enrich-dlq".into());
+        row_v2.on_failure = Some(FailureTarget {
+            service: "Alerts".into(),
+            handler: "onFailed".into(),
+            key: "ops".into(),
+        });
+        row_v2.hash = row_v2.config_hash();
+        assert_ne!(row_v2.hash, row.hash);
+        let enc_v2 = row_v2.encode();
+        assert_eq!(enc_v2[0], ROW_VERSION_V2);
+        assert_eq!(QueueRow::decode(&enc_v2), Ok(row_v2));
 
         let mut trailing = enc.clone();
         trailing.push(0);

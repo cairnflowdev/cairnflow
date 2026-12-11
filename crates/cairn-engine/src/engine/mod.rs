@@ -191,6 +191,9 @@ pub struct Engine<S: RangeStore = cairn_store::SlateDb> {
     /// The `queues/table` gate as it was at range open — see `queues.rs`.
     /// Off ⇒ queue mutations are refused and the feeder loop stays idle.
     queues: bool,
+    /// The `queues/dlq` gate as it was at range open (RFC 0003).
+    /// Off ⇒ `deadLetterQueue`/`onFailure` queue fields are refused and no `QueueDlq` outbox row is written.
+    queues_dlq: bool,
     /// The segments the shell just PUT for the frame currently going through
     /// [`Self::step_sealed`] — `(sha, gen)`; empty outside that.
     sealed_fresh: Vec<([u8; 32], u64)>,
@@ -317,6 +320,7 @@ impl<S: RangeStore> Engine<S> {
             audit: false,
             values: false,
             queues: false,
+            queues_dlq: false,
             sealed_fresh: Vec::new(),
             sealed_old_bytes: 0,
             value_store: None,
@@ -569,6 +573,18 @@ impl<S: RangeStore> Engine<S> {
     /// The `queues/table` gate this engine was opened with.
     pub fn queues(&self) -> bool {
         self.queues
+    }
+
+    /// The cluster's `queues/dlq` gate as it was at range open
+    /// ([`cairn_store::migrate::ClusterVersion::queues_dlq_on`]). Off by default.
+    pub fn with_queues_dlq(mut self, on: bool) -> Self {
+        self.queues_dlq = on;
+        self
+    }
+
+    /// The `queues/dlq` gate this engine was opened with (RFC 0003).
+    pub fn queues_dlq(&self) -> bool {
+        self.queues_dlq
     }
 
     /// The `queues/` chunk store for this range (shared with the shell for `&Released` I/O).

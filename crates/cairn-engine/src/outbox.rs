@@ -66,8 +66,13 @@ const VERSION_VALUES: u8 = 8;
 /// Only written once the `queues/table` gate is on.
 const VERSION_QUEUE: u8 = 9;
 
+/// v10: a durable dead-letter queue enqueue (`OutboxEntry::QueueDlq`, `KIND_QUEUE_DLQ = 8`),
+/// written at its own version so a binary that knows up to v9 rejects it (`UnknownVersion(10)`).
+/// Only written once the `queues/dlq` gate is on (RFC 0003).
+const VERSION_QUEUE_DLQ: u8 = 10;
+
 /// The highest version that **can be read**.
-const VERSION_MAX: u8 = VERSION_QUEUE;
+const VERSION_MAX: u8 = VERSION_QUEUE_DLQ;
 
 /// The oldest version that can still **be read**.
 ///
@@ -95,6 +100,8 @@ const KIND_CANCEL: u8 = 5;
 const KIND_FIRE: u8 = 6;
 /// A cross-range fire of a durable ingestion queue — see [`OutboundQueueFire`].
 const KIND_QUEUE_FIRE: u8 = 7;
+/// A durable dead-letter queue enqueue after terminal invocation failure — see [`OutboundQueueDlq`].
+const KIND_QUEUE_DLQ: u8 = 8;
 
 /// The target of a call, and where to return the result.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -248,6 +255,24 @@ pub struct OutboundQueueFire {
     pub user_headers: Vec<(String, String)>,
 }
 
+/// A durable dead-letter queue enqueue emitted atomically when a queue-spawned invocation
+/// reaches terminal `InvocationStatus::Failed` (RFC 0003, gated by `queues/dlq`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutboundQueueDlq {
+    /// Failed invocation id — used as deterministic idempotency key `dlq/<id>`.
+    pub failed_invocation: InvocationId,
+    pub tenant: Option<String>,
+    pub scope: Option<String>,
+    /// Original queue that spawned the failed invocation (`cairnflow-dlq-origin`).
+    pub source_queue: String,
+    /// Target physical DLQ queue name in the same tenant (and scope, if scoped).
+    pub dlq_queue: String,
+    /// Optional target key preserved from the failed invocation.
+    pub key: Option<String>,
+    /// Structured JSON failure envelope bytes.
+    pub payload: Bytes,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OutboxEntry {
     Call(OutboundCall),
@@ -262,6 +287,8 @@ pub enum OutboxEntry {
     Fire(OutboundFire),
     /// A cross-range fire of a durable ingestion queue.
     QueueFire(Box<OutboundQueueFire>),
+    /// A durable dead-letter queue enqueue (RFC 0003).
+    QueueDlq(Box<OutboundQueueDlq>),
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -392,6 +419,7 @@ impl OutboxEntry {
             }) => VERSION,
             Self::Fire(_) => VERSION_FIRE,
             Self::QueueFire(_) => VERSION_QUEUE,
+            Self::QueueDlq(_) => VERSION_QUEUE_DLQ,
             Self::Reply(OutboundReply {
                 result: ReplyResult::Segmented(_),
                 ..
@@ -495,6 +523,16 @@ impl OutboxEntry {
                     put_str(&mut b, v);
                 }
             }
+            Self::QueueDlq(d) => {
+                b.put_u8(KIND_QUEUE_DLQ);
+                b.put_slice(&d.failed_invocation);
+                put_opt_str(&mut b, d.tenant.as_deref());
+                put_opt_str(&mut b, d.scope.as_deref());
+                put_str(&mut b, &d.source_queue);
+                put_str(&mut b, &d.dlq_queue);
+                put_opt_str(&mut b, d.key.as_deref());
+                put_bytes(&mut b, &d.payload);
+            }
         }
         b.freeze()
     }
@@ -562,6 +600,24 @@ impl OutboxEntry {
                     limit_key,
                     idempotency_key,
                     user_headers,
+                })))
+            }
+            KIND_QUEUE_DLQ if version >= VERSION_QUEUE_DLQ => {
+                let failed_invocation = get_id(&mut b)?;
+                let tenant = get_opt_str(&mut b)?;
+                let scope = get_opt_str(&mut b)?;
+                let source_queue = get_str(&mut b)?;
+                let dlq_queue = get_str(&mut b)?;
+                let key = get_opt_str(&mut b)?;
+                let payload = get_bytes(&mut b)?;
+                Ok(Self::QueueDlq(Box::new(OutboundQueueDlq {
+                    failed_invocation,
+                    tenant,
+                    scope,
+                    source_queue,
+                    dlq_queue,
+                    key,
+                    payload,
                 })))
             }
             KIND_CALL => {
@@ -679,6 +735,7 @@ impl OutboxEntry {
             Self::Cancel(c) => c.caller,
             Self::Fire(f) => f.schedule,
             Self::QueueFire(q) => q.queue,
+            Self::QueueDlq(d) => d.failed_invocation,
         }
     }
 }

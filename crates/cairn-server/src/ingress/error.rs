@@ -94,6 +94,8 @@ pub(super) enum Code {
     SchedulesDisabled,
     /// `409`: the `queues/table` gate is not enabled (RFC 0001).
     QueuesDisabled,
+    /// `409`: the `queues/dlq` gate is not enabled (RFC 0003).
+    QueuesDlqDisabled,
     /// `409`: the queue is currently being deleted.
     QueueDeleting,
     /// `409`: the tenant has reached `max-queues=`.
@@ -159,6 +161,7 @@ impl Code {
             Code::TooManyOpenStreams => "too_many_open_streams",
             Code::SchedulesDisabled => crate::schedules::SCHEDULES_DISABLED,
             Code::QueuesDisabled => crate::queues::QUEUES_DISABLED,
+            Code::QueuesDlqDisabled => crate::queues::QUEUES_DLQ_DISABLED,
             Code::QueueDeleting => crate::queues::QUEUE_DELETING,
             Code::QueuesLimit => "queues_limit",
             Code::QueueBytesLimit => "queue_bytes_limit",

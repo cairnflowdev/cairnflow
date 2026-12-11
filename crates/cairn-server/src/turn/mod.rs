@@ -161,6 +161,8 @@ pub struct Ctx<'a> {
     pub audit: Option<&'a crate::audit::AuditNote>,
     /// Incremental replay hints of the range's term (wire v5).
     pub replay: &'a ReplayHints,
+    /// Node-wide in-process queue ingress for `OutboxEntry::QueueDlq` (RFC 0003).
+    pub queue_ingress: Option<&'a crate::ingress::QueueIngress>,
 }
 
 /// Waits for the SDK: releases the engine, with a cap.

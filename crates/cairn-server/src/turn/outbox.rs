@@ -25,7 +25,7 @@ pub(super) fn local_lock_target(entry: &OutboxEntry, engine: &Engine) -> Option<
         OutboxEntry::Reply(r) => local(&r.caller).then_some(r.caller),
         OutboxEntry::Cancel(c) => local(&c.target).then_some(c.target),
         // A schedule or durable queue firing writes into no invocation on this range.
-        OutboxEntry::Fire(_) | OutboxEntry::QueueFire(_) => None,
+        OutboxEntry::Fire(_) | OutboxEntry::QueueFire(_) | OutboxEntry::QueueDlq(_) => None,
     }
 }
 
@@ -37,7 +37,10 @@ pub(super) fn remote_destination(
     engine: &Engine,
 ) -> Option<cairn_store::PartitionId> {
     let target = match entry {
-        OutboxEntry::Call(_) | OutboxEntry::Fire(_) | OutboxEntry::QueueFire(_) => return None,
+        OutboxEntry::Call(_)
+        | OutboxEntry::Fire(_)
+        | OutboxEntry::QueueFire(_)
+        | OutboxEntry::QueueDlq(_) => return None,
         OutboxEntry::Attach(w) | OutboxEntry::PeekOutput(w) => &w.target,
         OutboxEntry::Reply(r) => &r.caller,
         OutboxEntry::Cancel(c) => &c.target,
@@ -1036,6 +1039,9 @@ async fn outbox_row<'c>(
     if let OutboxEntry::QueueFire(q) = entry {
         return outbox_queue_fire(engine, ctx, down, row, *q).await;
     }
+    if let OutboxEntry::QueueDlq(dlq) = entry {
+        return outbox_queue_dlq(engine, ctx, row, *dlq).await;
+    }
     let remote = remote_destination(&entry, engine);
     let lock_target = local_lock_target(&entry, engine);
     let mut view = lc::drain::RowView {
@@ -1045,8 +1051,8 @@ async fn outbox_row<'c>(
             OutboxEntry::PeekOutput(_) => lc::drain::RowKind::Peek,
             OutboxEntry::Reply(_) => lc::drain::RowKind::Reply,
             OutboxEntry::Cancel(_) => lc::drain::RowKind::Cancel,
-            OutboxEntry::Fire(_) | OutboxEntry::QueueFire(_) => {
-                unreachable!("Fire and QueueFire rows branch off above")
+            OutboxEntry::Fire(_) | OutboxEntry::QueueFire(_) | OutboxEntry::QueueDlq(_) => {
+                unreachable!("Fire, QueueFire, and QueueDlq rows branch off above")
             }
         },
         remote: remote.is_some(),
@@ -1076,7 +1082,9 @@ async fn outbox_row<'c>(
         let msg = match entry {
             OutboxEntry::Call(_) => unreachable!("Call rows go through decide_call"),
             OutboxEntry::Fire(_) => unreachable!("Fire rows branch off above"),
-            OutboxEntry::QueueFire(_) => unreachable!("QueueFire rows branch off above"),
+            OutboxEntry::QueueFire(_) | OutboxEntry::QueueDlq(_) => {
+                unreachable!("QueueFire and QueueDlq rows branch off above")
+            }
             // Waiting on / watching the result of another invocation on another
             // partition: forward the message, and only forget the outbox row once
             // the other side confirms it is durable. The message carries the
@@ -1115,7 +1123,9 @@ async fn outbox_row<'c>(
     }
     match entry {
         OutboxEntry::Fire(_) => unreachable!("Fire rows branch off above"),
-        OutboxEntry::QueueFire(_) => unreachable!("QueueFire rows branch off above"),
+        OutboxEntry::QueueFire(_) | OutboxEntry::QueueDlq(_) => {
+            unreachable!("QueueFire and QueueDlq rows branch off above")
+        }
         OutboxEntry::Call(c) => outbox_call(engine, ctx, down, held, row, c, lock).await,
         // A target on the same partition is resolved locally.
         OutboxEntry::Attach(w) => {
@@ -1299,6 +1309,75 @@ async fn outbox_fire<'c>(
         A::Shed | A::NotYet => Ok(Gathered::Left),
         A::Answered(_) | A::Rejected(_) | A::Refused(_) | A::Admitted => {
             unreachable!("a Call source never gets an ingress/restart reply")
+        }
+    }
+}
+
+/// Dispatches an `OutboxEntry::QueueDlq` (RFC 0003): enqueues the structured failure envelope
+/// into the configured physical DLQ queue via `ctx.queue_ingress` (outside the engine lock, D16).
+async fn outbox_queue_dlq(
+    engine: &mut Lease,
+    ctx: &Ctx<'_>,
+    row: OutboxRef,
+    dlq: cairn_engine::OutboundQueueDlq,
+) -> Result<Gathered> {
+    let Some(ingress) = ctx.queue_ingress else {
+        return Ok(Gathered::Left);
+    };
+    let Some(tenant) = tenant_of_wire(dlq.tenant.as_deref(), &dlq.failed_invocation) else {
+        engine.drop_outbox(row).await?;
+        return Ok(Gathered::Handled);
+    };
+    let scope = parse_ident(
+        dlq.scope.as_deref(),
+        "scope",
+        &dlq.failed_invocation,
+        Scope::new,
+    );
+    let source_queue = dlq.source_queue.clone();
+    let dlq_queue = dlq.dlq_queue.clone();
+    let inv_hex = hex(&dlq.failed_invocation);
+    let res = engine
+        .released(async |_| {
+            ingress
+                .enqueue_dlq(
+                    tenant,
+                    scope,
+                    dlq_queue.clone(),
+                    source_queue.clone(),
+                    dlq.key,
+                    dlq.payload,
+                    format!("dlq/{inv_hex}"),
+                )
+                .await
+        })
+        .await;
+    match res {
+        Ok(_) => {
+            engine.drop_outbox(row).await?;
+            Ok(Gathered::Handled)
+        }
+        Err(e) if matches!(e.status.as_u16(), 400 | 404 | 409 | 413) => {
+            tracing::warn!(
+                invocation = %inv_hex,
+                source_queue = %source_queue,
+                dlq_queue = %dlq_queue,
+                status = e.status.as_u16(),
+                error = %e.message,
+                "dropping QueueDlq outbox row after permanent enqueue rejection"
+            );
+            engine.drop_outbox(row).await?;
+            Ok(Gathered::Handled)
+        }
+        Err(e) => {
+            tracing::debug!(
+                invocation = %inv_hex,
+                dlq_queue = %dlq_queue,
+                status = e.status.as_u16(),
+                error = %e.message,
+                "deferring QueueDlq outbox row for retry"
+            );
+            Ok(Gathered::Left)
         }
     }
 }

@@ -23,6 +23,8 @@ use {
 
 /// `code` of the `409` when the `queues/table` gate is not enabled yet.
 pub const QUEUES_DISABLED: &str = "queues_disabled";
+/// `code` of the `409` when the `queues/dlq` gate is not enabled yet (RFC 0003).
+pub const QUEUES_DLQ_DISABLED: &str = "queues_dlq_disabled";
 /// `code` of the `409` when mutating or enqueueing into a queue currently being deleted.
 pub const QUEUE_DELETING: &str = "queue_deleting";
 
@@ -44,6 +46,8 @@ pub struct PutQueue {
     pub max_in_flight: u32,
     pub max_backlog_bytes: u64,
     pub paused: Option<bool>,
+    pub dead_letter_queue: Option<String>,
+    pub on_failure: Option<cairn_engine::queue::FailureTarget>,
 }
 
 /// A durable ingestion queue command dispatched to the owning range actor.
@@ -308,12 +312,19 @@ async fn run_op(
                 max_in_flight: p.max_in_flight,
                 max_backlog_bytes: p.max_backlog_bytes,
                 paused: p.paused,
+                dead_letter_queue: p.dead_letter_queue,
+                on_failure: p.on_failure,
             };
             match engine.queue_upsert(id, spec, now).await? {
                 QueueUpsertOutcome::Disabled => Ok(refused(
                     409,
                     Some(QUEUES_DISABLED),
                     "gate queues/table is not enabled — `cairn-ctl cluster enable-queues`",
+                )),
+                QueueUpsertOutcome::DlqDisabled => Ok(refused(
+                    409,
+                    Some(QUEUES_DLQ_DISABLED),
+                    "gate queues/dlq is not enabled — `cairn-ctl cluster enable-queues-dlq`",
                 )),
                 QueueUpsertOutcome::Deleting => Ok(refused(
                     409,

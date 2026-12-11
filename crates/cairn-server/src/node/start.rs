@@ -437,7 +437,10 @@ pub async fn start(cfg: NodeConfig) -> Result<RunningNode, Error> {
         transport: transport.clone(),
         rules: rules.clone(),
         tick_interval,
-        limits,
+        limits: {
+            let l = limits.clone();
+            l
+        },
         retention,
         archive: archive.clone(),
         archive_artifacts,
@@ -756,6 +759,9 @@ pub async fn start(cfg: NodeConfig) -> Result<RunningNode, Error> {
         .pipe_workers(query_worker),
     ));
     let (ext_shutdown_tx, ext_shutdown_rx) = tokio::sync::watch::channel(false);
+    let _ = limits
+        .queue_ingress
+        .set(crate::ingress::QueueIngress::new(state.clone()));
     let mut state = state;
     let ext_ctx = if extensions.is_empty() {
         None

@@ -446,12 +446,15 @@ impl<S: RangeStore> Engine<S> {
         // copy's ids under either rule; copying the mark keeps the rule from
         // depending on that.
         msg.headers.retain(|h| h.key != HDR_RESTARTED_FROM);
-        // When restarting an already-terminal invocation, drop `cairnflow-queue-origin` so
-        // the rerun is not tracked against the queue's `max_in_flight` (and pays zero
-        // point-GETs on finish).
+        // When restarting an already-terminal invocation, drop `cairnflow-queue-origin` and
+        // failure-routing headers so manual replays are neither tracked against `max_in_flight`
+        // nor double-routed to DLQ/`onFailure`.
         if status.is_terminal() {
-            msg.headers
-                .retain(|h| h.key != crate::queue::HDR_QUEUE_ORIGIN);
+            msg.headers.retain(|h| {
+                h.key != crate::queue::HDR_QUEUE_ORIGIN
+                    && h.key != crate::queue::HDR_QUEUE_DLQ
+                    && h.key != crate::queue::HDR_QUEUE_ON_FAILURE
+            });
         }
         msg.headers.push(pb::Header {
             key: HDR_RESTARTED_FROM.to_string(),
@@ -736,6 +739,21 @@ impl<S: RangeStore> Engine<S> {
                 .await?
             {
                 wake_queue = true;
+            }
+        }
+        if let Some(first_entry) = &first {
+            if let Some(target) = target_of(first_entry) {
+                let now_ms = self.clock.wall_ms();
+                self.stage_queue_failure_routes(
+                    &mut muts,
+                    id,
+                    &target,
+                    first_entry,
+                    code,
+                    message,
+                    now_ms,
+                )
+                .await?;
             }
         }
         if let Some(r) = reply_to {

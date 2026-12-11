@@ -261,6 +261,7 @@ pub(super) async fn leadership_loop(
             recover_chunk: limits.recover_chunk,
             hint: Rc::clone(&hint),
             audit: None,
+            queue_ingress: std::sync::Arc::clone(&limits.queue_ingress),
         };
         if let Some(src) = tenant_src {
             shared.scheduler.attach_tenants(src, limits.suspended_retry);

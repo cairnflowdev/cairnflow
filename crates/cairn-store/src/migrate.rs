@@ -253,6 +253,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: QUEUES_TABLE_NAME,
         run: Run::Gate,
     },
+    Migration {
+        to: QUEUES_DLQ,
+        name: QUEUES_DLQ_NAME,
+        run: Run::Gate,
+    },
 ];
 
 /// The gate step of quiet renewal: `knows ≥` this number ⇔ the binary knows `mode=solo`
@@ -427,6 +432,16 @@ pub const QUEUES_TABLE: u32 = 13;
 /// The name of step [`QUEUES_TABLE`] in the registry.
 pub const QUEUES_TABLE_NAME: &str = "queues/table";
 
+/// The gate step of opt-in physical dead-letter queues and failure callbacks (RFC 0003):
+/// `knows ≥` this number ⇔ the binary reads `QueueRow` v2 (`dead_letter_queue`, `on_failure`)
+/// and `OutboxEntry::QueueDlq` (v10) and understands the `queues_dlq=` line of `cluster-version`.
+///
+/// The gate is on ⇔ [`ClusterVersion::queues_dlq_on`].
+pub const QUEUES_DLQ: u32 = 14;
+
+/// The name of step [`QUEUES_DLQ`] in the registry.
+pub const QUEUES_DLQ_NAME: &str = "queues/dlq";
+
 /// Step 1: the rule book to `/2` — see [`crate::RuleStore::rewrite_as_v2`].
 /// Idempotent: no rule book, or already at `/2`, writes nothing.
 fn rules_v2(_: u32, ctx: ClusterCtx) -> BoxFuture<'static, Result<()>> {
@@ -577,6 +592,8 @@ pub struct ClusterVersion {
     pub values: bool,
     /// The `queues=on` line (step [`QUEUES_TABLE`]). Read it through [`Self::queues_on`].
     pub queues: bool,
+    /// The `queues_dlq=on` line (step [`QUEUES_DLQ`]). Read it through [`Self::queues_dlq_on`].
+    pub queues_dlq: bool,
     /// Unknown lines (added by a newer binary) — written back verbatim, like
     /// `cluster.conf`.
     pub extra: Vec<String>,
@@ -620,6 +637,9 @@ impl ClusterVersion {
         }
         if self.queues {
             out.push_str("queues=on\n");
+        }
+        if self.queues_dlq {
+            out.push_str("queues_dlq=on\n");
         }
         for l in &self.extra {
             out.push_str(l);
@@ -732,6 +752,13 @@ impl ClusterVersion {
                         _ => return Err(bad(format!("bad queues: {v:?}"))),
                     }
                 }
+                Some(("queues_dlq", v)) => {
+                    out.queues_dlq = match v {
+                        "on" => true,
+                        "off" => false,
+                        _ => return Err(bad(format!("bad queues_dlq: {v:?}"))),
+                    }
+                }
                 _ => out.extra.push(line.to_string()),
             }
         }
@@ -815,6 +842,13 @@ impl ClusterVersion {
     /// neither drain queues nor decrement `Table::QueueInFlight` nor sweep `queues/` chunks.
     pub fn queues_on(&self) -> bool {
         self.queues && self.min_binary >= QUEUES_TABLE
+    }
+
+    /// The `queues/dlq` gate is on: the `queues_dlq=on` line **and** `min_binary` already
+    /// blocks every binary that does not know step [`QUEUES_DLQ`] — such a binary cannot
+    /// decode `QueueRow` v2 or `OutboxEntry::QueueDlq` (v10).
+    pub fn queues_dlq_on(&self) -> bool {
+        self.queues_dlq && self.min_binary >= QUEUES_DLQ
     }
 }
 
@@ -1182,6 +1216,10 @@ pub async fn run_cluster_with(
             if knows_gate(migrations, QUEUES_TABLE, QUEUES_TABLE_NAME) {
                 locked.queues = true;
                 locked.min_binary = locked.min_binary.max(QUEUES_TABLE);
+            }
+            if knows_gate(migrations, QUEUES_DLQ, QUEUES_DLQ_NAME) {
+                locked.queues_dlq = true;
+                locked.min_binary = locked.min_binary.max(QUEUES_DLQ);
             }
         }
         if write_cluster_version(store, prefix, &locked, tag)

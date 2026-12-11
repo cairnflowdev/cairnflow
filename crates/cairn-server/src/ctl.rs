@@ -613,6 +613,11 @@ pub struct ClusterStatus {
     pub queues: bool,
     /// That gate's step — [`migrate::QUEUES_TABLE`].
     pub queues_knows: u32,
+    /// The durable queue DLQ and failure callbacks gate (`queues_dlq=on` and a sufficient
+    /// `min_binary` — [`migrate::ClusterVersion::queues_dlq_on`]).
+    pub queues_dlq: bool,
+    /// That gate's step — [`migrate::QUEUES_DLQ`].
+    pub queues_dlq_knows: u32,
     pub sessions: Vec<SessionView>,
 }
 
@@ -2039,6 +2044,8 @@ impl Ctl {
             values_knows: migrate::VALUES,
             queues: cv.queues_on(),
             queues_knows: migrate::QUEUES_TABLE,
+            queues_dlq: cv.queues_dlq_on(),
+            queues_dlq_knows: migrate::QUEUES_DLQ,
             sessions: self.sessions(now).await?,
         })
     }
@@ -2778,6 +2785,21 @@ impl Ctl {
         .await
     }
 
+    /// `cluster enable-queues-dlq`: turns on the `queues/dlq` gate (step 14, RFC 0003).
+    pub async fn enable_queues_dlq(&self, opts: &RepairOptions) -> CtlResult<RepairReport> {
+        self.enable_gate(
+            opts,
+            &OneWayGate {
+                k: migrate::QUEUES_DLQ,
+                what: "durable queues DLQ gate",
+                failpoint: "ctl::enable_queues_dlq::raised",
+                on: migrate::ClusterVersion::queues_dlq_on,
+                set: |cv| cv.queues_dlq = true,
+            },
+        )
+        .await
+    }
+
     /// `cluster enable-tenant-purge`: turns on the `tenants/purge` gate — refused while
     /// there is a session of a binary not knowing step 11 (that binary reads `deleting` as
     /// `suspended`: it does not block reads and does not delete rows), CAS
@@ -3188,7 +3210,9 @@ impl Ctl {
         // One-way gates: v6 outbox rows, callers carrying the `cairnflow-call-placement`
         // marker, `Streams` rows or schedules may already be in the Db, the key registry
         // may already be `/2` — a binary not knowing that step must not start again.
-        let floor = if cv.queues {
+        let floor = if cv.queues_dlq {
+            migrate::QUEUES_DLQ
+        } else if cv.queues {
             migrate::QUEUES_TABLE
         } else if cv.values {
             migrate::VALUES

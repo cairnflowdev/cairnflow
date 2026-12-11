@@ -1498,3 +1498,134 @@ async fn queue_sweep_skips_head_during_trash_retention_window() -> Result<()> {
     node.shutdown().await;
     r
 }
+
+/// RFC 0003 end-to-end: opt-in `deadLetterQueue` + `onFailure` callback on terminal failure,
+/// plus single-hop loop prevention even when the DLQ queue points back at the source queue.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn physical_dlq_and_on_failure_route_terminal_failures_without_looping() -> Result<()> {
+    let sdk = FakeSdk::builder()
+        .service(
+            "Orders",
+            "process",
+            vec![Step::FailTerminal(422, "card declined".into())],
+        )
+        .service(
+            "DlqSink",
+            "handle",
+            vec![Step::FailTerminal(500, "dlq handler also failed".into())],
+        )
+        .service("Alerts", "onFailed", vec![Step::output("alerted")])
+        .spawn()
+        .await?;
+
+    let bucket = common::bucket();
+    let node = common::start_led(single_cfg(&bucket)).await?;
+    let url = node.url();
+    let http = Client::new();
+
+    let r = common::within(
+        DEADLINE,
+        "physical DLQ + onFailure routing and loop prevention",
+        async {
+            common::register(&url, &sdk.url).await?;
+
+            // Self-referencing deadLetterQueue is rejected with 400.
+            let (st, _) = call_json(http.put(format!("{url}/queues/selfq")).json(&json!({
+                "target": { "service": "Orders", "handler": "process" },
+                "deadLetterQueue": "selfq",
+            })))
+            .await?;
+            ensure!(
+                st == StatusCode::BAD_REQUEST,
+                "self DLQ must be 400, got {st}"
+            );
+
+            // Create `orders-dlq` with an intentional cycle back to `orders` to prove loop prevention.
+            let (st, _) = call_json(http.put(format!("{url}/queues/orders-dlq")).json(&json!({
+                "target": { "service": "DlqSink", "handler": "handle" },
+                "deadLetterQueue": "orders",
+            })))
+            .await?;
+            ensure!(st == StatusCode::OK, "create orders-dlq: {st}");
+
+            // Create `orders` with both `deadLetterQueue` and `onFailure`.
+            let (st, q) = call_json(http.put(format!("{url}/queues/orders")).json(&json!({
+                "target": { "service": "Orders", "handler": "process" },
+                "deadLetterQueue": "orders-dlq",
+                "onFailure": { "service": "Alerts", "handler": "onFailed" },
+            })))
+            .await?;
+            ensure!(st == StatusCode::OK, "create orders: {st}");
+            ensure!(q["deadLetterQueue"] == "orders-dlq");
+            ensure!(q["onFailure"]["service"] == "Alerts");
+            ensure!(q["onFailure"]["handler"] == "onFailed");
+
+            // Enqueue 1 order into `orders`.
+            let (st, _) = call_json(
+                http.post(format!("{url}/queues/orders/messages"))
+                    .json(&json!({ "messages": [{ "body": { "orderId": "ord-42" } }] })),
+            )
+            .await?;
+            ensure!(st == StatusCode::OK);
+
+            // Wait until `orders-dlq` drained the routed failure AND `Alerts/onFailed` ran.
+            wait_until(
+                "DLQ and onFailure callback both delivered",
+                Duration::from_secs(15),
+                || async {
+                    let (_, dlq) = call_json(http.get(format!("{url}/queues/orders-dlq"))).await?;
+                    let alerts = sdk.starts_count_of("Alerts", "onFailed");
+                    let dlq_hits = sdk.starts_count_of("DlqSink", "handle");
+                    Ok(dlq["tailSeq"] == 1
+                        && dlq["cursorSeq"] == 1
+                        && dlq_hits == 1
+                        && alerts == 1)
+                },
+            )
+            .await?;
+
+            // Give the drainer a beat to prove `orders-dlq`'s failure did NOT loop back into `orders`.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let (_, orders_after) = call_json(http.get(format!("{url}/queues/orders"))).await?;
+            ensure!(
+                orders_after["tailSeq"] == 1,
+                "loop prevention violated: orders.tailSeq grew to {}",
+                orders_after["tailSeq"]
+            );
+            ensure!(
+                sdk.starts_count_of("Orders", "process") == 1,
+                "Orders.process must have been called once, got {}",
+                sdk.starts_count_of("Orders", "process")
+            );
+
+            // Inspect the durable entry-0 payload & `cairnflow-dlq-origin` header for both
+            // `DlqSink/handle` and `Alerts/onFailed`.
+            for (svc, hdl) in [("DlqSink", "handle"), ("Alerts", "onFailed")] {
+                let starts = sdk.starts_of(svc, hdl);
+                ensure!(starts.len() == 1, "{svc}/{hdl} starts: {}", starts.len());
+                let inv_id = starts[0].id_hex();
+                let (st, journal) =
+                    call_json(http.get(format!("{url}/invocations/{inv_id}/journal"))).await?;
+                ensure!(st == StatusCode::OK, "journal {svc}/{hdl}: {st}");
+                let j0 = decode_journal_payload(&journal[0]);
+                ensure!(
+                    j0.contains("cairnflow-dlq-origin") && j0.contains("\"queue\":\"orders\""),
+                    "{svc}/{hdl} missing dlq origin or queue name: {j0}"
+                );
+                ensure!(
+                    j0.contains("\"code\":422") && j0.contains("card declined"),
+                    "{svc}/{hdl} missing failure details: {j0}"
+                );
+                ensure!(
+                    j0.contains("\"orderId\":\"ord-42\"") && j0.contains("\"inputTruncated\":false"),
+                    "{svc}/{hdl} missing original input: {j0}"
+                );
+            }
+            Ok(())
+        },
+    )
+    .await;
+
+    node.shutdown().await;
+    r
+}
