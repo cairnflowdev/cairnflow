@@ -49,9 +49,10 @@ export function QueueForm({ initial, onClose }: { initial?: IngestionQueue; onCl
   const [maxInFlight, setMaxInFlight] = useState(String(initial?.maxInFlight ?? 0));
   const [maxBacklogMib, setMaxBacklogMib] = useState(
     initial && initial.maxBacklogBytes > 0
-      ? String(Math.round(initial.maxBacklogBytes / (1024 * 1024)))
+      ? String(Number((initial.maxBacklogBytes / (1024 * 1024)).toFixed(4)))
       : "0",
   );
+  const [maxBacklogDirty, setMaxBacklogDirty] = useState(false);
   const [limitKey, setLimitKey] = useState(initial?.limitKey ?? "");
   const [paused, setPaused] = useState(false);
 
@@ -121,7 +122,10 @@ export function QueueForm({ initial, onClose }: { initial?: IngestionQueue; onCl
             const bs = Math.max(1, Math.min(1000, Math.floor(Number(batchSize) || 1)));
             const bw = Math.max(0, Math.floor(Number(batchWindowMs) || 0));
             const mif = Math.max(0, Math.floor(Number(maxInFlight) || 0));
-            const mbb = Math.max(0, Math.floor((Number(maxBacklogMib) || 0) * 1024 * 1024));
+            const mbb =
+              initial && !maxBacklogDirty
+                ? initial.maxBacklogBytes
+                : Math.max(0, Math.round((Number(maxBacklogMib) || 0) * 1024 * 1024));
             const spec: QueueSpec = {
               target: {
                 service: service.trim(),
@@ -278,8 +282,12 @@ export function QueueForm({ initial, onClose }: { initial?: IngestionQueue; onCl
                 aria-label={m.queue_max_backlog_mib()}
                 type="number"
                 min={0}
+                step="any"
                 value={maxBacklogMib}
-                onChange={(e) => setMaxBacklogMib(e.target.value)}
+                onChange={(e) => {
+                  setMaxBacklogMib(e.target.value);
+                  setMaxBacklogDirty(true);
+                }}
                 placeholder={m.queue_max_backlog_mib()}
               />
             </div>

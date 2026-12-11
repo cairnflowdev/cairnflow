@@ -7,12 +7,13 @@ import { Link } from "@tanstack/react-router";
 import { AlertTriangle } from "lucide-react";
 import { useState } from "react";
 import { actionError } from "@/components/cairn/confirm";
+import { QueryState } from "@/components/cairn/query-state";
 import { RoleGate } from "@/components/cairn/role-gate";
-import { Skeleton } from "@/components/cairn/skeleton";
 import { StatusBadge } from "@/components/cairn/status-badge";
 import { Table, TBody, TD, TH, THead, TRow } from "@/components/cairn/table";
 import { TabPanel, Tabs } from "@/components/cairn/tabs";
 import { Time } from "@/components/cairn/time";
+import { BulkDialog } from "@/components/invocations/bulk";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
@@ -20,8 +21,10 @@ import { Label } from "@/components/ui/label";
 import { useToast } from "@/components/ui/toast";
 import { ok, rest } from "@/data/api";
 import type { components } from "@/data/api.gen";
+import { queries } from "@/data/queries";
 import { run } from "@/data/run";
 import { useCapabilities } from "@/data/session";
+import { type BulkOp, fixedPages } from "@/lib/bulk";
 import { describePacing, formatQueueBytes, type IngestionQueue } from "@/lib/ingestion-queue";
 import { m } from "@/paraglide/messages";
 import { getLocale } from "@/paraglide/runtime";
@@ -54,30 +57,18 @@ export function QueueDetailDialog({
   const [tab, setTab] = useState<DetailTab>("overview");
   const [pastChunk, setPastChunk] = useState(String(queue.cursorSeq));
   const [preview, setPreview] = useState<AdvanceResult | null>(null);
+  const [bulkOp, setBulkOp] = useState<{ op: BulkOp; ids: string[] } | null>(null);
 
   const dlq = useQuery({
     queryKey: ["queue-dlq", queue.id, queue.target.service, queue.target.handler, queue.scope],
     queryFn: () =>
-      run<DlqRow>({
-        sql: `SELECT id, class, key, idempotency_key, failure_code, failure_message, created_at
-              FROM sys_invocation
-              WHERE service = $1 AND handler = $2 AND class IN ('paused', 'failed')
-              ORDER BY created_at DESC
-              LIMIT 100`,
-        params: [queue.target.service, queue.target.handler],
-        questions: [],
-      }),
+      run<DlqRow>(queries.queueFailures(queue.id, queue.target.service, queue.target.handler, 100)),
+    enabled: Boolean(queue.id),
     refetchInterval: 5_000,
   });
 
-  // Prefer invocations explicitly spawned by this queue (`queue/<id>/...`); for workflow
-  // targets whose idempotency key is the workflow key, fall back to all matching target rows.
-  const allRows = dlq.data?.rows ?? [];
-  const exactPrefix = queue.id ? `queue/${queue.id}/` : null;
-  const matched = exactPrefix
-    ? allRows.filter((r) => r.idempotency_key?.startsWith(exactPrefix))
-    : [];
-  const rows = matched.length > 0 ? matched : allRows;
+  // Strict queue attribution only (`queue/<id>/...`); never fall back to unrelated target runs.
+  const rows = dlq.data?.rows ?? [];
   const pausedIds = rows.filter((r) => r.class === "paused").map((r) => r.id);
   const failedIds = rows.filter((r) => r.class === "failed").map((r) => r.id);
 
@@ -107,22 +98,6 @@ export function QueueDetailDialog({
       } else {
         setPreview(res);
       }
-    },
-    onError: (e) =>
-      toast.add({ title: m.action_failed(), description: actionError(e), type: "error" }),
-  });
-
-  const bulk = useMutation({
-    mutationFn: ({ op, ids }: { op: "resume" | "restart" | "cancel"; ids: string[] }) =>
-      ok(rest.POST("/invocations/batch/{op}", { params: { path: { op } }, body: { ids } })),
-    onSuccess: async (res, { op }) => {
-      const okCount = res.results.filter((r) => r.ok).length;
-      const failCount = res.results.length - okCount;
-      toast.add({
-        title: m.queue_dlq_bulk_done({ op, ok: String(okCount), failed: String(failCount) }),
-      });
-      await qc.invalidateQueries({ queryKey: ["queue-dlq"] });
-      await qc.invalidateQueries({ queryKey: ["queues"] });
     },
     onError: (e) =>
       toast.add({ title: m.action_failed(), description: actionError(e), type: "error" }),
@@ -183,7 +158,7 @@ export function QueueDetailDialog({
                 <div>
                   <dt className="text-xs text-muted-foreground">{m.queue_backlog()}</dt>
                   <dd>
-                    {fmt(queue.backlog)} ({fmt(queue.chunkCount)} chunks)
+                    {fmt(queue.backlog)} ({m.queue_chunks_n({ n: fmt(queue.chunkCount) })})
                   </dd>
                 </div>
                 <div>
@@ -276,106 +251,143 @@ export function QueueDetailDialog({
         {tab === "dlq" ? (
           <TabPanel id="queue-detail" value="dlq">
             <div className="flex flex-col gap-3 pt-3">
-              {pausedIds.length > 0 && (queue.maxInFlight > 0 || queue.target.key) ? (
-                <div
-                  role="status"
-                  className="flex items-start gap-2 rounded-md border border-border bg-muted px-3 py-2 text-xs"
-                >
-                  <AlertTriangle aria-hidden className="mt-0.5 size-4 shrink-0" />
-                  <p>{m.queue_dlq_lock_warning({ n: String(pausedIds.length) })}</p>
-                </div>
-              ) : null}
+              <QueryState q={dlq}>
+                {() => (
+                  <>
+                    {pausedIds.length > 0 && (queue.maxInFlight > 0 || queue.target.key) ? (
+                      <div
+                        role="status"
+                        className="flex items-start gap-2 rounded-md border border-border bg-muted px-3 py-2 text-xs"
+                      >
+                        <AlertTriangle aria-hidden className="mt-0.5 size-4 shrink-0" />
+                        <p>{m.queue_dlq_lock_warning({ n: String(pausedIds.length) })}</p>
+                      </div>
+                    ) : null}
 
-              {rows.length > 0 ? (
-                <RoleGate have={caps} need="operate">
-                  {(blocked) => (
-                    <div className="flex flex-wrap gap-2">
-                      {pausedIds.length > 0 ? (
-                        <>
-                          <Button
-                            size="sm"
-                            disabled={!!blocked || bulk.isPending}
-                            onClick={() => bulk.mutate({ op: "resume", ids: pausedIds })}
-                          >
-                            {m.queue_dlq_resume_all({ n: String(pausedIds.length) })}
-                          </Button>
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            disabled={!!blocked || bulk.isPending}
-                            onClick={() => bulk.mutate({ op: "cancel", ids: pausedIds })}
-                          >
-                            {m.queue_dlq_cancel_all({ n: String(pausedIds.length) })}
-                          </Button>
-                        </>
-                      ) : null}
-                      {failedIds.length > 0 ? (
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          disabled={!!blocked || bulk.isPending}
-                          onClick={() => bulk.mutate({ op: "restart", ids: failedIds })}
+                    {rows.length > 0 ? (
+                      <RoleGate have={caps} need="operate">
+                        {(blocked) => (
+                          <div className="flex flex-wrap gap-2">
+                            {pausedIds.length > 0 ? (
+                              <>
+                                <Button
+                                  size="sm"
+                                  disabled={!!blocked}
+                                  onClick={() => setBulkOp({ op: "resume", ids: pausedIds })}
+                                >
+                                  {m.queue_dlq_resume_all({ n: String(pausedIds.length) })}
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  variant="destructive"
+                                  disabled={!!blocked}
+                                  onClick={() => setBulkOp({ op: "cancel", ids: pausedIds })}
+                                >
+                                  {m.queue_dlq_cancel_all({ n: String(pausedIds.length) })}
+                                </Button>
+                              </>
+                            ) : null}
+                            {failedIds.length > 0 ? (
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                disabled={!!blocked}
+                                onClick={() => setBulkOp({ op: "restart", ids: failedIds })}
+                              >
+                                {m.queue_dlq_restart_all({ n: String(failedIds.length) })}
+                              </Button>
+                            ) : null}
+                          </div>
+                        )}
+                      </RoleGate>
+                    ) : null}
+
+                    {rows.length === 0 ? (
+                      <div className="flex flex-col items-center gap-2 py-6 text-center text-sm text-muted-foreground">
+                        <p>{m.queue_dlq_empty()}</p>
+                        <Link
+                          to="/invocations"
+                          search={{
+                            service: queue.target.service,
+                            handler: queue.target.handler,
+                          }}
+                          className="text-xs text-primary underline-offset-4 hover:underline"
+                          onClick={onClose}
                         >
-                          {m.queue_dlq_restart_all({ n: String(failedIds.length) })}
-                        </Button>
-                      ) : null}
-                    </div>
-                  )}
-                </RoleGate>
-              ) : null}
-
-              {dlq.isPending ? (
-                <Skeleton className="h-24 w-full" />
-              ) : rows.length === 0 ? (
-                <p className="py-6 text-center text-sm text-muted-foreground">
-                  {m.queue_dlq_empty()}
-                </p>
-              ) : (
-                <div className="max-h-72 overflow-y-auto">
-                  <Table>
-                    <THead>
-                      <TH>ID</TH>
-                      <TH>Status</TH>
-                      <TH>Error</TH>
-                      <TH>Created</TH>
-                    </THead>
-                    <TBody>
-                      {rows.map((r) => (
-                        <TRow key={r.id}>
-                          <TD priority="primary" className="font-mono text-xs whitespace-nowrap">
-                            <Link
-                              to="/invocations/$id"
-                              params={{ id: r.id }}
-                              className="hover:underline"
-                              onClick={onClose}
-                            >
-                              {r.id.slice(0, 12)}…
-                            </Link>
-                          </TD>
-                          <TD priority="status">
-                            <StatusBadge status={r.class === "paused" ? "paused" : "failed"} />
-                          </TD>
-                          <TD className="max-w-xs truncate text-xs text-muted-foreground">
-                            {r.failure_code ? `[${r.failure_code}] ` : ""}
-                            {r.failure_message ?? "—"}
-                          </TD>
-                          <TD className="text-xs whitespace-nowrap">
-                            {typeof r.created_at === "number" ? (
-                              <Time ms={r.created_at} />
-                            ) : typeof r.created_at === "string" ? (
-                              <Time ms={Date.parse(r.created_at)} />
-                            ) : (
-                              "—"
-                            )}
-                          </TD>
-                        </TRow>
-                      ))}
-                    </TBody>
-                  </Table>
-                </div>
-              )}
+                          {m.queue_dlq_open_invocations({
+                            target: `${queue.target.service}/${queue.target.handler}`,
+                          })}
+                        </Link>
+                      </div>
+                    ) : (
+                      <div className="max-h-72 overflow-y-auto">
+                        <Table>
+                          <THead>
+                            <TH>{m.col_id()}</TH>
+                            <TH>{m.col_status()}</TH>
+                            <TH>{m.col_last_error()}</TH>
+                            <TH>{m.col_created()}</TH>
+                          </THead>
+                          <TBody>
+                            {rows.map((r) => (
+                              <TRow key={r.id}>
+                                <TD
+                                  priority="primary"
+                                  className="font-mono text-xs whitespace-nowrap"
+                                >
+                                  <Link
+                                    to="/invocations/$id"
+                                    params={{ id: r.id }}
+                                    className="hover:underline"
+                                    onClick={onClose}
+                                  >
+                                    {r.id.slice(0, 12)}…
+                                  </Link>
+                                </TD>
+                                <TD priority="status">
+                                  <StatusBadge
+                                    status={r.class === "paused" ? "paused" : "failed"}
+                                  />
+                                </TD>
+                                <TD
+                                  priority="secondary"
+                                  className="max-w-xs truncate text-xs text-muted-foreground"
+                                >
+                                  {r.failure_code ? `[${r.failure_code}] ` : ""}
+                                  {r.failure_message ?? "—"}
+                                </TD>
+                                <TD priority="secondary" className="text-xs whitespace-nowrap">
+                                  {typeof r.created_at === "number" ? (
+                                    <Time ms={r.created_at} />
+                                  ) : typeof r.created_at === "string" ? (
+                                    <Time ms={Date.parse(r.created_at)} />
+                                  ) : (
+                                    "—"
+                                  )}
+                                </TD>
+                              </TRow>
+                            ))}
+                          </TBody>
+                        </Table>
+                      </div>
+                    )}
+                  </>
+                )}
+              </QueryState>
             </div>
           </TabPanel>
+        ) : null}
+        {bulkOp ? (
+          <BulkDialog
+            op={bulkOp.op}
+            count={bulkOp.ids.length}
+            pages={() => fixedPages(bulkOp.ids)}
+            onClose={() => {
+              setBulkOp(null);
+              void qc.invalidateQueries({ queryKey: ["queue-dlq"] });
+              void qc.invalidateQueries({ queryKey: ["queues"] });
+            }}
+          />
         ) : null}
       </DialogContent>
     </Dialog>

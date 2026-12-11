@@ -378,6 +378,13 @@ class TurnTest(unittest.IsolatedAsyncioTestCase):
         await run_turn(h, bad, takes_input=False)
         self.assertIsNone(seen[0][0])
 
+        seen.clear()
+        unicode_digits = F.start(1) + F.input_(
+            headers={"cairnflow-queue": "enrich-docs", "cairnflow-queue-seq": "\u0661..\u0662"}
+        )
+        await run_turn(h, unicode_digits, takes_input=False)
+        self.assertIsNone(seen[0][0])
+
 
 class SideChannelTest(unittest.IsolatedAsyncioTestCase):
     """Wire v4 side channel: ``$log``/``$trace`` records and artifacts never become entries."""

@@ -258,15 +258,17 @@ export function QueueEnqueueDialog({
 
         <DialogFooter>
           <Button type="button" variant="outline" onClick={onClose}>
-            {m.confirm_cancel()}
+            {tab === "json" ? m.confirm_cancel() : m.bulk_close()}
           </Button>
-          <Button
-            type="submit"
-            form="queue-enqueue-form"
-            disabled={send.isPending || !!parsedPreview.error}
-          >
-            {m.queue_enqueue_send()}
-          </Button>
+          {tab === "json" ? (
+            <Button
+              type="submit"
+              form="queue-enqueue-form"
+              disabled={send.isPending || !!parsedPreview.error}
+            >
+              {m.queue_enqueue_send()}
+            </Button>
+          ) : null}
         </DialogFooter>
       </DialogContent>
     </Dialog>

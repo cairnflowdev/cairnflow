@@ -79,8 +79,8 @@ fn usage() -> ! {
          \x20 scheduler                            queue depth and what is blocking\n\
          \x20 queues [ls] [--scope S]              list durable ingestion queues\n\
          \x20 queues get <name> [--scope S]        show one queue (backlog, in-flight, errors)\n\
-         \x20 queues put <name> --target S/H       create or update a queue (--key K, --scope S,\n\
-         \x20        [--rate N] [--burst N]        --rate-unit invocations|messages, --batch N,\n\
+         \x20 queues put <name> --target S/H       create or replace a queue (unspecified options reset\n\
+         \x20        [--rate N] [--burst N]        to defaults; --key K, --scope S, --rate-unit invocations|messages,\n\
          \x20        [--window MS] [--max-in-flight N] [--max-backlog-bytes N] [--limit-key L] [--paused])\n\
          \x20 queues enqueue <name>                enqueue JSON (--data JSON|- or --file NDJSON|-,\n\
          \x20        [--scope S] [--key K]         --header K=V, --idempotency-key ID, --match-seq N)\n\
@@ -89,8 +89,8 @@ fn usage() -> ! {
          \x20        --past-chunk SEQ [--apply]    default; pass --apply to commit)\n\
          \x20 schedules [ls] [--scope S]           list server-side schedules\n\
          \x20 schedules get <name> [--scope S]     show one schedule (next/recent fires, counters)\n\
-         \x20 schedules put <name> --target S/H    create or update (--cron EXPR | --every-ms N,\n\
-         \x20        [--tz ZONE] [--key K]         --input JSON, --overlap skip|allow, --jitter-ms N,\n\
+         \x20 schedules put <name> --target S/H    create or replace a schedule (unspecified options reset\n\
+         \x20        [--tz ZONE] [--key K]         to defaults; --cron EXPR | --every-ms N, --input JSON,\n\
          \x20        [--limit-key L] [--scope S] [--paused])\n\
          \x20 schedules pause|resume|rm <name> [--scope S] pause, resume, or delete a schedule\n\
          \x20 schedules trigger <name> [--scope S] [--idempotency-key ID] fire a schedule once now\n\
@@ -1077,6 +1077,31 @@ fn take_flag(args: &mut Vec<String>, flag: &str) -> Result<Option<String>> {
     Ok(None)
 }
 
+/// Reject any remaining unrecognized flag or unexpected positional argument.
+fn reject_remaining(args: &[String]) -> Result<()> {
+    if let Some(flag) = args.iter().find(|a| a.starts_with('-')) {
+        return Err(CliError(format!("unknown flag: {flag}")));
+    }
+    if let Some(extra) = args.first() {
+        return Err(CliError(format!("unexpected argument: {extra}")));
+    }
+    Ok(())
+}
+
+/// Take exactly one required positional name, rejecting unknown flags and extra arguments.
+fn take_single_name(args: &mut Vec<String>) -> Result<String> {
+    if let Some(flag) = args.iter().find(|a| a.starts_with('-')) {
+        return Err(CliError(format!("unknown flag: {flag}")));
+    }
+    if args.is_empty() {
+        usage();
+    }
+    if args.len() > 1 {
+        return Err(CliError(format!("unexpected argument: {}", args[1])));
+    }
+    Ok(args.remove(0))
+}
+
 /// `--value` takes JSON. If it does not parse, it is taken as a **string** — someone
 /// typing `--value approved` almost always wants a string, and making them type
 /// `'"approved"'` just to get past the shell makes them pay for our implementation detail.
@@ -1633,6 +1658,7 @@ async fn run() -> Result<()> {
                         args.remove(0);
                     }
                     let scope = take_flag(&mut args, "--scope")?;
+                    reject_remaining(&args)?;
                     let path = format!("{}/queues", scope_prefix(scope.as_deref()));
                     let (st, text) = cli.get(&path).await?;
                     emit(&cli, st, &text, render_queues)
@@ -1640,7 +1666,7 @@ async fn run() -> Result<()> {
                 "get" => {
                     args.remove(0);
                     let scope = take_flag(&mut args, "--scope")?;
-                    let name = args.first().cloned().unwrap_or_else(|| usage());
+                    let name = take_single_name(&mut args)?;
                     let path = format!("{}/queues/{name}", scope_prefix(scope.as_deref()));
                     let (st, text) = cli.get(&path).await?;
                     emit(&cli, st, &text, render_queue_row)
@@ -1666,7 +1692,7 @@ async fn run() -> Result<()> {
                         "--max-backlog-bytes",
                     )?;
                     let paused = take_switch(&mut args, "--paused");
-                    let name = args.first().cloned().unwrap_or_else(|| usage());
+                    let name = take_single_name(&mut args)?;
 
                     let mut target = serde_json::json!({ "service": service, "handler": handler });
                     if let Some(k) = key {
@@ -1714,7 +1740,7 @@ async fn run() -> Result<()> {
                     let idemp = take_flag(&mut args, "--idempotency-key")?;
                     let match_seq =
                         parse_u64_flag(take_flag(&mut args, "--match-seq")?, "--match-seq")?;
-                    let name = args.first().cloned().unwrap_or_else(|| usage());
+                    let name = take_single_name(&mut args)?;
 
                     let mut hdr_map = serde_json::Map::new();
                     for raw in raw_headers {
@@ -1741,7 +1767,9 @@ async fn run() -> Result<()> {
                         }
                     };
                     let path = format!("{}/queues/{name}/messages", scope_prefix(scope.as_deref()));
-                    let total_batches = bodies.len().div_ceil(1000);
+                    let total_items = bodies.len();
+                    let total_batches = total_items.div_ceil(1000);
+                    let mut enqueued_items = 0usize;
                     for (batch_idx, chunk) in bodies.chunks(1000).enumerate() {
                         let messages: Vec<Value> = chunk
                             .iter()
@@ -1774,30 +1802,45 @@ async fn run() -> Result<()> {
                             .as_deref()
                             .map(|k| vec![("idempotency-key", k)])
                             .unwrap_or_default();
-                        let (st, text) = cli
-                            .post_json_headers(&path, serde_json::to_vec(&payload)?, &hdrs)
-                            .await?;
-                        emit(&cli, st, &text, |v| {
-                            let dedup =
-                                if v.get("deduplicated").and_then(Value::as_bool) == Some(true) {
+                        let send_res = async {
+                            let (st, text) = cli
+                                .post_json_headers(&path, serde_json::to_vec(&payload)?, &hdrs)
+                                .await?;
+                            emit(&cli, st, &text, |v| {
+                                let dedup = if v.get("deduplicated").and_then(Value::as_bool)
+                                    == Some(true)
+                                {
                                     " (deduplicated)"
                                 } else {
                                     ""
                                 };
-                            format!(
-                                "enqueued {name}  seq {}..{}  tail={}{dedup}",
-                                n(v, "startSeq"),
-                                n(v, "endSeq"),
-                                n(v, "tailSeq"),
-                            )
-                        })?;
+                                format!(
+                                    "enqueued {name}  seq {}..{}  tail={}{dedup}",
+                                    n(v, "startSeq"),
+                                    n(v, "endSeq"),
+                                    n(v, "tailSeq"),
+                                )
+                            })
+                        }
+                        .await;
+                        if let Err(err) = send_res {
+                            if total_batches > 1 {
+                                return Err(CliError(format!(
+                                    "batch {}/{total_batches} failed after {enqueued_items}/{total_items} messages enqueued: {}",
+                                    batch_idx + 1,
+                                    err.0,
+                                )));
+                            }
+                            return Err(err);
+                        }
+                        enqueued_items += chunk.len();
                     }
                     Ok(())
                 }
                 "pause" | "resume" => {
                     let op = args.remove(0);
                     let scope = take_flag(&mut args, "--scope")?;
-                    let name = args.first().cloned().unwrap_or_else(|| usage());
+                    let name = take_single_name(&mut args)?;
                     let path = format!("{}/queues/{name}/{op}", scope_prefix(scope.as_deref()));
                     let (st, text) = cli.post(&path, Vec::new()).await?;
                     emit(&cli, st, &text, render_queue_row)
@@ -1805,7 +1848,7 @@ async fn run() -> Result<()> {
                 "rm" | "delete" => {
                     args.remove(0);
                     let scope = take_flag(&mut args, "--scope")?;
-                    let name = args.first().cloned().unwrap_or_else(|| usage());
+                    let name = take_single_name(&mut args)?;
                     let path = format!("{}/queues/{name}", scope_prefix(scope.as_deref()));
                     let (st, text) = cli.delete(&path).await?;
                     emit(&cli, st, &text, |v| {
@@ -1877,6 +1920,7 @@ async fn run() -> Result<()> {
                         args.remove(0);
                     }
                     let scope = take_flag(&mut args, "--scope")?;
+                    reject_remaining(&args)?;
                     let path = format!("{}/schedules", scope_prefix(scope.as_deref()));
                     let (st, text) = cli.get(&path).await?;
                     emit(&cli, st, &text, render_schedules)
@@ -1884,7 +1928,7 @@ async fn run() -> Result<()> {
                 "get" => {
                     args.remove(0);
                     let scope = take_flag(&mut args, "--scope")?;
-                    let name = args.first().cloned().unwrap_or_else(|| usage());
+                    let name = take_single_name(&mut args)?;
                     let path = format!("{}/schedules/{name}", scope_prefix(scope.as_deref()));
                     let (st, text) = cli.get(&path).await?;
                     emit(&cli, st, &text, render_schedule_row)
@@ -1905,7 +1949,7 @@ async fn run() -> Result<()> {
                         parse_u64_flag(take_flag(&mut args, "--jitter-ms")?, "--jitter-ms")?;
                     let limit_key = take_flag(&mut args, "--limit-key")?;
                     let paused = take_switch(&mut args, "--paused");
-                    let name = args.first().cloned().unwrap_or_else(|| usage());
+                    let name = take_single_name(&mut args)?;
                     if cron.is_some() == every_ms.is_some() {
                         return Err(CliError(
                             "specify exactly one of --cron EXPR or --every-ms N".into(),
@@ -1947,7 +1991,7 @@ async fn run() -> Result<()> {
                 "pause" | "resume" => {
                     let op = args.remove(0);
                     let scope = take_flag(&mut args, "--scope")?;
-                    let name = args.first().cloned().unwrap_or_else(|| usage());
+                    let name = take_single_name(&mut args)?;
                     let path = format!("{}/schedules/{name}/{op}", scope_prefix(scope.as_deref()));
                     let (st, text) = cli.post(&path, Vec::new()).await?;
                     emit(&cli, st, &text, render_schedule_row)
@@ -1956,7 +2000,7 @@ async fn run() -> Result<()> {
                     args.remove(0);
                     let scope = take_flag(&mut args, "--scope")?;
                     let idemp = take_flag(&mut args, "--idempotency-key")?;
-                    let name = args.first().cloned().unwrap_or_else(|| usage());
+                    let name = take_single_name(&mut args)?;
                     let path = format!(
                         "{}/schedules/{name}/trigger",
                         scope_prefix(scope.as_deref())
@@ -1973,7 +2017,7 @@ async fn run() -> Result<()> {
                 "rm" | "delete" => {
                     args.remove(0);
                     let scope = take_flag(&mut args, "--scope")?;
-                    let name = args.first().cloned().unwrap_or_else(|| usage());
+                    let name = take_single_name(&mut args)?;
                     let path = format!("{}/schedules/{name}", scope_prefix(scope.as_deref()));
                     let (st, text) = cli.delete(&path).await?;
                     emit(&cli, st, &text, |_| format!("deleted schedule {name}"))
@@ -2151,5 +2195,22 @@ mod tests {
         assert!(rendered_sc.contains("nightly"));
         assert!(rendered_sc.contains("Report/build"));
         assert!(rendered_sc.contains("[paused]"));
+    }
+
+    #[test]
+    fn take_single_name_rejects_unknown_flags_and_extra_args() {
+        let mut typo = vec!["--max-infligt".into(), "5".into(), "orders".into()];
+        let err = take_single_name(&mut typo).unwrap_err();
+        assert!(err.0.contains("unknown flag: --max-infligt"), "{}", err.0);
+
+        let mut extra = vec!["orders".into(), "extra".into()];
+        let err = take_single_name(&mut extra).unwrap_err();
+        assert!(err.0.contains("unexpected argument: extra"), "{}", err.0);
+
+        let mut ok = vec!["orders".into()];
+        assert_eq!(take_single_name(&mut ok).unwrap(), "orders");
+        assert!(reject_remaining(&[]).is_ok());
+        assert!(reject_remaining(&["--bad".into()]).is_err());
+        assert!(reject_remaining(&["extra".into()]).is_err());
     }
 }
