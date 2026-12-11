@@ -340,6 +340,44 @@ class TurnTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(call.type, MT.CALL)
         self.assertEqual(decode_command_name(call.payload), "Callee/work")
 
+    async def test_queue_and_headers_from_entry_zero(self) -> None:
+        from cairnflow import QueueMark
+
+        seen: list[tuple[QueueMark | None, dict[str, str]]] = []
+
+        async def h(ctx: Context) -> str:
+            hdrs = ctx.headers
+            hdrs["mutated"] = "no"
+            seen.append((ctx.queue, ctx.headers))
+            return "ok"
+
+        body = F.start(1) + F.input_(
+            headers={
+                "cairnflow-queue": "enrich-docs",
+                "cairnflow-queue-seq": "10..20",
+                "x-source": "webhook",
+            }
+        )
+        self.assertEqual(output_value(await run_turn(h, body, takes_input=False)), "ok")
+        self.assertEqual(
+            seen[0],
+            (
+                QueueMark(name="enrich-docs", start_seq=10, end_seq=20),
+                {
+                    "cairnflow-queue": "enrich-docs",
+                    "cairnflow-queue-seq": "10..20",
+                    "x-source": "webhook",
+                },
+            ),
+        )
+
+        seen.clear()
+        bad = F.start(1) + F.input_(
+            headers={"cairnflow-queue": "enrich-docs", "cairnflow-queue-seq": "20..10"}
+        )
+        await run_turn(h, bad, takes_input=False)
+        self.assertIsNone(seen[0][0])
+
 
 class SideChannelTest(unittest.IsolatedAsyncioTestCase):
     """Wire v4 side channel: ``$log``/``$trace`` records and artifacts never become entries."""

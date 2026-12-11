@@ -45,6 +45,8 @@ const (
 const (
 	logLevelHeader = "cairnflow-log-level"
 	scheduleHeader = "cairnflow-schedule"
+	queueHeader    = "cairnflow-queue"
+	queueSeqHeader = "cairnflow-queue-seq"
 )
 
 // streamBatchBytes flushes the batched stream records into a frame once they reach this
@@ -339,7 +341,12 @@ func New(start *wire.Start, entries []wire.Frame, cfg Config) (*Turn, []byte) {
 }
 
 func (t *Turn) readHeaders(hs []wire.Header) {
+	if len(hs) > 0 {
+		t.info.Headers = make(map[string]string, len(hs))
+	}
+	var queueName, queueSeq string
 	for _, h := range hs {
+		t.info.Headers[h.Key] = h.Value
 		switch h.Key {
 		case logLevelHeader:
 			switch h.Value {
@@ -356,6 +363,19 @@ func (t *Turn) readHeaders(hs []wire.Header) {
 				continue
 			}
 			t.info.Schedule = &core.Schedule{Name: h.Value[:i], AtMs: ms}
+		case queueHeader:
+			queueName = h.Value
+		case queueSeqHeader:
+			queueSeq = h.Value
+		}
+	}
+	if queueName != "" && queueSeq != "" {
+		if startStr, endStr, ok := strings.Cut(queueSeq, ".."); ok {
+			startSeq, err1 := strconv.ParseUint(startStr, 10, 64)
+			endSeq, err2 := strconv.ParseUint(endStr, 10, 64)
+			if err1 == nil && err2 == nil && endSeq >= startSeq {
+				t.info.Queue = &core.Queue{Name: queueName, StartSeq: startSeq, EndSeq: endSeq}
+			}
 		}
 	}
 }

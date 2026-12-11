@@ -212,6 +212,14 @@ type Schedule struct {
 	AtMs int64
 }
 
+// Queue is the durable queue origin of a run (from `cairnflow-queue` and
+// `cairnflow-queue-seq` headers of the input entry).
+type Queue struct {
+	Name     string
+	StartSeq uint64
+	EndSeq   uint64
+}
+
 // Info is what the turn knows about the invocation before user code runs. It does not
 // change during the turn.
 type Info struct {
@@ -230,6 +238,10 @@ type Info struct {
 	WireVersion int
 	// Schedule is set when a server-side schedule fired the run.
 	Schedule *Schedule
+	// Queue is set when a durable queue spawned the run.
+	Queue *Queue
+	// Headers holds the entry-0 invocation headers.
+	Headers map[string]string
 	// LogLevel is the minimum level of `ctx.log` for this invocation ("debug", "info",
 	// "warn", "error"), already resolved from the handler's option and the
 	// `cairnflow-log-level` header. Empty means "info".

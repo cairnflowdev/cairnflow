@@ -625,3 +625,26 @@ func TestManifestMatchesTypeScript(t *testing.T) {
 		t.Errorf("replayCache needs wire v5: %s", got)
 	}
 }
+
+func TestContextQueueAndHeaders(t *testing.T) {
+	d := scripted.New()
+	d.InfoValue.Queue = &core.Queue{Name: "enrich-docs", StartSeq: 10, EndSeq: 20}
+	d.InfoValue.Headers = map[string]string{
+		"cairnflow-queue":     "enrich-docs",
+		"cairnflow-queue-seq": "10..20",
+		"x-source":            "webhook",
+	}
+	h := Handler("q", NoInput(func(ctx Context) (map[string]any, error) {
+		q, ok := ctx.Queue()
+		if !ok || q.Name != "enrich-docs" || q.StartSeq != 10 || q.EndSeq != 20 {
+			return nil, fmt.Errorf("unexpected queue mark: %+v %v", q, ok)
+		}
+		hdrs := ctx.Headers()
+		hdrs["mutated"] = "no"
+		if _, leaked := ctx.Headers()["mutated"]; leaked {
+			return nil, errors.New("Headers() must return a defensive copy")
+		}
+		return map[string]any{"source": ctx.Headers()["x-source"], "name": q.Name}, nil
+	}))
+	wantOutput(t, turn(t, d, h, ""), `{"name":"enrich-docs","source":"webhook"}`)
+}
