@@ -1728,7 +1728,11 @@ async fn run() -> Result<()> {
                             ));
                         }
                         (Some(d), None) => {
-                            let raw = if d == "-" { read_text_or_stdin("-")? } else { d };
+                            let raw = if d == "-" {
+                                read_text_or_stdin("-")?
+                            } else {
+                                d
+                            };
                             vec![parse_json_flag(&raw)?]
                         }
                         (None, Some(path)) => {
@@ -1774,11 +1778,12 @@ async fn run() -> Result<()> {
                             .post_json_headers(&path, serde_json::to_vec(&payload)?, &hdrs)
                             .await?;
                         emit(&cli, st, &text, |v| {
-                            let dedup = if v.get("deduplicated").and_then(Value::as_bool) == Some(true) {
-                                " (deduplicated)"
-                            } else {
-                                ""
-                            };
+                            let dedup =
+                                if v.get("deduplicated").and_then(Value::as_bool) == Some(true) {
+                                    " (deduplicated)"
+                                } else {
+                                    ""
+                                };
                             format!(
                                 "enqueued {name}  seq {}..{}  tail={}{dedup}",
                                 n(v, "startSeq"),
@@ -1826,10 +1831,9 @@ async fn run() -> Result<()> {
                             "--past-chunk" => {
                                 i += 1;
                                 let raw = args.get(i).cloned().unwrap_or_else(|| usage());
-                                past_chunk =
-                                    Some(raw.parse::<u64>().map_err(|_| {
-                                        CliError(format!("invalid --past-chunk: {raw}"))
-                                    })?);
+                                past_chunk = Some(raw.parse::<u64>().map_err(|_| {
+                                    CliError(format!("invalid --past-chunk: {raw}"))
+                                })?);
                             }
                             "--apply" => apply = true,
                             _ => usage(),
