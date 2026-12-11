@@ -81,7 +81,8 @@ fn usage() -> ! {
          \x20 queues get <name> [--scope S]        show one queue (backlog, in-flight, errors)\n\
          \x20 queues put <name> --target S/H       create or replace a queue (unspecified options reset\n\
          \x20        [--rate N] [--burst N]        to defaults; --key K, --scope S, --rate-unit invocations|messages,\n\
-         \x20        [--batch N] [--window MS]     --max-in-flight N, --max-backlog-bytes N, --limit-key L, --paused)\n\
+         \x20        [--batch N] [--window MS]     --max-in-flight N, --max-backlog-bytes N, --limit-key L,\n\
+         \x20        [--dlq Q] [--on-failure S/H[:K]] [--paused])\n\
          \x20 queues enqueue <name>                enqueue JSON (--data JSON|- or --file NDJSON|-,\n\
          \x20        [--scope S] [--key K]         --header K=V, --idempotency-key ID, --match-seq N)\n\
          \x20 queues pause|resume|rm <name> [--scope S] pause, resume, or delete a queue\n\
@@ -888,6 +889,24 @@ fn parse_target(spec: &str) -> Result<(String, String)> {
     Ok((svc.to_string(), h.to_string()))
 }
 
+fn parse_on_failure_target(spec: &str) -> Result<(String, String, Option<String>)> {
+    let Some((svc, rest)) = spec.split_once('/') else {
+        return Err(CliError(format!(
+            "--on-failure must be Service/handler or Service/handler:key (got {spec:?})"
+        )));
+    };
+    let (h, key) = match rest.split_once(':') {
+        Some((h, k)) => (h, Some(k)),
+        None => (rest, None),
+    };
+    if svc.is_empty() || h.is_empty() || h.contains('/') || matches!(key, Some(k) if k.is_empty()) {
+        return Err(CliError(format!(
+            "--on-failure must be Service/handler or Service/handler:key (got {spec:?})"
+        )));
+    }
+    Ok((svc.to_string(), h.to_string(), key.map(String::from)))
+}
+
 fn parse_u64_flag(val: Option<String>, flag: &str) -> Result<Option<u64>> {
     val.map(|raw| {
         raw.parse::<u64>()
@@ -972,11 +991,29 @@ fn render_queue_row(q: &Value) -> String {
     let rate = n(q, "ratePerSec");
     let batch = n(q, "batchSize").max(1);
     let max_if = n(q, "maxInFlight");
+    let dlq = q
+        .get("deadLetterQueue")
+        .and_then(Value::as_str)
+        .map(|d| format!("  dlq={d}"))
+        .unwrap_or_default();
+    let on_fail = q
+        .get("onFailure")
+        .map(|f| {
+            let fs = s(f, "service");
+            let fh = s(f, "handler");
+            let fk = f
+                .get("key")
+                .and_then(Value::as_str)
+                .map(|k| format!(":{k}"))
+                .unwrap_or_default();
+            format!("  on_failure={fs}/{fh}{fk}")
+        })
+        .unwrap_or_default();
     let state = if q.get("deleting").and_then(Value::as_bool) == Some(true) {
         "  [deleting]"
     } else if let Some(err) = q.get("lastError").and_then(Value::as_str) {
         return format!(
-            "{name}{scope}  {svc}/{handler}{key}  rate={rate}/s batch={batch}  backlog={} ({} B)  in_flight={}{}  [ERROR: {err}]",
+            "{name}{scope}  {svc}/{handler}{key}  rate={rate}/s batch={batch}  backlog={} ({} B)  in_flight={}{}{dlq}{on_fail}  [ERROR: {err}]",
             n(q, "backlog"),
             n(q, "backlogBytes"),
             n(q, "inFlight"),
@@ -988,7 +1025,7 @@ fn render_queue_row(q: &Value) -> String {
         ""
     };
     format!(
-        "{name}{scope}  {svc}/{handler}{key}  rate={rate}/s batch={batch}  backlog={} ({} B)  in_flight={}{}{state}",
+        "{name}{scope}  {svc}/{handler}{key}  rate={rate}/s batch={batch}  backlog={} ({} B)  in_flight={}{}{dlq}{on_fail}{state}",
         n(q, "backlog"),
         n(q, "backlogBytes"),
         n(q, "inFlight"),
@@ -1711,6 +1748,10 @@ async fn run() -> Result<()> {
                         take_flag(&mut args, "--max-backlog-bytes")?,
                         "--max-backlog-bytes",
                     )?;
+                    let dlq = take_flag(&mut args, "--dlq")?;
+                    let on_failure = take_flag(&mut args, "--on-failure")?
+                        .map(|raw| parse_on_failure_target(&raw))
+                        .transpose()?;
                     let paused = take_switch(&mut args, "--paused");
                     let name = take_single_name(&mut args)?;
 
@@ -1742,6 +1783,16 @@ async fn run() -> Result<()> {
                     }
                     if let Some(mbb) = max_backlog_bytes {
                         body["maxBacklogBytes"] = mbb.into();
+                    }
+                    if let Some(d) = dlq {
+                        body["deadLetterQueue"] = Value::String(d);
+                    }
+                    if let Some((fs, fh, fk)) = on_failure {
+                        let mut cb = serde_json::json!({ "service": fs, "handler": fh });
+                        if let Some(k) = fk {
+                            cb["key"] = Value::String(k);
+                        }
+                        body["onFailure"] = cb;
                     }
                     if paused {
                         body["paused"] = Value::Bool(true);
@@ -2258,5 +2309,42 @@ mod tests {
         );
         let err = parse_strict_json("{bad json", "--data").unwrap_err();
         assert!(err.0.contains("invalid JSON for --data"), "{}", err.0);
+    }
+
+    #[test]
+    fn parse_on_failure_target_and_render_dlq_fields() {
+        assert_eq!(
+            parse_on_failure_target("Alerts/onFailed").unwrap(),
+            ("Alerts".into(), "onFailed".into(), None)
+        );
+        assert_eq!(
+            parse_on_failure_target("Alerts/onFailed:tenant:1").unwrap(),
+            ("Alerts".into(), "onFailed".into(), Some("tenant:1".into()))
+        );
+        assert!(parse_on_failure_target("Alerts").is_err());
+        assert!(parse_on_failure_target("Alerts/").is_err());
+        assert!(parse_on_failure_target("Alerts/onFailed:").is_err());
+        assert!(parse_on_failure_target("Alerts/a/b").is_err());
+
+        let q = serde_json::json!({
+            "name": "orders",
+            "target": { "service": "Orders", "handler": "process" },
+            "ratePerSec": 10,
+            "batchSize": 1,
+            "backlog": 0,
+            "backlogBytes": 0,
+            "inFlight": 0,
+            "maxInFlight": 0,
+            "deadLetterQueue": "orders-dlq",
+            "onFailure": { "service": "Alerts", "handler": "onFailed", "key": "ops" },
+            "paused": false,
+            "deleting": false
+        });
+        let rendered = render_queue_row(&q);
+        assert!(rendered.contains("dlq=orders-dlq"), "{rendered}");
+        assert!(
+            rendered.contains("on_failure=Alerts/onFailed:ops"),
+            "{rendered}"
+        );
     }
 }
