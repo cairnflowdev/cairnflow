@@ -1,8 +1,8 @@
 // Copyright (c) The Cairnflow Authors
 // SPDX-License-Identifier: BUSL-1.1
-// Durable ingestion queues: list, backlog, in-flight, chunks, backlog bytes, fail-closed errors;
-// pause/resume (toast), delete (type the name).
-// Reading: `read` or `invoke`; mutations need `operate` — a `view` or `invoke` key sees the list read-only.
+// Durable ingestion queues: list, create/edit, test-enqueue, detail & Virtual DLQ inspector,
+// fail-closed advance recovery, pause/resume (toast), delete (type the name).
+// Reading: `read` or `invoke`; enqueue needs `invoke`; config/pause/delete need `operate`.
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { ListOrdered } from "lucide-react";
@@ -15,6 +15,10 @@ import { RowActions, RowButton, RowDelete, rowActionsCell } from "@/components/c
 import { Skeleton } from "@/components/cairn/skeleton";
 import { StatusBadge } from "@/components/cairn/status-badge";
 import { Table, TBody, TD, TH, THead, TRow } from "@/components/cairn/table";
+import { QueueDetailDialog } from "@/components/queues/queue-detail";
+import { QueueEnqueueDialog } from "@/components/queues/queue-enqueue";
+import { QueueForm } from "@/components/queues/queue-form";
+import { Button } from "@/components/ui/button";
 import { useToast } from "@/components/ui/toast";
 import { ok, rest } from "@/data/api";
 import { useCapabilities } from "@/data/session";
@@ -41,6 +45,9 @@ function Queues() {
     queryFn: () => ok(rest.GET("/queues")),
     refetchInterval: 5_000,
   });
+  const [editing, setEditing] = useState<IngestionQueue | "new" | null>(null);
+  const [enqueuing, setEnqueuing] = useState<IngestionQueue | null>(null);
+  const [inspecting, setInspecting] = useState<IngestionQueue | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<IngestionQueue | null>(null);
   const done = async () => qc.invalidateQueries({ queryKey: ["queues"] });
 
@@ -93,6 +100,17 @@ function Queues() {
     <div className="flex flex-col gap-4 p-6">
       <div className="flex items-baseline justify-between">
         <h1 className="text-xl font-semibold">{m.nav_queues()}</h1>
+        <RoleGate have={caps} need="operate">
+          {(blocked) => (
+            <Button
+              disabled={!!blocked}
+              title={blocked ?? undefined}
+              onClick={() => setEditing("new")}
+            >
+              {m.queue_new()}
+            </Button>
+          )}
+        </RoleGate>
       </div>
       {list.isPending ? (
         <Skeleton className="h-32 w-full" />
@@ -130,7 +148,13 @@ function Queues() {
                   <TD priority="primary" className="font-medium whitespace-nowrap">
                     <div className="flex flex-col gap-0.5">
                       <span className="inline-flex items-center gap-2">
-                        {q.name}
+                        <button
+                          type="button"
+                          className="text-left hover:underline"
+                          onClick={() => setInspecting(q)}
+                        >
+                          {q.name}
+                        </button>
                         {q.scope ? (
                           <span className="rounded bg-muted px-1.5 py-0.5 text-xs font-normal text-muted-foreground">
                             {q.scope}
@@ -180,29 +204,40 @@ function Queues() {
                     {formatQueueBytes(q.backlogBytes)}
                   </TD>
                   <TD priority="status" className={rowActionsCell}>
-                    <RoleGate have={caps} need="operate">
-                      {(blocked) =>
-                        blocked ? (
-                          <RowActions>
-                            <span className="px-2 text-xs text-muted-foreground">{blocked}</span>
-                          </RowActions>
-                        ) : (
-                          <RowActions>
-                            <RowButton
-                              onClick={() => togglePause.mutate(q)}
-                              disabled={togglePause.isPending || q.deleting}
-                            >
-                              {q.paused ? m.queue_resume() : m.queue_pause()}
+                    <RowActions>
+                      <RowButton onClick={() => setInspecting(q)}>{m.queue_inspect()}</RowButton>
+                      <RoleGate have={caps} need="invoke">
+                        {(blocked) =>
+                          blocked ? null : (
+                            <RowButton onClick={() => setEnqueuing(q)} disabled={q.deleting}>
+                              {m.queue_enqueue()}
                             </RowButton>
-                            <RowDelete
-                              label={`${m.queue_delete()} ${q.name}`}
-                              title={m.queue_delete()}
-                              onClick={() => setConfirmDelete(q)}
-                            />
-                          </RowActions>
-                        )
-                      }
-                    </RoleGate>
+                          )
+                        }
+                      </RoleGate>
+                      <RoleGate have={caps} need="operate">
+                        {(blocked) =>
+                          blocked ? null : (
+                            <>
+                              <RowButton onClick={() => setEditing(q)} disabled={q.deleting}>
+                                {m.queue_edit_short()}
+                              </RowButton>
+                              <RowButton
+                                onClick={() => togglePause.mutate(q)}
+                                disabled={togglePause.isPending || q.deleting}
+                              >
+                                {q.paused ? m.queue_resume() : m.queue_pause()}
+                              </RowButton>
+                              <RowDelete
+                                label={`${m.queue_delete()} ${q.name}`}
+                                title={m.queue_delete()}
+                                onClick={() => setConfirmDelete(q)}
+                              />
+                            </>
+                          )
+                        }
+                      </RoleGate>
+                    </RowActions>
                   </TD>
                 </TRow>
               ))}
@@ -210,6 +245,18 @@ function Queues() {
           </Table>
         </>
       )}
+      {editing ? (
+        <QueueForm
+          initial={editing === "new" ? undefined : editing}
+          onClose={() => setEditing(null)}
+        />
+      ) : null}
+      {enqueuing ? (
+        <QueueEnqueueDialog queue={enqueuing} onClose={() => setEnqueuing(null)} />
+      ) : null}
+      {inspecting ? (
+        <QueueDetailDialog queue={inspecting} onClose={() => setInspecting(null)} />
+      ) : null}
       {confirmDelete ? (
         <ConfirmDialog
           open
