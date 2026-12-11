@@ -14,7 +14,7 @@ import { ok, rest } from "@/data/api";
 import { useCapabilities } from "@/data/session";
 import { m } from "@/paraglide/messages";
 
-const COMMAND = "cd sdk/typescript && npm run example";
+const COMMAND = "npm install @cairnflow/sdk && node server.ts";
 
 export function Onboarding() {
   const qc = useQueryClient();
