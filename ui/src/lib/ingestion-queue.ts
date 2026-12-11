@@ -127,7 +127,8 @@ export function buildEnqueueCurlSnippet(opts: {
     `  -H "Content-Type: application/json" \\`,
   ];
   if (opts.idempotencyKey) {
-    lines.push(`  -H "Idempotency-Key: ${opts.idempotencyKey.replace(/"/g, '\\"')}" \\`);
+    const safeIdemp = opts.idempotencyKey.replace(/[\\"$`]/g, "\\$&");
+    lines.push(`  -H "Idempotency-Key: ${safeIdemp}" \\`);
   }
   lines.push(`  -d '${body.replace(/'/g, "'\\''")}'`);
   return lines.join("\n");

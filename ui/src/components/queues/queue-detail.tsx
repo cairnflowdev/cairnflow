@@ -21,7 +21,7 @@ import { Label } from "@/components/ui/label";
 import { useToast } from "@/components/ui/toast";
 import { ok, rest } from "@/data/api";
 import type { components } from "@/data/api.gen";
-import { queries } from "@/data/queries";
+import { invocationList, queries } from "@/data/queries";
 import { run } from "@/data/run";
 import { useCapabilities } from "@/data/session";
 import { type BulkOp, fixedPages } from "@/lib/bulk";
@@ -36,8 +36,8 @@ interface DlqRow {
   id: string;
   class: string;
   key: string | null;
-  idempotency_key: string | null;
-  failure_code: number | null;
+  idempotency_key?: string | null;
+  failure_code?: number | null;
   failure_message: string | null;
   created_at: string | number | null;
 }
@@ -59,22 +59,51 @@ export function QueueDetailDialog({
   const [preview, setPreview] = useState<AdvanceResult | null>(null);
   const [bulkOp, setBulkOp] = useState<{ op: BulkOp; ids: string[] } | null>(null);
 
+  // Scoped or keyed queues stamp `queue/<id>/...` on spawned invocations; unscoped, unkeyed
+  // queues leave `idempotency_key` NULL, so we fall back to a read-only target view there.
+  const hasExactAttribution = Boolean(queue.scope || queue.target.key);
+  const parsedPastChunk = /^\d+$/.test(pastChunk.trim()) ? Number(pastChunk.trim()) : null;
+  const validPastChunk = parsedPastChunk !== null && Number.isSafeInteger(parsedPastChunk);
+
   const dlq = useQuery({
-    queryKey: ["queue-dlq", queue.id, queue.target.service, queue.target.handler, queue.scope],
+    queryKey: [
+      "queue-dlq",
+      hasExactAttribution ? "exact" : "target",
+      queue.id,
+      queue.target.service,
+      queue.target.handler,
+      queue.scope,
+    ],
     queryFn: () =>
-      run<DlqRow>(queries.queueFailures(queue.id, queue.target.service, queue.target.handler, 100)),
-    enabled: Boolean(queue.id),
+      hasExactAttribution
+        ? run<DlqRow>(
+            queries.queueFailures(queue.id, queue.target.service, queue.target.handler, 100),
+          )
+        : run<DlqRow>(
+            invocationList(
+              {
+                service: queue.target.service,
+                handler: queue.target.handler,
+                classes: ["paused", "failed"],
+              },
+              "created",
+              100,
+            ),
+          ),
+    enabled: tab === "dlq" && (!hasExactAttribution || Boolean(queue.id)),
     refetchInterval: 5_000,
   });
 
-  // Strict queue attribution only (`queue/<id>/...`); never fall back to unrelated target runs.
   const rows = dlq.data?.rows ?? [];
   const pausedIds = rows.filter((r) => r.class === "paused").map((r) => r.id);
   const failedIds = rows.filter((r) => r.class === "failed").map((r) => r.id);
 
   const advance = useMutation({
     mutationFn: (apply: boolean) => {
-      const body = { pastChunk: Number(pastChunk) || 0, apply };
+      if (parsedPastChunk === null || !Number.isSafeInteger(parsedPastChunk)) {
+        return Promise.reject(new Error("Enter a valid non-negative integer sequence number"));
+      }
+      const body = { pastChunk: parsedPastChunk, apply };
       return queue.scope
         ? ok(
             rest.POST("/scope/{scope}/queues/{name}/advance", {
@@ -129,7 +158,13 @@ export function QueueDetailDialog({
           onChange={setTab}
           options={[
             { value: "overview", label: m.queue_tab_overview() },
-            { value: "dlq", label: m.queue_tab_dlq({ n: String(rows.length) }) },
+            {
+              value: "dlq",
+              label:
+                dlq.data !== undefined
+                  ? m.queue_tab_dlq({ n: String(rows.length) })
+                  : m.queue_tab_dlq_plain(),
+            },
           ]}
         />
 
@@ -204,14 +239,17 @@ export function QueueDetailDialog({
                             type="number"
                             min={0}
                             value={pastChunk}
-                            onChange={(e) => setPastChunk(e.target.value)}
+                            onChange={(e) => {
+                              setPastChunk(e.target.value);
+                              setPreview(null);
+                            }}
                             className="w-40"
                           />
                         </div>
                         <Button
                           type="button"
                           variant="outline"
-                          disabled={!!blocked || advance.isPending}
+                          disabled={!!blocked || advance.isPending || !validPastChunk}
                           onClick={() => advance.mutate(false)}
                         >
                           {m.queue_advance_preview()}
@@ -220,7 +258,7 @@ export function QueueDetailDialog({
                           <Button
                             type="button"
                             variant="destructive"
-                            disabled={!!blocked || advance.isPending}
+                            disabled={!!blocked || advance.isPending || !validPastChunk}
                             onClick={() => advance.mutate(true)}
                           >
                             {m.queue_advance_apply()}
@@ -254,6 +292,30 @@ export function QueueDetailDialog({
               <QueryState q={dlq}>
                 {() => (
                   <>
+                    {!hasExactAttribution ? (
+                      <div
+                        role="status"
+                        className="flex items-start justify-between gap-2 rounded-md border border-border bg-muted px-3 py-2 text-xs text-muted-foreground"
+                      >
+                        <p>
+                          {m.queue_dlq_target_fallback({
+                            target: `${queue.target.service}/${queue.target.handler}`,
+                          })}
+                        </p>
+                        <Link
+                          to="/invocations"
+                          search={{
+                            service: queue.target.service,
+                            handler: queue.target.handler,
+                          }}
+                          className="shrink-0 text-primary underline-offset-4 hover:underline"
+                          onClick={onClose}
+                        >
+                          {m.nav_invocations()}
+                        </Link>
+                      </div>
+                    ) : null}
+
                     {pausedIds.length > 0 && (queue.maxInFlight > 0 || queue.target.key) ? (
                       <div
                         role="status"
@@ -264,7 +326,7 @@ export function QueueDetailDialog({
                       </div>
                     ) : null}
 
-                    {rows.length > 0 ? (
+                    {hasExactAttribution && rows.length > 0 ? (
                       <RoleGate have={caps} need="operate">
                         {(blocked) => (
                           <div className="flex flex-wrap gap-2">

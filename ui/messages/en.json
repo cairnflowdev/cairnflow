@@ -438,6 +438,8 @@
   "queue_tab_curl": "cURL",
   "queue_tab_overview": "Overview",
   "queue_tab_dlq": "Failed & Paused ({n})",
+  "queue_tab_dlq_plain": "Failed & Paused",
+  "queue_dlq_target_fallback": "Unscoped, unkeyed queues do not stamp a per-queue idempotency key. Showing paused and failed runs for {target} (bulk actions are disabled here; manage them in Invocations).",
   "queue_dlq_empty": "No paused or failed invocations attributed to this queue.",
   "queue_dlq_open_invocations": "View all paused or failed runs for {target} in Invocations",
   "queue_dlq_lock_warning": "{n} paused invocation(s) still hold live slots (and virtual object locks / scoped max in-flight). Deploy a fix and resume, or cancel to free capacity.",

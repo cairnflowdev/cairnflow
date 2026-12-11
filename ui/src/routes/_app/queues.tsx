@@ -47,8 +47,11 @@ function Queues() {
   });
   const [editing, setEditing] = useState<IngestionQueue | "new" | null>(null);
   const [enqueuing, setEnqueuing] = useState<IngestionQueue | null>(null);
-  const [inspecting, setInspecting] = useState<IngestionQueue | null>(null);
+  const [inspectingKey, setInspectingKey] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<IngestionQueue | null>(null);
+  const inspecting = inspectingKey
+    ? (list.data?.queues.find((q) => queueRowKey(q) === inspectingKey) ?? null)
+    : null;
   const done = async () => qc.invalidateQueries({ queryKey: ["queues"] });
 
   const togglePause = useMutation({
@@ -151,7 +154,7 @@ function Queues() {
                         <button
                           type="button"
                           className="text-left hover:underline"
-                          onClick={() => setInspecting(q)}
+                          onClick={() => setInspectingKey(queueRowKey(q))}
                         >
                           {q.name}
                         </button>
@@ -205,7 +208,9 @@ function Queues() {
                   </TD>
                   <TD priority="status" className={rowActionsCell}>
                     <RowActions>
-                      <RowButton onClick={() => setInspecting(q)}>{m.queue_inspect()}</RowButton>
+                      <RowButton onClick={() => setInspectingKey(queueRowKey(q))}>
+                        {m.queue_inspect()}
+                      </RowButton>
                       <RoleGate have={caps} need="invoke">
                         {(blocked) =>
                           blocked ? null : (
@@ -255,7 +260,7 @@ function Queues() {
         <QueueEnqueueDialog queue={enqueuing} onClose={() => setEnqueuing(null)} />
       ) : null}
       {inspecting ? (
-        <QueueDetailDialog queue={inspecting} onClose={() => setInspecting(null)} />
+        <QueueDetailDialog queue={inspecting} onClose={() => setInspectingKey(null)} />
       ) : null}
       {confirmDelete ? (
         <ConfirmDialog
