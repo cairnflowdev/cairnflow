@@ -818,18 +818,30 @@ impl<S: RangeStore> Engine<S> {
                 }
             }
             if let InvocationStatus::Failed { code, message } = &status {
-                if let Some(first) = inv.machine.journal().get(0) {
-                    let now_ms = self.clock.wall_ms();
-                    self.stage_queue_failure_routes(
-                        &mut b.muts,
-                        &inv.id,
-                        &inv.target,
-                        first,
-                        *code,
-                        message,
-                        now_ms,
-                    )
-                    .await?;
+                // Cooperative cancel (`?mode=signal` → SDK exits with 409 after CANCEL signal)
+                // is an explicit operator cancellation, not a processing failure (RFC 0003 §5.2).
+                let signal_cancelled = *code == 409
+                    && inv.settled_signals().iter().any(|s| {
+                        matches!(
+                            s,
+                            cairn_protocol::pb::signal_notification_message::SignalId::Idx(idx)
+                                if *idx == cairn_protocol::pb::BuiltInSignal::Cancel as u32
+                        )
+                    });
+                if !signal_cancelled {
+                    if let Some(first) = inv.machine.journal().get(0) {
+                        let now_ms = self.clock.wall_ms();
+                        self.stage_queue_failure_routes(
+                            &mut b.muts,
+                            &inv.id,
+                            &inv.target,
+                            first,
+                            *code,
+                            message,
+                            now_ms,
+                        )
+                        .await?;
+                    }
                 }
             }
             // Leaves the queue **in the same commit**: previously

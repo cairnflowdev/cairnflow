@@ -1203,6 +1203,7 @@ pub fn internal_router(state: AppState) -> HttpRouter {
             "/internal/queues/counts",
             get(queues::internal_queue_counts),
         )
+        .route("/internal/queues/dlq", post(queues::internal_queue_dlq))
         .route(
             "/internal/query/scan",
             post(crate::query::http::internal_scan),

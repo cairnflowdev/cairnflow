@@ -1313,17 +1313,37 @@ async fn outbox_fire<'c>(
     }
 }
 
-/// Replaces an inline DLQ envelope's `input`/`inputBase64` with `null` and `inputTruncated: true`
-/// so tenants with a small `max-payload` cap still receive failure metadata instead of a 413 drop.
+/// Truncates a DLQ envelope on HTTP `413` by stripping `input`/`inputBase64` and capping
+/// `error.message` to 1 KiB so tenants with a small `max-payload` cap still receive failure metadata.
 fn truncate_dlq_envelope_input(raw: &[u8]) -> Option<Bytes> {
     let mut v: serde_json::Value = serde_json::from_slice(raw).ok()?;
     let obj = v.as_object_mut()?;
-    if obj.get("inputTruncated").and_then(|b| b.as_bool()) == Some(true) {
+    let mut changed = false;
+    if obj.get("inputTruncated").and_then(|b| b.as_bool()) != Some(true) {
+        obj.remove("inputBase64");
+        obj.insert("input".into(), serde_json::Value::Null);
+        obj.insert("inputTruncated".into(), serde_json::Value::Bool(true));
+        changed = true;
+    }
+    if let Some(msg) = obj
+        .get_mut("error")
+        .and_then(|e| e.as_object_mut())
+        .and_then(|e| e.get_mut("message"))
+    {
+        if let Some(s) = msg.as_str() {
+            if s.len() > 1024 {
+                let mut end = 1024;
+                while end > 0 && !s.is_char_boundary(end) {
+                    end -= 1;
+                }
+                *msg = serde_json::Value::String(s[..end].to_string());
+                changed = true;
+            }
+        }
+    }
+    if !changed {
         return None;
     }
-    obj.remove("inputBase64");
-    obj.insert("input".into(), serde_json::Value::Null);
-    obj.insert("inputTruncated".into(), serde_json::Value::Bool(true));
     serde_json::to_vec(&v).ok().map(Bytes::from)
 }
 
@@ -1351,12 +1371,25 @@ async fn outbox_queue_dlq(
         engine.drop_outbox(row).await?;
         return Ok(Gathered::Handled);
     };
-    let scope = parse_ident(
-        dlq.scope.as_deref(),
-        "scope",
-        &dlq.failed_invocation,
-        Scope::new,
-    );
+    let scope = match dlq.scope.as_deref() {
+        None => None,
+        Some(raw) => match Scope::new(raw) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                tracing::warn!(
+                    invocation = %inv_hex,
+                    source_queue = %dlq.source_queue,
+                    dlq_queue = %dlq.dlq_queue,
+                    scope = %raw,
+                    error = %e,
+                    "dropping QueueDlq outbox row: invalid scope identifier"
+                );
+                crate::metrics::queues::dlq_dropped();
+                engine.drop_outbox(row).await?;
+                return Ok(Gathered::Handled);
+            }
+        },
+    };
     let source_queue = dlq.source_queue.clone();
     let dlq_queue = dlq.dlq_queue.clone();
     let idemp_key = format!("dlq/{inv_hex}");
@@ -1445,7 +1478,7 @@ async fn outbox_queue_fire<'c>(
         &q.queue,
         LimitKey::parse,
     );
-    let target = Target {
+    let mut target = Target {
         tenant,
         scope,
         service: q.service.clone(),
@@ -1459,7 +1492,26 @@ async fn outbox_queue_fire<'c>(
         return Ok(Gathered::Left);
     }
 
+    let svc_ty = dep.service(&target.service).map(|s| s.ty);
     let workflow = kind_of(ctx.deployments, &target) == InvocationKind::WorkflowRun;
+    if workflow && target.object_key.is_empty() {
+        if let Some(idem) = q.idempotency_key.as_deref() {
+            if idem.starts_with("dlq-cb/") {
+                target.object_key = idem.to_string();
+            }
+        }
+    }
+    if svc_ty == Some(crate::discovery::ServiceType::VirtualObject) && target.object_key.is_empty()
+    {
+        tracing::warn!(
+            queue = %hex(&q.queue),
+            service = %q.service,
+            handler = %q.handler,
+            "dropping queue fire for VirtualObject target without object_key"
+        );
+        engine.drop_outbox(row).await?;
+        return Ok(Gathered::Handled);
+    }
     let (key, callee, idem_key) = if workflow {
         let Some(callee) = workflow_run_id(&target) else {
             tracing::warn!(
@@ -1476,7 +1528,7 @@ async fn outbox_queue_fire<'c>(
             &target.tenant,
             target.scope(),
             &q.service,
-            &q.object_key,
+            &target.object_key,
             q.idempotency_key.as_deref(),
         ) else {
             tracing::warn!(
@@ -1494,7 +1546,7 @@ async fn outbox_queue_fire<'c>(
                 target.scope(),
                 &q.service,
                 &q.handler,
-                &q.object_key,
+                &target.object_key,
                 idem,
             ),
             None => cairn_store::queue_run_id(&q.queue, 0, q.fire_seq as u64),
@@ -1511,7 +1563,7 @@ async fn outbox_queue_fire<'c>(
             callee,
             service: q.service,
             handler: q.handler,
-            object_key: q.object_key,
+            object_key: target.object_key,
             parameter: q.parameter,
             reply_to: None,
             idempotency_key: idem_key,

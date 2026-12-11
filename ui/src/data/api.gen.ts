@@ -5190,7 +5190,7 @@ export interface components {
       /** An enabled migration gate: the `queues/table` gate (durable ingestion queues) */
       queues: boolean;
       /** An enabled migration gate: the `queues/dlq` gate (opt-in physical DLQ queues and failure callbacks) */
-      queuesDlq?: boolean;
+      queuesDlq: boolean;
     };
     /** The GC plan (read-only — deletes nothing) */
     GcPlan: {

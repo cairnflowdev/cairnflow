@@ -1670,8 +1670,70 @@ impl QueueIngress {
 
     /// Internal enqueue path used exclusively by `OutboxEntry::QueueDlq` (RFC 0003) to append
     /// a structured failure envelope with the loop-prevention header `cairnflow-dlq-origin`.
+    /// When the target DLQ partition is led by a peer node, forwards over the HMAC-signed
+    /// `POST /internal/queues/dlq` internal endpoint (single hop).
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn enqueue_dlq(
+        &self,
+        tenant: cairn_store::TenantId,
+        scope: Option<Scope>,
+        dlq_queue: String,
+        source_queue: String,
+        key: Option<String>,
+        payload: Bytes,
+        idempotency_key: String,
+    ) -> Result<QueueEnqueueAck, QueueIngressError> {
+        let pk = cairn_store::partition_key_for_queue(&tenant, scope.as_ref(), &dlq_queue);
+        let partition = self.state.router.cluster.partition_of_key(pk);
+        if let Some(addr) = super::forward::leader_address(&self.state, partition) {
+            return self
+                .forward_dlq_to_leader(
+                    &addr,
+                    tenant,
+                    scope,
+                    dlq_queue,
+                    source_queue,
+                    key,
+                    payload,
+                    idempotency_key,
+                )
+                .await;
+        }
+        let local_res = self
+            .enqueue_dlq_local(
+                tenant.clone(),
+                scope.clone(),
+                dlq_queue.clone(),
+                source_queue.clone(),
+                key.clone(),
+                payload.clone(),
+                idempotency_key.clone(),
+            )
+            .await;
+        if let Err(ref err) = local_res {
+            if err.status == StatusCode::SERVICE_UNAVAILABLE {
+                let partition = self.state.router.cluster.partition_of_key(pk);
+                if let Some(addr) = super::forward::leader_address(&self.state, partition) {
+                    return self
+                        .forward_dlq_to_leader(
+                            &addr,
+                            tenant,
+                            scope,
+                            dlq_queue,
+                            source_queue,
+                            key,
+                            payload,
+                            idempotency_key,
+                        )
+                        .await;
+                }
+            }
+        }
+        local_res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn enqueue_dlq_local(
         &self,
         tenant: cairn_store::TenantId,
         scope: Option<Scope>,
@@ -1700,6 +1762,79 @@ impl QueueIngress {
         self.enqueue_api(req, true)
             .await
             .map_err(QueueIngressError::from)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn forward_dlq_to_leader(
+        &self,
+        addr: &str,
+        tenant: cairn_store::TenantId,
+        scope: Option<Scope>,
+        dlq_queue: String,
+        source_queue: String,
+        key: Option<String>,
+        payload: Bytes,
+        idempotency_key: String,
+    ) -> Result<QueueEnqueueAck, QueueIngressError> {
+        let body = InternalQueueDlqReq {
+            tenant: (!tenant.is_default()).then(|| tenant.as_str().to_string()),
+            scope: scope.map(|s| s.as_str().to_string()),
+            dlq_queue,
+            source_queue,
+            key,
+            payload_base64: base64::engine::general_purpose::STANDARD.encode(&payload),
+            idempotency_key,
+        };
+        let bytes = serde_json::to_vec(&body).map_err(|e| {
+            QueueIngressError::from(ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("encode internal dlq request: {e}"),
+            ))
+        })?;
+        let Some(secret) = self.state.cluster_secret.as_ref() else {
+            return Err(QueueIngressError::from(ApiError(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "cannot forward dlq to peer leader without cluster secret".into(),
+            )));
+        };
+        let url = format!("{}/internal/queues/dlq", addr.trim_end_matches('/'));
+        let req = self
+            .state
+            .client
+            .post(url)
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .timeout(Duration::from_secs(10))
+            .body(bytes);
+        let resp = match secret.send(&self.state.client, req).await {
+            Ok(r) => r,
+            Err(e) => {
+                return Err(QueueIngressError::from(ApiError(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    format!("forward dlq to leader failed: {e}"),
+                )));
+            }
+        };
+        let status = resp.status();
+        let resp_bytes = resp.bytes().await.unwrap_or_default();
+        if status.is_success() {
+            let ack: InternalQueueDlqAck = serde_json::from_slice(&resp_bytes).map_err(|e| {
+                QueueIngressError::from(ApiError(
+                    StatusCode::BAD_GATEWAY,
+                    format!("decode internal dlq ack: {e}"),
+                ))
+            })?;
+            return Ok(QueueEnqueueAck {
+                start_seq: ack.start_seq,
+                end_seq: ack.end_seq,
+                tail_seq: ack.tail_seq,
+                deduplicated: ack.deduplicated,
+            });
+        }
+        let msg = serde_json::from_slice::<serde_json::Value>(&resp_bytes)
+            .ok()
+            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(String::from))
+            .unwrap_or_else(|| String::from_utf8_lossy(&resp_bytes).into_owned());
+        Err(QueueIngressError::from(ApiError(status, msg)))
     }
 
     async fn enqueue_api(
@@ -1821,6 +1956,65 @@ impl QueueIngress {
         )
         .await
     }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct InternalQueueDlqReq {
+    tenant: Option<String>,
+    scope: Option<String>,
+    dlq_queue: String,
+    source_queue: String,
+    key: Option<String>,
+    payload_base64: String,
+    idempotency_key: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct InternalQueueDlqAck {
+    start_seq: u64,
+    end_seq: u64,
+    tail_seq: u64,
+    deduplicated: bool,
+}
+
+/// `POST /internal/queues/dlq` — peer-forwarded single-hop DLQ enqueue on the partition leader.
+pub(super) async fn internal_queue_dlq(
+    State(st): State<AppState>,
+    Json(body): Json<InternalQueueDlqReq>,
+) -> ApiResult<Json<InternalQueueDlqAck>> {
+    let tenant = match body.tenant.as_deref() {
+        None => cairn_store::TenantId::default(),
+        Some(raw) => {
+            cairn_store::TenantId::new(raw).map_err(|e| bad(format!("invalid tenant: {e}")))?
+        }
+    };
+    let scope = match body.scope.as_deref() {
+        None => None,
+        Some(raw) => Some(Scope::new(raw).map_err(|e| bad(format!("invalid scope: {e}")))?),
+    };
+    let payload = base64::engine::general_purpose::STANDARD
+        .decode(&body.payload_base64)
+        .map_err(|e| bad(format!("invalid payloadBase64: {e}")))?;
+    let ack = QueueIngress::new(st)
+        .enqueue_dlq_local(
+            tenant,
+            scope,
+            body.dlq_queue,
+            body.source_queue,
+            body.key,
+            Bytes::from(payload),
+            body.idempotency_key,
+        )
+        .await
+        .map_err(|e| ApiError(e.status, e.message))?;
+    Ok(Json(InternalQueueDlqAck {
+        start_seq: ack.start_seq,
+        end_seq: ack.end_seq,
+        tail_seq: ack.tail_seq,
+        deduplicated: ack.deduplicated,
+    }))
 }
 
 #[cfg(test)]
