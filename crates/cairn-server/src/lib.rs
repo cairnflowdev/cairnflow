@@ -34,6 +34,7 @@ pub mod cli;
 pub(crate) mod clock_rate;
 pub mod control;
 pub mod ctl;
+pub mod dev;
 pub mod discovery;
 pub mod drainer;
 pub mod egress;
