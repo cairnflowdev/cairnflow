@@ -854,6 +854,49 @@ async fn ui_question_45() -> Result<()> {
     r
 }
 
+/// Question 46: paused or failed invocations attributed to one durable queue
+/// (`idempotency_key LIKE 'queue/<id>/%'`, queue detail inspector).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ui_question_46() -> Result<()> {
+    let fx = fixture(|_| {}).await?;
+    let r = common::within(Duration::from_secs(60), "question 46", async {
+        let (_, acme, _) = &fx.keys[0];
+        let (code, q) = call(
+            &fx.http,
+            acme,
+            fx.http
+                .put(format!("{}/scope/s1/queues/ingest", fx.url))
+                .json(&json!({
+                    "target": { "service": "Echo", "handler": "run" },
+                    "paused": true
+                })),
+        )
+        .await?;
+        ensure!(code == 200, "{code} {q}");
+        let qid = q["id"].as_str().unwrap_or_default().to_string();
+        ensure!(!qid.is_empty(), "missing queue id: {q}");
+
+        let (code, v) = call(
+            &fx.http,
+            acme,
+            fx.http.post(format!("{}/query", fx.url)).json(&json!({
+                "sql": "SELECT id, class, key, idempotency_key, failure_code, failure_message, created_at \
+                        FROM sys_invocation \
+                        WHERE service = $1 AND handler = $2 AND class IN ('paused', 'failed') AND idempotency_key LIKE $3 \
+                        ORDER BY created_at DESC, id \
+                        LIMIT $4",
+                "params": ["Echo", "run", format!("queue/{qid}/%"), 100]
+            })),
+        )
+        .await?;
+        ensure!(code == 200 && v["rows"] == json!([]), "{code} {v}");
+        Ok(())
+    })
+    .await;
+    fx.node.shutdown().await;
+    r
+}
+
 /// Each read endpoint of ingress and the query table answering the same question — or the reason
 /// there is none. A `—` row is a deliberate exclusion or work
 /// still to do.

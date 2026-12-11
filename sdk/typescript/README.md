@@ -72,6 +72,23 @@ nominal time, ms), `undefined` otherwise. Missed times (a node dead across sever
 **once** for the latest one, the rest go into `missed`. DST is taken literally: a time that does not
 exist does not fire, a repeated time fires twice — use UTC or avoid 1:00–3:00 local time.
 
+### Durable ingestion queues
+
+```ts
+await c.queues.put("enrich-docs", {
+  target: { service: "Enricher", handler: "process" },
+  ratePerSec: 20, burst: 40, batchSize: 10, batchWindowMs: 250,
+  maxInFlight: 8,                                     // requires scope: "llm"
+}, { scope: "llm" });
+await c.queues.enqueue("enrich-docs", [
+  { body: { docId: "d-1" }, headers: { "x-source": "webhook" } },
+], { scope: "llm", idempotencyKey: "batch-1" });
+```
+
+In a handler, `ctx.queue` is `{ name, startSeq, endSeq }` when the invocation was spawned by a
+durable queue (`undefined` otherwise), and `ctx.headers` is a read-only lowercase header map carrying
+the invocation's request/queue headers.
+
 The published package is `dist/` built by `npm pack` (`prepack`); inside the repo the code runs
 straight from `src/` with type stripping. `node scripts/smoke-pack.ts` installs the tarball outside
 the repo and runs it on Node 22/24.

@@ -79,7 +79,11 @@ def _parse_queue(headers: dict[str, str]) -> QueueMark | None:
     if not seq or ".." not in seq:
         return None
     parts = seq.split("..")
-    if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+    if (
+        len(parts) != 2
+        or not (parts[0].isascii() and parts[0].isdigit())
+        or not (parts[1].isascii() and parts[1].isdigit())
+    ):
         return None
     start_seq, end_seq = int(parts[0]), int(parts[1])
     if end_seq < start_seq:

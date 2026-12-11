@@ -63,6 +63,9 @@ from ._wire import (
     encode_set_state,
     encode_sleep,
 )
+from ._values import WIRE_SEGMENTED, Assembled, reusable_prefix
+from ._wire import SegmentRef
+from .errors import RunFailure, TerminalError
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,9 +75,6 @@ class QueueMark:
     name: str
     start_seq: int
     end_seq: int
-from ._values import WIRE_SEGMENTED, Assembled, reusable_prefix
-from ._wire import SegmentRef
-from .errors import RunFailure, TerminalError
 
 T = TypeVar("T")
 

@@ -63,6 +63,7 @@ function everyQuery(): [string, Query][] {
     ["state", queries.state(HOSTILE, HOSTILE)],
     ["objects", queries.objects(HOSTILE, 500)],
     ["promises", queries.promises(HOSTILE, HOSTILE)],
+    ["queueFailures", queries.queueFailures(ID, HOSTILE, HOSTILE, 100)],
   ];
   expect(fixed.map(([n]) => n).sort()).toEqual(Object.keys(queries).sort());
   // Queue variant with a scope (a different WHERE fragment).

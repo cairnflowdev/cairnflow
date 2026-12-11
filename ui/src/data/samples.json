@@ -174,5 +174,9 @@
   {
     "pq": 45,
     "sql": "SELECT name, service, handler, paused, backlog, in_flight, backlog_bytes, chunk_count, last_error FROM sys_queue ORDER BY backlog DESC, name"
+  },
+  {
+    "pq": 46,
+    "sql": "SELECT id, class, key, idempotency_key, failure_code, failure_message, created_at FROM sys_invocation WHERE service = 'Echo' AND handler = 'run' AND class IN ('paused', 'failed') AND idempotency_key LIKE 'queue/%' ORDER BY created_at DESC, id LIMIT 100"
   }
 ]
