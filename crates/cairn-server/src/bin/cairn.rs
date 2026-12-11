@@ -30,6 +30,9 @@ fn usage() -> ! {
         "cairn [--server URL] [--token KEY] [--json] <command>\n\
          \n\
          Commands:\n\
+         \x20 dev [--port 8080] [--host 127.0.0.1] start a local dev server + Console UI (/ui/)\n\
+         \x20     [--data-dir .cairn-dev | --ephemeral]\n\
+         \x20     [--sdk URL]... [--poll-ms 2000]  auto-discover and reload local SDK endpoints\n\
          \x20 register <uri>                       register an SDK deployment\n\
          \x20 deployments                          registered deployments (id, revision)\n\
          \x20 deployments rm <id>                  remove a deployment that is no longer a revision\n\
@@ -1179,6 +1182,61 @@ fn take_switch(args: &mut Vec<String>, flag: &str) -> bool {
     false
 }
 
+/// Parse flags for `cairn dev`.
+fn parse_dev_options(args: &mut Vec<String>) -> Result<cairn_server::dev::DevOptions> {
+    use cairn_server::dev::{DevOptions, DevStore, MIN_DEV_POLL_MS};
+
+    let mut opts = DevOptions::default();
+    if let Some(host) = take_flag(args, "--host")? {
+        if host.trim().is_empty() {
+            return Err(CliError("--host cannot be empty".into()));
+        }
+        opts.host = host;
+    }
+    if let Some(port_s) = take_flag(args, "--port")? {
+        opts.port = port_s
+            .parse::<u16>()
+            .map_err(|_| CliError(format!("invalid --port {port_s:?}: expected 0..=65535")))?;
+    }
+    let data_dir = take_flag(args, "--data-dir")?;
+    let ephemeral = take_switch(args, "--ephemeral");
+    if data_dir.is_some() && ephemeral {
+        return Err(CliError(
+            "--data-dir and --ephemeral cannot be used together".into(),
+        ));
+    }
+    if ephemeral {
+        opts.store = DevStore::Ephemeral;
+    } else if let Some(dir) = data_dir {
+        if dir.trim().is_empty() {
+            return Err(CliError("--data-dir cannot be empty".into()));
+        }
+        opts.store = DevStore::DataDir(std::path::PathBuf::from(dir));
+    }
+    while let Some(sdk) = take_flag(args, "--sdk")? {
+        let trimmed = sdk.trim();
+        if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+            return Err(CliError(format!(
+                "invalid --sdk URL {sdk:?}: must start with http:// or https://"
+            )));
+        }
+        opts.sdk_urls.push(trimmed.to_string());
+    }
+    if let Some(poll_s) = take_flag(args, "--poll-ms")? {
+        let ms = poll_s
+            .parse::<u64>()
+            .map_err(|_| CliError(format!("invalid --poll-ms {poll_s:?}: expected integer")))?;
+        if ms < MIN_DEV_POLL_MS {
+            return Err(CliError(format!(
+                "--poll-ms must be at least {MIN_DEV_POLL_MS}"
+            )));
+        }
+        opts.poll_interval = std::time::Duration::from_millis(ms);
+    }
+    reject_remaining(args)?;
+    Ok(opts)
+}
+
 async fn run() -> Result<()> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     if matches!(args.first().map(String::as_str), Some("--version" | "-V")) {
@@ -1208,6 +1266,10 @@ async fn run() -> Result<()> {
     }
     let cmd = args.remove(0);
     match cmd.as_str() {
+        "dev" => {
+            let opts = parse_dev_options(&mut args)?;
+            cairn_server::dev::run_dev(opts).await.map_err(CliError)
+        }
         "register" => {
             let uri = args.first().cloned().unwrap_or_else(|| usage());
             let body = serde_json::to_vec(&serde_json::json!({ "uri": uri }))?;
@@ -2346,5 +2408,60 @@ mod tests {
             rendered.contains("on_failure=Alerts/onFailed:ops"),
             "{rendered}"
         );
+    }
+
+    #[test]
+    fn parse_dev_options_handles_defaults_flags_and_rejects_conflicts() {
+        use cairn_server::dev::{
+            DevStore, DEFAULT_DEV_DATA_DIR, DEFAULT_DEV_HOST, DEFAULT_DEV_POLL_MS, DEFAULT_DEV_PORT,
+        };
+
+        let mut empty = Vec::new();
+        let def = parse_dev_options(&mut empty).unwrap();
+        assert_eq!(def.host, DEFAULT_DEV_HOST);
+        assert_eq!(def.port, DEFAULT_DEV_PORT);
+        assert_eq!(
+            def.store,
+            DevStore::DataDir(std::path::PathBuf::from(DEFAULT_DEV_DATA_DIR))
+        );
+        assert!(def.sdk_urls.is_empty());
+        assert_eq!(def.poll_interval.as_millis() as u64, DEFAULT_DEV_POLL_MS);
+
+        let mut custom = vec![
+            "--host=0.0.0.0".into(),
+            "--port".into(),
+            "9090".into(),
+            "--ephemeral".into(),
+            "--sdk".into(),
+            "http://127.0.0.1:9080".into(),
+            "--sdk=http://localhost:9081".into(),
+            "--poll-ms".into(),
+            "500".into(),
+        ];
+        let parsed = parse_dev_options(&mut custom).unwrap();
+        assert_eq!(parsed.host, "0.0.0.0");
+        assert_eq!(parsed.port, 9090);
+        assert_eq!(parsed.store, DevStore::Ephemeral);
+        assert_eq!(
+            parsed.sdk_urls,
+            vec!["http://127.0.0.1:9080", "http://localhost:9081"]
+        );
+        assert_eq!(parsed.poll_interval.as_millis(), 500);
+
+        let mut conflict = vec!["--data-dir".into(), "./tmp".into(), "--ephemeral".into()];
+        let err = parse_dev_options(&mut conflict).unwrap_err();
+        assert!(err.0.contains("cannot be used together"), "{}", err.0);
+
+        let mut bad_sdk = vec!["--sdk".into(), "localhost:9080".into()];
+        let err = parse_dev_options(&mut bad_sdk).unwrap_err();
+        assert!(err.0.contains("must start with http://"), "{}", err.0);
+
+        let mut bad_poll = vec!["--poll-ms".into(), "10".into()];
+        let err = parse_dev_options(&mut bad_poll).unwrap_err();
+        assert!(err.0.contains("at least 100"), "{}", err.0);
+
+        let mut typo = vec!["--ephemral".into()];
+        let err = parse_dev_options(&mut typo).unwrap_err();
+        assert!(err.0.contains("unknown flag: --ephemral"), "{}", err.0);
     }
 }
