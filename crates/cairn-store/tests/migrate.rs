@@ -1346,7 +1346,11 @@ async fn fresh_bucket_enables_queues_gate_and_min_binary_13() {
         .unwrap();
     let encoded = String::from_utf8(cv.encode()).unwrap();
     assert!(
-        cv.queues_on() && cv.queues_dlq_on() && cv.min_binary >= 14 && encoded.contains("queues=on\n") && encoded.contains("queues_dlq=on\n"),
+        cv.queues_on()
+            && cv.queues_dlq_on()
+            && cv.min_binary >= 14
+            && encoded.contains("queues=on\n")
+            && encoded.contains("queues_dlq=on\n"),
         "expected queues=on, queues_dlq=on and min_binary >= 14 on fresh bucket, got:\n{encoded}"
     );
 }

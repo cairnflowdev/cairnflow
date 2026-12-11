@@ -445,7 +445,7 @@ async fn parked_first_turn_does_not_spend_attempt() -> Result<()> {
     let work = target("Work", "run", Some("acme"), "");
 
     {
-        let rt = start(&root, &d, Some(rules(&[("acme", 0)], 1)), wait).await?;
+        let rt = start(&root, &d, Some(rules(&[("acme", 0)], 1)), wait.clone()).await?;
         let out = rt
             .submit(id(1), work.clone(), None, None, Bytes::from_static(b"{}"))
             .await?;

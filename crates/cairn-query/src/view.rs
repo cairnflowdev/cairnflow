@@ -978,13 +978,13 @@ const QUEUE: ViewSpec = ViewSpec {
         ),
         v(
             "on_failure_service",
-            "onFailure.service",
+            "/onFailure/service",
             Str,
             "opt-in failure callback service (RFC 0003)",
         ),
         v(
             "on_failure_handler",
-            "onFailure.handler",
+            "/onFailure/handler",
             Str,
             "opt-in failure callback handler (RFC 0003)",
         ),

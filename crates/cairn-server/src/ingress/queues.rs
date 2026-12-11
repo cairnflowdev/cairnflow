@@ -1029,8 +1029,7 @@ async fn enqueue_tail(
                 )));
             }
             let is_reserved = k.to_ascii_lowercase().starts_with("cairnflow-");
-            let allowed_internal =
-                allow_dlq_origin && k == cairn_engine::queue::HDR_DLQ_ORIGIN;
+            let allowed_internal = allow_dlq_origin && k == cairn_engine::queue::HDR_DLQ_ORIGIN;
             if is_reserved && !allowed_internal {
                 return Err(bad(format!(
                     "messages[{idx}] header {k:?} uses reserved prefix \"cairnflow-\""

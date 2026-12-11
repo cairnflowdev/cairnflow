@@ -1910,7 +1910,7 @@ async fn background_turn_waiting_for_object_lock_does_not_give_up_after_wait_cap
     // First leader: one turn holds the lock of object `k` and stands still; N more join
     // the same object's line. Then the leader steps down.
     {
-        let rt = spawn_runtime_with(&root, registry_for(endpoint.clone()), wait)?;
+        let rt = spawn_runtime_with(&root, registry_for(endpoint.clone()), wait.clone())?;
         let h = rt.clone();
         tokio::spawn(async move {
             let _ = h
@@ -2439,7 +2439,7 @@ async fn retry_cancelled_while_waiting_for_permit_does_not_spend_attempt() -> Re
     };
     let start = |acme: u32| {
         let registry = Registry::new();
-        let rt = spawn_runtime_with(&root, registry.clone(), wait);
+        let rt = spawn_runtime_with(&root, registry.clone(), wait.clone());
         let d = with_max(endpoint.clone());
         async move {
             let rt = rt?;
@@ -2530,7 +2530,7 @@ async fn fire_not_counted_as_attempt_still_backs_off() -> Result<()> {
     let wait = limits(Some(Duration::from_millis(300)));
     let start = || {
         let registry = Registry::new();
-        let rt = spawn_runtime_with(&root, registry.clone(), wait);
+        let rt = spawn_runtime_with(&root, registry.clone(), wait.clone());
         let d = deployment(endpoint.clone());
         async move {
             let rt = rt?;
@@ -2613,7 +2613,7 @@ async fn background_turn_parked_for_budget_does_not_spend_attempt() -> Result<()
     {
         let registry = Registry::new();
         registry.upsert(with_max(endpoint.clone()));
-        let rt = spawn_runtime_with(&root, registry, wait)?;
+        let rt = spawn_runtime_with(&root, registry, wait.clone())?;
         rt.set_rules(rules(&[("acme", 1)])).await?;
         let h = rt.clone();
         tokio::spawn(async move {
