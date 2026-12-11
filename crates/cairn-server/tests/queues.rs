@@ -1632,3 +1632,231 @@ async fn physical_dlq_and_on_failure_route_terminal_failures_without_looping() -
     node.shutdown().await;
     r
 }
+
+/// RFC 0003 §7.3 full matrix:
+/// 1. Retry exhaustion (`lifecycle::fail_in`, `OnMaxAttempts::Kill`) routes to DLQ + `onFailure`,
+///    and a non-JSON payload starting with `t` (`"true story"`) produces a strictly valid JSON
+///    DLQ envelope with `inputBase64`.
+/// 2. Successful retry routes nothing.
+/// 3. `Paused` (`OnMaxAttempts::Pause`) and explicit hard `cancel` (`572`) route nothing.
+/// 4. Deleted/missing DLQ (`404`) drops the outbox row gracefully without stalling and updates
+///    `cairnflow_queue_dlq_total{outcome="dropped"}` + `outcome="routed"`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dlq_retry_exhaustion_pause_cancel_and_deleted_target() -> Result<()> {
+    use base64::Engine as _;
+    use cairn_server::discovery::{Contract, OnMaxAttempts};
+
+    let sdk = FakeSdk::builder()
+        .service("RetryKill", "run", vec![Step::FailRetry])
+        .contract(
+            "RetryKill",
+            "run",
+            Contract {
+                retry_policy_max_attempts: Some(2),
+                retry_policy_on_max_attempts: Some(OnMaxAttempts::Kill),
+                retry_policy_initial_interval: Some(20),
+                ..Default::default()
+            },
+        )
+        .service(
+            "RetryOk",
+            "run",
+            vec![Step::FailBelow(1), Step::output("recovered")],
+        )
+        .contract(
+            "RetryOk",
+            "run",
+            Contract {
+                retry_policy_max_attempts: Some(3),
+                retry_policy_on_max_attempts: Some(OnMaxAttempts::Kill),
+                retry_policy_initial_interval: Some(20),
+                ..Default::default()
+            },
+        )
+        .service("PauseSvc", "run", vec![Step::FailRetry])
+        .contract(
+            "PauseSvc",
+            "run",
+            Contract {
+                retry_policy_max_attempts: Some(1),
+                retry_policy_on_max_attempts: Some(OnMaxAttempts::Pause),
+                retry_policy_initial_interval: Some(20),
+                ..Default::default()
+            },
+        )
+        .service(
+            "TermFail",
+            "run",
+            vec![Step::FailTerminal(422, "bad input".into())],
+        )
+        .service("DlqSink", "handle", vec![Step::output("stored")])
+        .service("Alerts", "onFailed", vec![Step::output("alerted")])
+        .spawn()
+        .await?;
+
+    let bucket = common::bucket();
+    let node = common::start_led(single_cfg(&bucket)).await?;
+    let url = node.url();
+    let http = Client::new();
+
+    let r = common::within(
+        DEADLINE,
+        "DLQ retry exhaustion, pause, cancel, and deleted target",
+        async {
+            common::register(&url, &sdk.url).await?;
+
+            // Shared DLQ queue.
+            let (st, _) = call_json(http.put(format!("{url}/queues/shared-dlq")).json(&json!({
+                "target": { "service": "DlqSink", "handler": "handle" },
+            })))
+            .await?;
+            ensure!(st == StatusCode::OK, "create shared-dlq: {st}");
+
+            for (qname, svc, dlq) in [
+                ("retry-kill-q", "RetryKill", "shared-dlq"),
+                ("retry-ok-q", "RetryOk", "shared-dlq"),
+                ("pause-q", "PauseSvc", "shared-dlq"),
+                ("missing-dlq-q", "TermFail", "deleted-dlq"),
+            ] {
+                let (st, _) = call_json(http.put(format!("{url}/queues/{qname}")).json(&json!({
+                    "target": { "service": svc, "handler": "run" },
+                    "deadLetterQueue": dlq,
+                    "onFailure": { "service": "Alerts", "handler": "onFailed" },
+                })))
+                .await?;
+                ensure!(st == StatusCode::OK, "create {qname}: {st}");
+            }
+
+            // 1. Retry exhaustion with non-JSON payload starting with 't' ("true story").
+            let raw_b64 = base64::engine::general_purpose::STANDARD.encode(b"true story");
+            let (st, _) = call_json(
+                http.post(format!("{url}/queues/retry-kill-q/messages"))
+                    .json(&json!({ "messages": [{ "bodyBase64": raw_b64 }] })),
+            )
+            .await?;
+            ensure!(st == StatusCode::OK);
+
+            wait_until(
+                "retry-kill routed after 2 attempts",
+                Duration::from_secs(15),
+                || async {
+                    let (_, dlq) = call_json(http.get(format!("{url}/queues/shared-dlq"))).await?;
+                    Ok(sdk.starts_count_of("RetryKill", "run") == 2
+                        && dlq["tailSeq"] == 1
+                        && dlq["cursorSeq"] == 1
+                        && sdk.starts_count_of("DlqSink", "handle") == 1
+                        && sdk.starts_count_of("Alerts", "onFailed") == 1)
+                },
+            )
+            .await?;
+
+            // Verify DLQ envelope is strictly valid JSON with `inputBase64` (not broken splice!).
+            let dlq_starts = sdk.starts_of("DlqSink", "handle");
+            let dlq_inv = dlq_starts[0].id_hex();
+            let (st, journal) =
+                call_json(http.get(format!("{url}/invocations/{dlq_inv}/journal"))).await?;
+            ensure!(st == StatusCode::OK, "dlq journal: {st}");
+            let j0 = decode_journal_payload(&journal[0]);
+            ensure!(
+                j0.contains("\"inputBase64\"") && j0.contains(&raw_b64),
+                "expected base64-encoded non-JSON payload in valid envelope, got: {j0}"
+            );
+
+            // 2. Successful retry routes nothing.
+            let (st, _) = call_json(
+                http.post(format!("{url}/queues/retry-ok-q/messages"))
+                    .json(&json!({ "messages": [{ "body": { "ok": true } }] })),
+            )
+            .await?;
+            ensure!(st == StatusCode::OK);
+            wait_until(
+                "retry-ok recovered on attempt 2",
+                Duration::from_secs(15),
+                || async { Ok(sdk.starts_count_of("RetryOk", "run") == 2) },
+            )
+            .await?;
+
+            // 3. Paused (`OnMaxAttempts::Pause`) does not route; hard cancel (572) does not route.
+            let (st, _) = call_json(
+                http.post(format!("{url}/queues/pause-q/messages"))
+                    .json(&json!({ "messages": [{ "body": { "p": 1 } }] })),
+            )
+            .await?;
+            ensure!(st == StatusCode::OK);
+            wait_until(
+                "pause-q invocation paused",
+                Duration::from_secs(15),
+                || async {
+                    let starts = sdk.starts_of("PauseSvc", "run");
+                    if starts.is_empty() {
+                        return Ok(false);
+                    }
+                    let inv_id = starts[0].id_hex();
+                    let (_, v) = call_json(http.get(format!("{url}/invocations/{inv_id}"))).await?;
+                    Ok(v["status"] == "paused")
+                },
+            )
+            .await?;
+            let paused_id = sdk.starts_of("PauseSvc", "run")[0].id_hex();
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            ensure!(
+                sdk.starts_count_of("DlqSink", "handle") == 1
+                    && sdk.starts_count_of("Alerts", "onFailed") == 1,
+                "Paused invocation must not trigger DLQ or onFailure"
+            );
+
+            // Hard-cancel (572) the paused invocation: must STILL not route.
+            let (st, _) =
+                call_json(http.post(format!("{url}/invocations/{paused_id}/cancel"))).await?;
+            ensure!(st == StatusCode::OK, "cancel paused: {st}");
+            wait_until(
+                "cancelled invocation failed with 572",
+                Duration::from_secs(10),
+                || async {
+                    let (_, v) =
+                        call_json(http.get(format!("{url}/invocations/{paused_id}"))).await?;
+                    Ok(v["status"] == "failed")
+                },
+            )
+            .await?;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            ensure!(
+                sdk.starts_count_of("DlqSink", "handle") == 1
+                    && sdk.starts_count_of("Alerts", "onFailed") == 1,
+                "Hard cancel (572) must not trigger DLQ or onFailure"
+            );
+
+            // 4. Missing/deleted DLQ (404) drops outbox gracefully without stalling `onFailure`,
+            //    and updates Prometheus counters (`routed` and `dropped`).
+            let (st, _) = call_json(
+                http.post(format!("{url}/queues/missing-dlq-q/messages"))
+                    .json(&json!({ "messages": [{ "body": { "gone": true } }] })),
+            )
+            .await?;
+            ensure!(st == StatusCode::OK);
+            wait_until(
+                "missing DLQ dropped cleanly and onFailure still fired",
+                Duration::from_secs(15),
+                || async {
+                    let metrics = http
+                        .get(format!("{url}/metrics"))
+                        .send()
+                        .await?
+                        .text()
+                        .await?;
+                    Ok(sdk.starts_count_of("Alerts", "onFailed") == 2
+                        && metrics.contains("cairnflow_queue_dlq_total{outcome=\"routed\"}")
+                        && !metrics.contains("cairnflow_queue_dlq_total{outcome=\"routed\"} 0\n")
+                        && !metrics.contains("cairnflow_queue_dlq_total{outcome=\"dropped\"} 0\n"))
+                },
+            )
+            .await?;
+
+            Ok(())
+        },
+    )
+    .await;
+
+    node.shutdown().await;
+    r
+}

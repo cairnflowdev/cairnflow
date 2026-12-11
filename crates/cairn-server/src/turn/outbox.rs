@@ -1313,6 +1313,20 @@ async fn outbox_fire<'c>(
     }
 }
 
+/// Replaces an inline DLQ envelope's `input`/`inputBase64` with `null` and `inputTruncated: true`
+/// so tenants with a small `max-payload` cap still receive failure metadata instead of a 413 drop.
+fn truncate_dlq_envelope_input(raw: &[u8]) -> Option<Bytes> {
+    let mut v: serde_json::Value = serde_json::from_slice(raw).ok()?;
+    let obj = v.as_object_mut()?;
+    if obj.get("inputTruncated").and_then(|b| b.as_bool()) == Some(true) {
+        return None;
+    }
+    obj.remove("inputBase64");
+    obj.insert("input".into(), serde_json::Value::Null);
+    obj.insert("inputTruncated".into(), serde_json::Value::Bool(true));
+    serde_json::to_vec(&v).ok().map(Bytes::from)
+}
+
 /// Dispatches an `OutboxEntry::QueueDlq` (RFC 0003): enqueues the structured failure envelope
 /// into the configured physical DLQ queue via `ctx.queue_ingress` (outside the engine lock, D16).
 async fn outbox_queue_dlq(
@@ -1324,7 +1338,16 @@ async fn outbox_queue_dlq(
     let Some(ingress) = ctx.queue_ingress else {
         return Ok(Gathered::Left);
     };
+    let inv_hex = hex(&dlq.failed_invocation);
     let Some(tenant) = tenant_of_wire(dlq.tenant.as_deref(), &dlq.failed_invocation) else {
+        tracing::warn!(
+            invocation = %inv_hex,
+            source_queue = %dlq.source_queue,
+            dlq_queue = %dlq.dlq_queue,
+            tenant = ?dlq.tenant,
+            "dropping QueueDlq outbox row: invalid tenant identifier"
+        );
+        crate::metrics::queues::dlq_dropped();
         engine.drop_outbox(row).await?;
         return Ok(Gathered::Handled);
     };
@@ -1336,24 +1359,43 @@ async fn outbox_queue_dlq(
     );
     let source_queue = dlq.source_queue.clone();
     let dlq_queue = dlq.dlq_queue.clone();
-    let inv_hex = hex(&dlq.failed_invocation);
+    let idemp_key = format!("dlq/{inv_hex}");
     let res = engine
         .released(async |_| {
-            ingress
+            let first = ingress
                 .enqueue_dlq(
-                    tenant,
-                    scope,
+                    tenant.clone(),
+                    scope.clone(),
                     dlq_queue.clone(),
                     source_queue.clone(),
-                    dlq.key,
-                    dlq.payload,
-                    format!("dlq/{inv_hex}"),
+                    dlq.key.clone(),
+                    dlq.payload.clone(),
+                    idemp_key.clone(),
                 )
-                .await
+                .await;
+            if let Err(ref e) = first {
+                if e.status.as_u16() == 413 {
+                    if let Some(shrunk) = truncate_dlq_envelope_input(&dlq.payload) {
+                        return ingress
+                            .enqueue_dlq(
+                                tenant,
+                                scope,
+                                dlq_queue.clone(),
+                                source_queue.clone(),
+                                dlq.key,
+                                shrunk,
+                                idemp_key,
+                            )
+                            .await;
+                    }
+                }
+            }
+            first
         })
         .await;
     match res {
         Ok(_) => {
+            crate::metrics::queues::dlq_routed();
             engine.drop_outbox(row).await?;
             Ok(Gathered::Handled)
         }
@@ -1366,6 +1408,7 @@ async fn outbox_queue_dlq(
                 error = %e.message,
                 "dropping QueueDlq outbox row after permanent enqueue rejection"
             );
+            crate::metrics::queues::dlq_dropped();
             engine.drop_outbox(row).await?;
             Ok(Gathered::Handled)
         }
@@ -1377,6 +1420,7 @@ async fn outbox_queue_dlq(
                 error = %e.message,
                 "deferring QueueDlq outbox row for retry"
             );
+            crate::metrics::queues::dlq_retried();
             Ok(Gathered::Left)
         }
     }

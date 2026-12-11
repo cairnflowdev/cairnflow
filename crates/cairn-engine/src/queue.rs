@@ -254,8 +254,217 @@ fn encode_b64(input: &[u8]) -> String {
     out
 }
 
+/// Strict RFC 8259 JSON validator (zero external dependencies, recursion depth bounded to 128).
+/// Guarantees that any bytes spliced raw under `"input":` produce a strictly valid JSON document.
+fn is_valid_json(raw: &[u8]) -> bool {
+    if std::str::from_utf8(raw).is_err() {
+        return false;
+    }
+    struct Parser<'a> {
+        b: &'a [u8],
+        i: usize,
+        depth: usize,
+    }
+    impl<'a> Parser<'a> {
+        fn skip_ws(&mut self) {
+            while let Some(&c) = self.b.get(self.i) {
+                if matches!(c, b' ' | b'\t' | b'\r' | b'\n') {
+                    self.i += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        fn parse_value(&mut self) -> bool {
+            self.skip_ws();
+            let Some(&c) = self.b.get(self.i) else {
+                return false;
+            };
+            match c {
+                b'{' => self.parse_object(),
+                b'[' => self.parse_array(),
+                b'"' => self.parse_string(),
+                b't' => self.eat(b"true"),
+                b'f' => self.eat(b"false"),
+                b'n' => self.eat(b"null"),
+                b'-' | b'0'..=b'9' => self.parse_number(),
+                _ => false,
+            }
+        }
+        fn eat(&mut self, lit: &[u8]) -> bool {
+            if self.b.get(self.i..self.i + lit.len()) == Some(lit) {
+                self.i += lit.len();
+                true
+            } else {
+                false
+            }
+        }
+        fn parse_string(&mut self) -> bool {
+            if self.b.get(self.i) != Some(&b'"') {
+                return false;
+            }
+            self.i += 1;
+            while let Some(&c) = self.b.get(self.i) {
+                match c {
+                    b'"' => {
+                        self.i += 1;
+                        return true;
+                    }
+                    b'\\' => {
+                        self.i += 1;
+                        let Some(&esc) = self.b.get(self.i) else {
+                            return false;
+                        };
+                        match esc {
+                            b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => self.i += 1,
+                            b'u' => {
+                                self.i += 1;
+                                for _ in 0..4 {
+                                    match self.b.get(self.i) {
+                                        Some(h) if h.is_ascii_hexdigit() => self.i += 1,
+                                        _ => return false,
+                                    }
+                                }
+                            }
+                            _ => return false,
+                        }
+                    }
+                    0x00..=0x1F => return false,
+                    _ => self.i += 1,
+                }
+            }
+            false
+        }
+        fn parse_number(&mut self) -> bool {
+            if self.b.get(self.i) == Some(&b'-') {
+                self.i += 1;
+            }
+            match self.b.get(self.i) {
+                Some(&b'0') => self.i += 1,
+                Some(b'1'..=b'9') => {
+                    self.i += 1;
+                    while matches!(self.b.get(self.i), Some(b'0'..=b'9')) {
+                        self.i += 1;
+                    }
+                }
+                _ => return false,
+            }
+            if self.b.get(self.i) == Some(&b'.') {
+                self.i += 1;
+                if !matches!(self.b.get(self.i), Some(b'0'..=b'9')) {
+                    return false;
+                }
+                while matches!(self.b.get(self.i), Some(b'0'..=b'9')) {
+                    self.i += 1;
+                }
+            }
+            if matches!(self.b.get(self.i), Some(b'e' | b'E')) {
+                self.i += 1;
+                if matches!(self.b.get(self.i), Some(b'+' | b'-')) {
+                    self.i += 1;
+                }
+                if !matches!(self.b.get(self.i), Some(b'0'..=b'9')) {
+                    return false;
+                }
+                while matches!(self.b.get(self.i), Some(b'0'..=b'9')) {
+                    self.i += 1;
+                }
+            }
+            true
+        }
+        fn parse_array(&mut self) -> bool {
+            if self.depth >= 128 {
+                return false;
+            }
+            self.depth += 1;
+            self.i += 1;
+            self.skip_ws();
+            if self.b.get(self.i) == Some(&b']') {
+                self.i += 1;
+                self.depth -= 1;
+                return true;
+            }
+            loop {
+                if !self.parse_value() {
+                    return false;
+                }
+                self.skip_ws();
+                match self.b.get(self.i) {
+                    Some(&b',') => self.i += 1,
+                    Some(&b']') => {
+                        self.i += 1;
+                        self.depth -= 1;
+                        return true;
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        fn parse_object(&mut self) -> bool {
+            if self.depth >= 128 {
+                return false;
+            }
+            self.depth += 1;
+            self.i += 1;
+            self.skip_ws();
+            if self.b.get(self.i) == Some(&b'}') {
+                self.i += 1;
+                self.depth -= 1;
+                return true;
+            }
+            loop {
+                self.skip_ws();
+                if !self.parse_string() {
+                    return false;
+                }
+                self.skip_ws();
+                if self.b.get(self.i) != Some(&b':') {
+                    return false;
+                }
+                self.i += 1;
+                if !self.parse_value() {
+                    return false;
+                }
+                self.skip_ws();
+                match self.b.get(self.i) {
+                    Some(&b',') => self.i += 1,
+                    Some(&b'}') => {
+                        self.i += 1;
+                        self.depth -= 1;
+                        return true;
+                    }
+                    _ => return false,
+                }
+            }
+        }
+    }
+    let mut p = Parser {
+        b: raw,
+        i: 0,
+        depth: 0,
+    };
+    if !p.parse_value() {
+        return false;
+    }
+    p.skip_ws();
+    p.i == raw.len()
+}
+
+/// Truncates a string to at most `max_bytes` on a valid UTF-8 char boundary.
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 /// Builds the structured JSON envelope delivered to a physical DLQ queue or `onFailure` handler
 /// (RFC 0003 §5.1). Never assembles segmented values (`inline_input: None` ⇒ `inputTruncated: true`).
+/// Always produces strictly valid JSON bounded by `MAX_DLQ_ENVELOPE_BYTES` (`512 KiB`).
 #[allow(clippy::too_many_arguments)]
 pub fn build_dlq_envelope(
     queue: &str,
@@ -270,56 +479,54 @@ pub fn build_dlq_envelope(
     failed_at_ms: u64,
     inline_input: Option<&[u8]>,
 ) -> Bytes {
-    let mut out = String::with_capacity(256);
-    out.push_str("{\"queue\":");
-    push_json_str(&mut out, queue);
-    out.push_str(",\"scope\":");
-    match scope {
-        Some(s) => push_json_str(&mut out, s),
-        None => out.push_str("null"),
-    }
-    out.push_str(",\"invocationId\":");
-    push_json_str(&mut out, &cairn_store::id_hex(invocation_id));
-    out.push_str(",\"target\":{\"service\":");
-    push_json_str(&mut out, service);
-    out.push_str(",\"handler\":");
-    push_json_str(&mut out, handler);
-    if !key.is_empty() {
-        out.push_str(",\"key\":");
-        push_json_str(&mut out, key);
-    }
-    out.push_str("},\"seq\":");
-    push_json_str(&mut out, seq);
-    out.push_str(&format!(",\"error\":{{\"code\":{err_code},\"message\":"));
-    push_json_str(&mut out, err_message);
-    out.push_str(&format!("}},\"failedAtMs\":{failed_at_ms}"));
+    // Cap error message at 64 KiB so metadata alone can never exceed MAX_DLQ_ENVELOPE_BYTES.
+    const MAX_ERR_MSG_BYTES: usize = 64 * 1024;
+    let err_msg = truncate_utf8(err_message, MAX_ERR_MSG_BYTES);
 
-    match inline_input {
-        Some(raw) if raw.len() <= MAX_DLQ_INPUT_BYTES => {
-            if let Ok(text) = std::str::from_utf8(raw) {
-                let trimmed = text.trim();
-                let looks_json = matches!(
-                    trimmed.as_bytes().first(),
-                    Some(b'{' | b'[' | b'"' | b't' | b'f' | b'n' | b'-' | b'0'..=b'9')
-                );
-                if looks_json {
-                    out.push_str(",\"input\":");
-                    out.push_str(trimmed);
-                } else {
-                    out.push_str(",\"inputBase64\":");
-                    push_json_str(&mut out, &encode_b64(raw));
-                }
+    let mut prefix = String::with_capacity(256);
+    prefix.push_str("{\"queue\":");
+    push_json_str(&mut prefix, queue);
+    prefix.push_str(",\"scope\":");
+    match scope {
+        Some(s) => push_json_str(&mut prefix, s),
+        None => prefix.push_str("null"),
+    }
+    prefix.push_str(",\"invocationId\":");
+    push_json_str(&mut prefix, &cairn_store::id_hex(invocation_id));
+    prefix.push_str(",\"target\":{\"service\":");
+    push_json_str(&mut prefix, service);
+    prefix.push_str(",\"handler\":");
+    push_json_str(&mut prefix, handler);
+    if !key.is_empty() {
+        prefix.push_str(",\"key\":");
+        push_json_str(&mut prefix, key);
+    }
+    prefix.push_str("},\"seq\":");
+    push_json_str(&mut prefix, seq);
+    prefix.push_str(&format!(",\"error\":{{\"code\":{err_code},\"message\":"));
+    push_json_str(&mut prefix, err_msg);
+    prefix.push_str(&format!("}},\"failedAtMs\":{failed_at_ms}"));
+
+    if let Some(raw) = inline_input {
+        if raw.len() <= MAX_DLQ_INPUT_BYTES {
+            let mut full = prefix.clone();
+            if is_valid_json(raw) {
+                let trimmed = std::str::from_utf8(raw).expect("validated utf8").trim();
+                full.push_str(",\"input\":");
+                full.push_str(trimmed);
             } else {
-                out.push_str(",\"inputBase64\":");
-                push_json_str(&mut out, &encode_b64(raw));
+                full.push_str(",\"inputBase64\":");
+                push_json_str(&mut full, &encode_b64(raw));
             }
-            out.push_str(",\"inputTruncated\":false}");
-        }
-        _ => {
-            out.push_str(",\"input\":null,\"inputTruncated\":true}");
+            full.push_str(",\"inputTruncated\":false}");
+            if full.len() <= MAX_DLQ_ENVELOPE_BYTES {
+                return Bytes::from(full);
+            }
         }
     }
-    Bytes::from(out)
+
+    prefix.push_str(",\"input\":null,\"inputTruncated\":true}");
+    Bytes::from(prefix)
 }
 
 /// Queue definition row stored in `Table::Queues` (`0x1F`, Hot, no due prefix).
@@ -973,5 +1180,181 @@ mod tests {
         assert_eq!(next_refill_due_ms(500, 1000, 1000, 10, 20, 1_000), 1050);
         // Unlimited rate is always due immediately.
         assert_eq!(next_refill_due_ms(0, 1000, 1000, 0, 1, 1_000), 1000);
+    }
+
+    #[test]
+    fn failure_target_codec_and_queue_row_v1_v2_roundtrip() {
+        let ft = FailureTarget {
+            service: "Alerts:v2".into(),
+            handler: "on/Failed".into(),
+            key: "k:1".into(),
+        };
+        let enc = format_failure_target(&ft);
+        assert_eq!(parse_failure_target(&enc), Some(ft.clone()));
+        assert_eq!(parse_failure_target(""), None);
+        assert_eq!(parse_failure_target("bad"), None);
+        assert_eq!(parse_failure_target("999:short"), None);
+
+        let base = QueueRow {
+            name: "orders".into(),
+            tenant: Some("acme".into()),
+            scope: Some("prod".into()),
+            queue_epoch: 1,
+            service: "Orders".into(),
+            handler: "run".into(),
+            default_key: String::new(),
+            limit_key: None,
+            rate_per_sec: 10,
+            burst: 20,
+            rate_unit: RateUnit::Invocations,
+            batch_size: 1,
+            batch_window_ms: 0,
+            max_in_flight: 4,
+            max_backlog_bytes: 0,
+            paused: false,
+            deleting: false,
+            last_error: None,
+            hash: [0; 16],
+            created_ms: 100,
+            updated_ms: 100,
+            dead_letter_queue: None,
+            on_failure: None,
+        };
+        let v1_bytes = base.encode();
+        assert_eq!(
+            v1_bytes[0], 1,
+            "unset DLQ/onFailure must keep ROW_VERSION=1"
+        );
+        assert_eq!(QueueRow::decode(&v1_bytes), Ok(base.clone()));
+
+        let mut v2 = base.clone();
+        v2.dead_letter_queue = Some("orders-dlq".into());
+        v2.on_failure = Some(ft);
+        let v2_bytes = v2.encode();
+        assert_eq!(v2_bytes[0], 2, "set DLQ/onFailure must use ROW_VERSION=2");
+        assert_eq!(QueueRow::decode(&v2_bytes), Ok(v2.clone()));
+        assert_ne!(base.config_hash(), v2.config_hash());
+    }
+
+    #[test]
+    fn build_dlq_envelope_always_produces_valid_json_within_limit() {
+        let inv = [0x11; 24];
+        let valid_json_cases: &[&[u8]] = &[
+            br#"{"orderId":"ord-42","nested":[1,true,null,-3.5e+2]}"#,
+            b"[1, 2, 3]",
+            b"\"hello\\n\\u0041\"",
+            b"true",
+            b"false",
+            b"null",
+            b"-42.5",
+            b"  { \"spaced\" : 0 }  ",
+        ];
+        for raw in valid_json_cases {
+            let env = build_dlq_envelope(
+                "orders",
+                Some("s1"),
+                &inv,
+                "Orders",
+                "run",
+                "k1",
+                "0..1",
+                422,
+                "bad",
+                1234,
+                Some(raw),
+            );
+            assert!(env.len() <= MAX_DLQ_ENVELOPE_BYTES);
+            let parsed: serde_json::Value = serde_json::from_slice(&env).unwrap_or_else(|e| {
+                panic!(
+                    "invalid JSON for {:?}: {e}\n{}",
+                    raw,
+                    String::from_utf8_lossy(&env)
+                )
+            });
+            assert_eq!(parsed["inputTruncated"], false);
+            assert!(
+                parsed.get("input").is_some(),
+                "expected inline input: {parsed}"
+            );
+            assert!(parsed.get("inputBase64").is_none());
+        }
+
+        // Tricky non-JSON / malformed payloads that previously broke JSON splicing:
+        let invalid_json_cases: &[&[u8]] = &[
+            b"true story",
+            b"false alarm",
+            b"null pointer",
+            b"123abc",
+            b"-not-a-number",
+            b"01",
+            b"{truncated",
+            b"{} trailing garbage",
+            b"[1, 2,]",
+            b"\"unterminated",
+            b"\"bad\\escape\"",
+            b"\"bad\\u123\"",
+            b"\xFF\xFE\x00binary",
+            b"",
+        ];
+        for raw in invalid_json_cases {
+            let env = build_dlq_envelope(
+                "orders",
+                None,
+                &inv,
+                "Orders",
+                "run",
+                "",
+                "0..1",
+                500,
+                "parse failed",
+                1234,
+                Some(raw),
+            );
+            assert!(env.len() <= MAX_DLQ_ENVELOPE_BYTES);
+            let parsed: serde_json::Value = serde_json::from_slice(&env).unwrap_or_else(|e| {
+                panic!(
+                    "invalid JSON for {:?}: {e}\n{}",
+                    raw,
+                    String::from_utf8_lossy(&env)
+                )
+            });
+            assert_eq!(parsed["inputTruncated"], false);
+            assert!(
+                parsed["inputBase64"].is_string(),
+                "expected inputBase64: {parsed}"
+            );
+            assert!(parsed.get("input").is_none());
+        }
+
+        // Oversized input (> 256 KiB) and segmented input (None) must set inputTruncated: true.
+        let big_input = vec![b'x'; MAX_DLQ_INPUT_BYTES + 1];
+        for inp in [Some(big_input.as_slice()), None] {
+            let env = build_dlq_envelope(
+                "orders", None, &inv, "Orders", "run", "", "0..1", 500, "boom", 1234, inp,
+            );
+            assert!(env.len() <= MAX_DLQ_ENVELOPE_BYTES);
+            let parsed: serde_json::Value = serde_json::from_slice(&env).unwrap();
+            assert_eq!(parsed["inputTruncated"], true);
+            assert!(parsed["input"].is_null());
+        }
+
+        // Pathological error message (> 512 KiB, multi-byte UTF-8) must still stay <= MAX_DLQ_ENVELOPE_BYTES and valid JSON.
+        let huge_err = "\u{1F600}".repeat(150_000);
+        let env = build_dlq_envelope(
+            "orders",
+            None,
+            &inv,
+            "Orders",
+            "run",
+            "",
+            "0..1",
+            500,
+            &huge_err,
+            1234,
+            Some(b"{}"),
+        );
+        assert!(env.len() <= MAX_DLQ_ENVELOPE_BYTES);
+        let parsed: serde_json::Value = serde_json::from_slice(&env).unwrap();
+        assert_eq!(parsed["error"]["code"], 500);
     }
 }

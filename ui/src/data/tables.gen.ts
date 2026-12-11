@@ -1662,17 +1662,17 @@ export const TABLES: Table[] = [
       {
         "name": "dead_letter_queue",
         "type": "text",
-        "doc": "opt-in physical dead-letter queue name (RFC 0003)"
+        "doc": "opt-in physical dead-letter queue name"
       },
       {
         "name": "on_failure_service",
         "type": "text",
-        "doc": "opt-in failure callback service (RFC 0003)"
+        "doc": "opt-in failure callback service"
       },
       {
         "name": "on_failure_handler",
         "type": "text",
-        "doc": "opt-in failure callback handler (RFC 0003)"
+        "doc": "opt-in failure callback handler"
       },
       {
         "name": "created_at",

@@ -596,6 +596,12 @@ pub async fn fire_one_queue(
     let want_items = (row.batch_size as usize).min(token_item_cap).max(1);
     let mut candidates: Vec<(u64, &ChunkItem)> = Vec::with_capacity(want_items);
     let mut seq_cursor = head.cursor_seq;
+    let mut capped_by_dlq_boundary = false;
+    let item_has_dlq_origin = |item: &ChunkItem| {
+        item.headers
+            .iter()
+            .any(|(k, _)| k == cairn_engine::queue::HDR_DLQ_ORIGIN)
+    };
     for (start_seq, chunk_row, items) in &decoded_chunks {
         let end_seq = start_seq.saturating_add(chunk_row.count as u64);
         if seq_cursor < *start_seq || seq_cursor >= end_seq {
@@ -610,13 +616,21 @@ pub async fn fire_one_queue(
         }
         let offset = (seq_cursor - *start_seq) as usize;
         for item in &items[offset..] {
+            // Never mix DLQ-origin items with ordinary items in one batch: otherwise a single
+            // DLQ item would suppress DLQ/onFailure routing for the ordinary items.
+            if let Some((_, first)) = candidates.first() {
+                if item_has_dlq_origin(item) != item_has_dlq_origin(first) {
+                    capped_by_dlq_boundary = true;
+                    break;
+                }
+            }
             candidates.push((seq_cursor, item));
             seq_cursor += 1;
             if candidates.len() >= want_items {
                 break;
             }
         }
-        if candidates.len() >= want_items {
+        if candidates.len() >= want_items || capped_by_dlq_boundary {
             break;
         }
     }
@@ -639,8 +653,12 @@ pub async fn fire_one_queue(
     let capped_by_chunks = (taken as u32) < row.batch_size && to_seq < head.tail_seq;
 
     // Batch window check: wait only when we have a genuinely partial batch (not capped by
-    // bytes, chunks, or message tokens) and the oldest undrained item is still inside the window.
-    if !capped_by_bytes && !capped_by_tokens && !capped_by_chunks && (taken as u32) < row.batch_size
+    // bytes, chunks, message tokens, or DLQ-origin boundary) and the oldest item is still inside the window.
+    if !capped_by_bytes
+        && !capped_by_tokens
+        && !capped_by_chunks
+        && !capped_by_dlq_boundary
+        && (taken as u32) < row.batch_size
     {
         let first_committed = decoded_chunks[0].1.committed_ms;
         let oldest_ms = candidates[0].1.enqueued_ms.min(first_committed);
@@ -747,8 +765,8 @@ pub async fn fire_one_queue(
         head.last_refill_ms = new_refill_ms;
     }
 
-    // Preserve `cairnflow-dlq-origin` from any item in the batch so DLQ items never loop (RFC 0003).
-    let dlq_origin = candidates.iter().find_map(|(_, item)| {
+    // Preserve `cairnflow-dlq-origin` from the actually-taken slice so DLQ items never loop (RFC 0003).
+    let dlq_origin = candidates[..taken].iter().find_map(|(_, item)| {
         item.headers
             .iter()
             .find(|(k, _)| k == cairn_engine::queue::HDR_DLQ_ORIGIN)
