@@ -5189,6 +5189,8 @@ export interface components {
       })[];
       /** An enabled migration gate: the `queues/table` gate (durable ingestion queues) */
       queues: boolean;
+      /** An enabled migration gate: the `queues/dlq` gate (opt-in physical DLQ queues and failure callbacks) */
+      queuesDlq?: boolean;
     };
     /** The GC plan (read-only — deletes nothing) */
     GcPlan: {
@@ -5450,6 +5452,9 @@ export interface components {
       maxBacklogBytes?: number;
       /** When omitted on PUT: defaults to false on creation and preserves the existing pause state (and lastError) on update. */
       paused?: boolean;
+      /** Opt-in physical dead-letter queue name in the same tenant (and scope, if scoped) receiving structured failure envelopes on terminal failure. */
+      deadLetterQueue?: string;
+      onFailure?: components["schemas"]["QueueTarget"];
     };
     Queue: {
       name: string;
@@ -5468,6 +5473,8 @@ export interface components {
       paused: boolean;
       deleting: boolean;
       lastError?: string;
+      deadLetterQueue?: string;
+      onFailure?: components["schemas"]["QueueTarget"];
       tailSeq: number;
       cursorSeq: number;
       backlog: number;

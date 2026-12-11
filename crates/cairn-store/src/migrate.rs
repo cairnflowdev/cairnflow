@@ -1558,6 +1558,7 @@ mod tests {
             tenant_purge: true,
             values: true,
             queues: true,
+            queues_dlq: true,
             extra: vec!["future=1".into()],
         };
         let text = String::from_utf8(cv.encode()).unwrap();
@@ -1569,6 +1570,7 @@ mod tests {
         assert!(text.contains("tenant_purge=on\n"), "{text}");
         assert!(text.contains("values=on\n"), "{text}");
         assert!(text.contains("queues=on\n"), "{text}");
+        assert!(text.contains("queues_dlq=on\n"), "{text}");
         assert!(text.contains("upgrading=3->5@host/1/42\n"), "{text}");
         assert!(text.contains("call_prefix=on\n"), "{text}");
         assert!(text.contains("call_placement=on\n"), "{text}");

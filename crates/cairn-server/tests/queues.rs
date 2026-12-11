@@ -1576,10 +1576,12 @@ async fn physical_dlq_and_on_failure_route_terminal_failures_without_looping() -
                     let (_, dlq) = call_json(http.get(format!("{url}/queues/orders-dlq"))).await?;
                     let alerts = sdk.starts_count_of("Alerts", "onFailed");
                     let dlq_hits = sdk.starts_count_of("DlqSink", "handle");
-                    Ok(dlq["tailSeq"] == 1
-                        && dlq["cursorSeq"] == 1
-                        && dlq_hits == 1
-                        && alerts == 1)
+                    Ok(
+                        dlq["tailSeq"] == 1
+                            && dlq["cursorSeq"] == 1
+                            && dlq_hits == 1
+                            && alerts == 1,
+                    )
                 },
             )
             .await?;
@@ -1617,7 +1619,8 @@ async fn physical_dlq_and_on_failure_route_terminal_failures_without_looping() -
                     "{svc}/{hdl} missing failure details: {j0}"
                 );
                 ensure!(
-                    j0.contains("\"orderId\":\"ord-42\"") && j0.contains("\"inputTruncated\":false"),
+                    j0.contains("\"orderId\":\"ord-42\"")
+                        && j0.contains("\"inputTruncated\":false"),
                     "{svc}/{hdl} missing original input: {j0}"
                 );
             }

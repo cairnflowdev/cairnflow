@@ -437,10 +437,7 @@ pub async fn start(cfg: NodeConfig) -> Result<RunningNode, Error> {
         transport: transport.clone(),
         rules: rules.clone(),
         tick_interval,
-        limits: {
-            let l = limits.clone();
-            l
-        },
+        limits: limits.clone(),
         retention,
         archive: archive.clone(),
         archive_artifacts,

@@ -308,6 +308,9 @@ async fn views_match_rest() -> Result<()> {
         "slow",
         "p99PutMs",
         "lastError",
+        "deadLetterQueue",
+        "/onFailure/service",
+        "/onFailure/handler",
     ];
     let fx = fixture(|_| {}).await?;
     let r = common::within(Duration::from_secs(60), "views match REST", async {

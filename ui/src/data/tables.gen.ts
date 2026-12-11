@@ -1660,6 +1660,21 @@ export const TABLES: Table[] = [
         "doc": "max concurrent live invocations (0 = unlimited)"
       },
       {
+        "name": "dead_letter_queue",
+        "type": "text",
+        "doc": "opt-in physical dead-letter queue name (RFC 0003)"
+      },
+      {
+        "name": "on_failure_service",
+        "type": "text",
+        "doc": "opt-in failure callback service (RFC 0003)"
+      },
+      {
+        "name": "on_failure_handler",
+        "type": "text",
+        "doc": "opt-in failure callback handler (RFC 0003)"
+      },
+      {
         "name": "created_at",
         "type": "int",
         "doc": "time created, ms"
