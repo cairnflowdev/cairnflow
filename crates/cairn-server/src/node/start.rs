@@ -768,6 +768,12 @@ pub async fn start(cfg: NodeConfig) -> Result<RunningNode, Error> {
             node_id: node_id.clone(),
             tenant_settings: Some(tenant_settings.clone()),
             queues: crate::ingress::QueueIngress::new(state.clone()),
+            cluster: crate::ext::ClusterPeers::new(
+                ports.advertised.clone(),
+                session.clone(),
+                cluster_secret.clone(),
+                crate::invoker::internal_http(),
+            ),
             shutdown: ext_shutdown_rx,
         };
         let mut extra_ingress = Vec::new();

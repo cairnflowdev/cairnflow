@@ -24,13 +24,13 @@
 use {
     crate::{
         audit::ExtraAuditClass,
-        auth::{ExtraCaps, Need},
+        auth::{ClusterSecret, ExtraCaps, Need},
         ingress::QueueIngress,
         node::NodeConfig,
         tenants::TenantSettings,
     },
     axum::{http::Method, Router},
-    cairn_store::{ObjectStores, StoreTier},
+    cairn_store::{ObjectStores, Session, StoreTier},
     slatedb::object_store::ObjectStore,
     std::{future::Future, pin::Pin, sync::Arc, time::Duration},
     tokio::sync::watch,
@@ -49,6 +49,73 @@ pub trait StoreDecorator: Send + Sync {
     fn decorate(&self, tier: StoreTier, store: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore>;
 }
 
+/// Neutral handle allowing a [`NodeExtension`] to discover peer nodes in the same cluster
+/// and send HMAC-authenticated requests to peer `/internal/*` routes.
+#[derive(Clone)]
+pub struct ClusterPeers {
+    self_address: String,
+    session: Session,
+    secret: ClusterSecret,
+    client: reqwest::Client,
+}
+
+impl ClusterPeers {
+    pub(crate) fn new(
+        self_address: String,
+        session: Session,
+        secret: ClusterSecret,
+        client: reqwest::Client,
+    ) -> Self {
+        Self {
+            self_address,
+            session,
+            secret,
+            client,
+        }
+    }
+
+    /// This node's own advertised internal URL (`http://<advertise_host>:<internal_port>`).
+    pub fn self_address(&self) -> &str {
+        &self.self_address
+    }
+
+    /// Cached internal URLs of currently known live peers (excluding this node).
+    pub fn peer_addresses(&self) -> Vec<String> {
+        self.session
+            .membership()
+            .peer_addresses()
+            .into_iter()
+            .filter(|a| a != &self.self_address)
+            .collect()
+    }
+
+    /// Freshly discovers live peer internal URLs from the bucket's session records (excluding
+    /// this node).
+    pub async fn discover_peer_addresses(&self) -> Vec<String> {
+        self.session
+            .membership()
+            .discover_peers()
+            .await
+            .into_iter()
+            .filter(|a| a != &self.self_address)
+            .collect()
+    }
+
+    /// Internal HTTP client (no redirects, no proxy env) for building requests to peer
+    /// `/internal/*` routes.
+    pub fn internal_client(&self) -> &reqwest::Client {
+        &self.client
+    }
+
+    /// Signs and sends a node-to-node request using the cluster's HMAC [`ClusterSecret`].
+    pub async fn send_internal(
+        &self,
+        req: reqwest::RequestBuilder,
+    ) -> reqwest::Result<reqwest::Response> {
+        self.secret.send(&self.client, req).await
+    }
+}
+
 /// Runtime handles provided to [`NodeExtension::routes`], [`NodeExtension::start`], and
 /// [`NodeExtension::on_registry_refresh`].
 #[derive(Clone)]
@@ -62,6 +129,8 @@ pub struct ExtensionContext {
     pub tenant_settings: Option<TenantSettings>,
     /// In-process durable queue enqueue handle (shares validation and backpressure with HTTP).
     pub queues: QueueIngress,
+    /// Peer discovery and HMAC-signed node-to-node `/internal/*` client.
+    pub cluster: ClusterPeers,
     /// Shutdown signal: becomes `true` as soon as graceful shutdown begins.
     pub shutdown: watch::Receiver<bool>,
 }
