@@ -32,48 +32,58 @@ type QueueDefinition struct {
 	// Paused: when false/omitted on Put, preserves the existing pause state (and LastError)
 	// on update (defaults to false on creation). Call Resume to explicitly unpause.
 	Paused bool
+	// DeadLetterQueue is an optional physical dead-letter queue in the same tenant (and scope)
+	// receiving structured failure envelopes when a spawned invocation fails terminally.
+	DeadLetterQueue string
+	// OnFailure is an optional failure callback target invoked durably when a spawned
+	// invocation fails terminally.
+	OnFailure *QueueTarget
 }
 
 type queueSpec struct {
-	Target          QueueTarget `json:"target"`
-	LimitKey        string      `json:"limitKey,omitempty"`
-	RatePerSec      uint32      `json:"ratePerSec,omitempty"`
-	Burst           uint32      `json:"burst,omitempty"`
-	RateUnit        string      `json:"rateUnit,omitempty"`
-	BatchSize       uint32      `json:"batchSize,omitempty"`
-	BatchWindowMs   int64       `json:"batchWindowMs,omitempty"`
-	MaxInFlight     uint32      `json:"maxInFlight,omitempty"`
-	MaxBacklogBytes uint64      `json:"maxBacklogBytes,omitempty"`
-	Paused          bool        `json:"paused,omitempty"`
+	Target          QueueTarget  `json:"target"`
+	LimitKey        string       `json:"limitKey,omitempty"`
+	RatePerSec      uint32       `json:"ratePerSec,omitempty"`
+	Burst           uint32       `json:"burst,omitempty"`
+	RateUnit        string       `json:"rateUnit,omitempty"`
+	BatchSize       uint32       `json:"batchSize,omitempty"`
+	BatchWindowMs   int64        `json:"batchWindowMs,omitempty"`
+	MaxInFlight     uint32       `json:"maxInFlight,omitempty"`
+	MaxBacklogBytes uint64       `json:"maxBacklogBytes,omitempty"`
+	Paused          bool         `json:"paused,omitempty"`
+	DeadLetterQueue string       `json:"deadLetterQueue,omitempty"`
+	OnFailure       *QueueTarget `json:"onFailure,omitempty"`
 }
 
 // Queue is a durable ingestion queue as returned by the server.
 type Queue struct {
-	Name            string      `json:"name"`
-	ID              string      `json:"id"`
-	Scope           string      `json:"scope,omitempty"`
-	Target          QueueTarget `json:"target"`
-	LimitKey        string      `json:"limitKey,omitempty"`
-	RatePerSec      uint32      `json:"ratePerSec"`
-	Burst           uint32      `json:"burst"`
-	RateUnit        string      `json:"rateUnit"`
-	BatchSize       uint32      `json:"batchSize"`
-	BatchWindowMs   uint64      `json:"batchWindowMs"`
-	MaxInFlight     uint32      `json:"maxInFlight"`
-	MaxBacklogBytes uint64      `json:"maxBacklogBytes"`
-	Paused          bool        `json:"paused"`
-	Deleting        bool        `json:"deleting"`
-	TailSeq         uint64      `json:"tailSeq"`
-	CursorSeq       uint64      `json:"cursorSeq"`
-	Backlog         uint64      `json:"backlog"`
-	InFlight        uint64      `json:"inFlight"`
-	BacklogBytes    uint64      `json:"backlogBytes"`
-	ChunkCount      uint64      `json:"chunkCount"`
-	LastError       string      `json:"lastError,omitempty"`
-	CreatedAt       int64       `json:"createdAt"`
-	UpdatedAt       int64       `json:"updatedAt"`
-	Created         bool        `json:"created,omitempty"`
-	Changed         bool        `json:"changed,omitempty"`
+	Name            string       `json:"name"`
+	ID              string       `json:"id"`
+	Scope           string       `json:"scope,omitempty"`
+	Target          QueueTarget  `json:"target"`
+	LimitKey        string       `json:"limitKey,omitempty"`
+	RatePerSec      uint32       `json:"ratePerSec"`
+	Burst           uint32       `json:"burst"`
+	RateUnit        string       `json:"rateUnit"`
+	BatchSize       uint32       `json:"batchSize"`
+	BatchWindowMs   uint64       `json:"batchWindowMs"`
+	MaxInFlight     uint32       `json:"maxInFlight"`
+	MaxBacklogBytes uint64       `json:"maxBacklogBytes"`
+	Paused          bool         `json:"paused"`
+	Deleting        bool         `json:"deleting"`
+	TailSeq         uint64       `json:"tailSeq"`
+	CursorSeq       uint64       `json:"cursorSeq"`
+	Backlog         uint64       `json:"backlog"`
+	InFlight        uint64       `json:"inFlight"`
+	BacklogBytes    uint64       `json:"backlogBytes"`
+	ChunkCount      uint64       `json:"chunkCount"`
+	LastError       string       `json:"lastError,omitempty"`
+	DeadLetterQueue string       `json:"deadLetterQueue,omitempty"`
+	OnFailure       *QueueTarget `json:"onFailure,omitempty"`
+	CreatedAt       int64        `json:"createdAt"`
+	UpdatedAt       int64        `json:"updatedAt"`
+	Created         bool         `json:"created,omitempty"`
+	Changed         bool         `json:"changed,omitempty"`
 }
 
 // QueueList is the answer of Queues.List.
@@ -172,6 +182,8 @@ func (q Queues) Put(ctx context.Context, name string, def QueueDefinition, opts 
 		MaxInFlight:     def.MaxInFlight,
 		MaxBacklogBytes: def.MaxBacklogBytes,
 		Paused:          def.Paused,
+		DeadLetterQueue: def.DeadLetterQueue,
+		OnFailure:       def.OnFailure,
 	}
 	var v Queue
 	if err := q.c.doJSON(ctx, http.MethodPut, queueOne(name, targetConfigOf(opts).scope), spec, &v); err != nil {

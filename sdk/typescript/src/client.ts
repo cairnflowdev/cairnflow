@@ -619,6 +619,10 @@ export interface QueueDefinition {
   readonly maxBacklogBytes?: number;
   /** When omitted on update, preserves the current pause state (and `lastError`); defaults to `false` on creation. */
   readonly paused?: boolean;
+  /** Opt-in physical dead-letter queue in the same tenant (and scope, if scoped) receiving structured failure envelopes on terminal failure. */
+  readonly deadLetterQueue?: string;
+  /** Opt-in failure callback handler invoked durably on terminal failure. */
+  readonly onFailure?: QueueTarget;
 }
 
 /** A durable ingestion queue as returned by the server. */
@@ -644,6 +648,8 @@ export interface QueueView {
   readonly backlogBytes: number;
   readonly chunkCount: number;
   readonly lastError?: string;
+  readonly deadLetterQueue?: string;
+  readonly onFailure?: QueueTarget;
   readonly createdAt: number;
   readonly updatedAt: number;
   readonly created?: boolean;

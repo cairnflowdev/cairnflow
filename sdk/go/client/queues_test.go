@@ -35,22 +35,41 @@ func TestQueuesCRUDHandleScopedAndAdvance(t *testing.T) {
 		case r.Method == http.MethodGet && (strings.HasSuffix(p, "/queues") || strings.HasSuffix(p, "/scope/s1/queues")):
 			reply(w, 200, QueueList{Queues: []Queue{{Name: "ingest"}}, Missing: []string{}, MissingRanges: []int64{}})
 		default:
-			reply(w, 200, Queue{Name: "ingest", RatePerSec: 100, BatchSize: 10})
+			reply(w, 200, Queue{
+				Name:            "ingest",
+				RatePerSec:      100,
+				BatchSize:       10,
+				DeadLetterQueue: "ingest-dlq",
+				OnFailure:       &QueueTarget{Service: "Alerts", Handler: "onFailed", Key: "ops"},
+			})
 		}
 	})
 	c := newClient(t, f.URL)
 
 	created, err := c.Queues().Put(bg, "ingest", QueueDefinition{
-		Target:      QueueTarget{Service: "Worker", Handler: "run"},
-		RatePerSec:  100,
-		BatchSize:   10,
-		BatchWindow: 500 * time.Millisecond,
+		Target:          QueueTarget{Service: "Worker", Handler: "run"},
+		RatePerSec:      100,
+		BatchSize:       10,
+		BatchWindow:     500 * time.Millisecond,
+		DeadLetterQueue: "ingest-dlq",
+		OnFailure:       &QueueTarget{Service: "Alerts", Handler: "onFailed", Key: "ops"},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if created.Name != "ingest" {
-		t.Fatalf("got %q", created.Name)
+	if created.Name != "ingest" || created.DeadLetterQueue != "ingest-dlq" || created.OnFailure == nil || created.OnFailure.Handler != "onFailed" {
+		t.Fatalf("got %+v", created)
+	}
+	var putBody map[string]any
+	if err := json.Unmarshal(f.requests()[0].Body, &putBody); err != nil {
+		t.Fatal(err)
+	}
+	if putBody["deadLetterQueue"] != "ingest-dlq" {
+		t.Fatalf("deadLetterQueue = %v", putBody["deadLetterQueue"])
+	}
+	onFail, _ := putBody["onFailure"].(map[string]any)
+	if onFail["service"] != "Alerts" || onFail["handler"] != "onFailed" || onFail["key"] != "ops" {
+		t.Fatalf("onFailure = %v", putBody["onFailure"])
 	}
 
 	if got, err := c.Queues().Get(bg, "missing"); err != nil || got != nil {

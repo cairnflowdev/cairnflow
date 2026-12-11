@@ -68,6 +68,8 @@ const SAMPLE_VIEW = {
   inFlight: 0,
   backlogBytes: 0,
   chunkCount: 0,
+  deadLetterQueue: "ingest-dlq",
+  onFailure: { service: "Alerts", handler: "onFailed", key: "ops" },
   createdAt: 1,
   updatedAt: 1,
 };
@@ -106,10 +108,20 @@ test("queues client CRUD, handle, scoped paths, and advance", async () => {
     target: { service: "Worker", handler: "run" },
     ratePerSec: 100,
     batchSize: 10,
+    deadLetterQueue: "ingest-dlq",
+    onFailure: { service: "Alerts", handler: "onFailed", key: "ops" },
   });
   assert.equal(created.name, "ingest");
+  assert.equal(created.deadLetterQueue, "ingest-dlq");
+  assert.deepEqual(created.onFailure, { service: "Alerts", handler: "onFailed", key: "ops" });
   assert.equal(seen[0]?.method, "PUT");
   assert.equal(seen[0]?.url, "http://n1:8080/queues/ingest");
+  assert.equal((seen[0]?.body as { deadLetterQueue?: string }).deadLetterQueue, "ingest-dlq");
+  assert.deepEqual((seen[0]?.body as { onFailure?: unknown }).onFailure, {
+    service: "Alerts",
+    handler: "onFailed",
+    key: "ops",
+  });
 
   assert.equal(await c.queues.get("missing"), undefined);
   assert.equal(await c.queues.delete("missing"), undefined);
