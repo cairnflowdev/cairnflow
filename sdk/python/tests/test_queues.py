@@ -38,6 +38,8 @@ SAMPLE_VIEW = {
     "inFlight": 0,
     "backlogBytes": 0,
     "chunkCount": 0,
+    "deadLetterQueue": "ingest-dlq",
+    "onFailure": {"service": "Alerts", "handler": "onFailed", "key": "ops"},
     "createdAt": 1,
     "updatedAt": 1,
 }
@@ -82,11 +84,17 @@ class QueuesClientTest(unittest.IsolatedAsyncioTestCase):
             rate_per_sec=100,
             batch_size=10,
             batch_window=0.5,
+            dead_letter_queue="ingest-dlq",
+            on_failure=QueueTarget("Alerts", "onFailed", key="ops"),
         )
         self.assertEqual(created["name"], "ingest")
+        self.assertEqual(created.get("deadLetterQueue"), "ingest-dlq")
+        self.assertEqual(created.get("onFailure"), {"service": "Alerts", "handler": "onFailed", "key": "ops"})
         self.assertEqual(seen[0][0], "PUT")
         self.assertEqual(seen[0][1], "http://n1:8080/queues/ingest")
         self.assertEqual(seen[0][3]["batchWindowMs"], 500)
+        self.assertEqual(seen[0][3]["deadLetterQueue"], "ingest-dlq")
+        self.assertEqual(seen[0][3]["onFailure"], {"service": "Alerts", "handler": "onFailed", "key": "ops"})
 
         self.assertIsNone(await c.queues.get("missing"))
         self.assertIsNone(await c.queues.delete("missing"))

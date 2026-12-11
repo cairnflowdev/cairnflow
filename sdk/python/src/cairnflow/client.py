@@ -388,6 +388,8 @@ class QueueView(TypedDict):
     backlogBytes: int
     chunkCount: int
     lastError: NotRequired[str]
+    deadLetterQueue: NotRequired[str]
+    onFailure: NotRequired[QueueTargetView]
     createdAt: int
     updatedAt: int
     created: NotRequired[bool]
@@ -958,6 +960,8 @@ class QueuesClient:
         max_in_flight: int | None = None,
         max_backlog_bytes: int | None = None,
         paused: bool | None = None,
+        dead_letter_queue: str | None = None,
+        on_failure: QueueTarget | Mapping[str, str] | None = None,
         scope: str | None = None,
     ) -> QueueView:
         """Creates or updates a durable ingestion queue (idempotent).
@@ -990,6 +994,16 @@ class QueuesClient:
             spec["maxBacklogBytes"] = max_backlog_bytes
         if paused is not None:
             spec["paused"] = paused
+        if dead_letter_queue is not None:
+            spec["deadLetterQueue"] = dead_letter_queue
+        if on_failure is not None:
+            if isinstance(on_failure, QueueTarget):
+                cb: dict[str, str] = {"service": on_failure.service, "handler": on_failure.handler}
+                if on_failure.key is not None:
+                    cb["key"] = on_failure.key
+            else:
+                cb = dict(on_failure)
+            spec["onFailure"] = cb
         v: QueueView = _json((await self._core.send(self._one(name, scope), "PUT", spec)).res)
         return v
 
