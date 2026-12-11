@@ -54,6 +54,13 @@ export function QueueForm({ initial, onClose }: { initial?: IngestionQueue; onCl
   );
   const [maxBacklogDirty, setMaxBacklogDirty] = useState(false);
   const [limitKey, setLimitKey] = useState(initial?.limitKey ?? "");
+  const [deadLetterQueue, setDeadLetterQueue] = useState(initial?.deadLetterQueue ?? "");
+  const [onFailure, setOnFailure] = useState(() => {
+    const t = initial?.onFailure;
+    if (!t) return "";
+    return t.key ? `${t.service}/${t.handler}:${t.key}` : `${t.service}/${t.handler}`;
+  });
+  const [onFailureErr, setOnFailureErr] = useState<string | null>(null);
   const [paused, setPaused] = useState(false);
 
   const list = services.data ?? [];
@@ -126,6 +133,27 @@ export function QueueForm({ initial, onClose }: { initial?: IngestionQueue; onCl
               initial && !maxBacklogDirty
                 ? initial.maxBacklogBytes
                 : Math.max(0, Math.round((Number(maxBacklogMib) || 0) * 1024 * 1024));
+            const dlq = deadLetterQueue.trim();
+            const rawOnFailure = onFailure.trim();
+            let parsedOnFailure: QueueSpec["onFailure"];
+            if (rawOnFailure) {
+              const slash = rawOnFailure.indexOf("/");
+              const svcPart = slash > 0 ? rawOnFailure.slice(0, slash) : "";
+              const restPart = slash > 0 ? rawOnFailure.slice(slash + 1) : "";
+              const colon = restPart.indexOf(":");
+              const hPart = colon >= 0 ? restPart.slice(0, colon) : restPart;
+              const kPart = colon >= 0 ? restPart.slice(colon + 1) : "";
+              if (!svcPart || !hPart || hPart.includes("/") || (colon >= 0 && !kPart)) {
+                setOnFailureErr(m.queue_on_failure_invalid());
+                return;
+              }
+              parsedOnFailure = {
+                service: svcPart,
+                handler: hPart,
+                ...(kPart ? { key: kPart } : {}),
+              };
+            }
+            setOnFailureErr(null);
             const spec: QueueSpec = {
               target: {
                 service: service.trim(),
@@ -140,6 +168,8 @@ export function QueueForm({ initial, onClose }: { initial?: IngestionQueue; onCl
               maxInFlight: mif,
               maxBacklogBytes: mbb,
               ...(limitKey.trim() ? { limitKey: limitKey.trim() } : {}),
+              ...(dlq ? { deadLetterQueue: dlq } : {}),
+              ...(parsedOnFailure ? { onFailure: parsedOnFailure } : {}),
               ...(!initial && paused ? { paused: true } : {}),
             };
             save.mutate({ qName, qScope, spec });
@@ -306,6 +336,34 @@ export function QueueForm({ initial, onClose }: { initial?: IngestionQueue; onCl
             placeholder="optional"
             spellCheck={false}
           />
+
+          <Label htmlFor="q-dlq">{m.queue_dlq_field()}</Label>
+          <Input
+            id="q-dlq"
+            value={deadLetterQueue}
+            onChange={(e) => setDeadLetterQueue(e.target.value)}
+            placeholder="orders-dlq (optional)"
+            spellCheck={false}
+          />
+
+          <Label htmlFor="q-on-failure">{m.queue_on_failure_field()}</Label>
+          <div className="flex flex-col gap-1">
+            <Input
+              id="q-on-failure"
+              value={onFailure}
+              onChange={(e) => {
+                setOnFailure(e.target.value);
+                setOnFailureErr(null);
+              }}
+              placeholder="Alerts/onFailed or Alerts/onFailed:key (optional)"
+              spellCheck={false}
+            />
+            {onFailureErr ? (
+              <p role="alert" className="text-xs text-destructive">
+                {onFailureErr}
+              </p>
+            ) : null}
+          </div>
 
           {!initial ? (
             <>

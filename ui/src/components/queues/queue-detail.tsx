@@ -218,6 +218,21 @@ export function QueueDetailDialog({
                     {fmt(queue.cursorSeq)} / {fmt(queue.tailSeq)}
                   </dd>
                 </div>
+                {queue.deadLetterQueue ? (
+                  <div>
+                    <dt className="text-xs text-muted-foreground">{m.queue_dlq_field()}</dt>
+                    <dd className="font-mono text-xs">{queue.deadLetterQueue}</dd>
+                  </div>
+                ) : null}
+                {queue.onFailure ? (
+                  <div>
+                    <dt className="text-xs text-muted-foreground">{m.queue_on_failure_field()}</dt>
+                    <dd className="font-mono text-xs">
+                      {queue.onFailure.service}/{queue.onFailure.handler}
+                      {queue.onFailure.key ? ` · ${queue.onFailure.key}` : ""}
+                    </dd>
+                  </div>
+                ) : null}
               </dl>
 
               {queue.lastError ? (
