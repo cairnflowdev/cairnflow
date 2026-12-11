@@ -8315,6 +8315,10 @@
           "queues": {
             "description": "An enabled migration gate: the `queues/table` gate (durable ingestion queues)",
             "type": "boolean"
+          },
+          "queuesDlq": {
+            "description": "An enabled migration gate: the `queues/dlq` gate (opt-in physical DLQ queues and failure callbacks)",
+            "type": "boolean"
           }
         }
       },
@@ -9261,6 +9265,13 @@
           "paused": {
             "description": "When omitted on PUT: defaults to false on creation and preserves the existing pause state (and lastError) on update.",
             "type": "boolean"
+          },
+          "deadLetterQueue": {
+            "description": "Opt-in physical dead-letter queue name in the same tenant (and scope, if scoped) receiving structured failure envelopes on terminal failure.",
+            "type": "string"
+          },
+          "onFailure": {
+            "$ref": "#/components/schemas/QueueTarget"
           }
         }
       },
@@ -9344,6 +9355,12 @@
           },
           "lastError": {
             "type": "string"
+          },
+          "deadLetterQueue": {
+            "type": "string"
+          },
+          "onFailure": {
+            "$ref": "#/components/schemas/QueueTarget"
           },
           "tailSeq": {
             "type": "integer",

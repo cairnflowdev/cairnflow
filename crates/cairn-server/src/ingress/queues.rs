@@ -163,6 +163,10 @@ struct PutQueueBody {
     max_backlog_bytes: u64,
     #[serde(default)]
     paused: Option<bool>,
+    #[serde(default, alias = "dead_letter_queue")]
+    dead_letter_queue: Option<String>,
+    #[serde(default, alias = "on_failure")]
+    on_failure: Option<QueueTargetBody>,
 }
 
 fn parse_put_body(
@@ -212,6 +216,43 @@ fn parse_put_body(
         Some(v) => v.max(1),
         None => b.rate_per_sec.max(1),
     };
+    let dead_letter_queue = match b.dead_letter_queue {
+        Some(raw) => {
+            let trimmed = raw.trim().to_string();
+            if trimmed.is_empty() {
+                None
+            } else {
+                check_name(&trimmed)?;
+                if trimmed == name {
+                    return Err(bad("deadLetterQueue must differ from the queue name"));
+                }
+                Some(trimmed)
+            }
+        }
+        None => None,
+    };
+    let on_failure = match b.on_failure {
+        Some(ft) => {
+            if ft.service.is_empty() || ft.handler.is_empty() {
+                return Err(bad(
+                    "onFailure.service and onFailure.handler must be non-empty",
+                ));
+            }
+            let key = ft.key.unwrap_or_default();
+            if key.len() > MAX_OBJECT_KEY_BYTES {
+                return Err(bad(format!(
+                    "onFailure.key is at most {MAX_OBJECT_KEY_BYTES} bytes, got {}",
+                    key.len()
+                )));
+            }
+            Some(cairn_engine::queue::FailureTarget {
+                service: ft.service,
+                handler: ft.handler,
+                key,
+            })
+        }
+        None => None,
+    };
     Ok(PutQueue {
         tenant: tenant.clone(),
         scope,
@@ -228,6 +269,8 @@ fn parse_put_body(
         max_in_flight: b.max_in_flight,
         max_backlog_bytes: b.max_backlog_bytes,
         paused: b.paused,
+        dead_letter_queue,
+        on_failure,
     })
 }
 
@@ -269,6 +312,16 @@ fn render(v: &QueueView) -> serde_json::Value {
     if let Some(err) = &r.last_error {
         out["lastError"] = err.clone().into();
     }
+    if let Some(dlq) = &r.dead_letter_queue {
+        out["deadLetterQueue"] = dlq.clone().into();
+    }
+    if let Some(ft) = &r.on_failure {
+        let mut obj = serde_json::json!({ "service": ft.service, "handler": ft.handler });
+        if !ft.key.is_empty() {
+            obj["key"] = ft.key.clone().into();
+        }
+        out["onFailure"] = obj;
+    }
     out
 }
 
@@ -303,6 +356,9 @@ async fn ask(
         return Err(match code {
             Some(crate::queues::QUEUES_DISABLED) => {
                 ApiError::coded(status, Code::QueuesDisabled, message)
+            }
+            Some(crate::queues::QUEUES_DLQ_DISABLED) => {
+                ApiError::coded(status, Code::QueuesDlqDisabled, message)
             }
             Some(crate::queues::QUEUE_DELETING) => {
                 ApiError::coded(status, Code::QueueDeleting, message)
@@ -889,6 +945,7 @@ async fn enqueue_inner(
         idem_hash,
         header_idem_hash.is_some(),
         req.match_seq,
+        false,
     )
     .await?;
     Ok(Json(ack_json(ack)))
@@ -921,6 +978,7 @@ async fn enqueue_tail(
     idem_hash: Option<[u8; 16]>,
     idem_checked_in_prepare: bool,
     match_seq: Option<u64>,
+    allow_dlq_origin: bool,
 ) -> ApiResult<QueueEnqueueAck> {
     let snap = st.router.registry.snapshot();
     let dep = snap.current(tenant.as_str(), &view.row.service);
@@ -970,7 +1028,10 @@ async fn enqueue_tail(
                     "messages[{idx}] header name {k:?} is not a valid HTTP header name"
                 )));
             }
-            if k.to_ascii_lowercase().starts_with("cairnflow-") {
+            let is_reserved = k.to_ascii_lowercase().starts_with("cairnflow-");
+            let allowed_internal =
+                allow_dlq_origin && k == cairn_engine::queue::HDR_DLQ_ORIGIN;
+            if is_reserved && !allowed_internal {
                 return Err(bad(format!(
                     "messages[{idx}] header {k:?} uses reserved prefix \"cairnflow-\""
                 )));
@@ -1587,6 +1648,12 @@ pub struct QueueIngress {
     state: AppState,
 }
 
+impl std::fmt::Debug for QueueIngress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QueueIngress").finish_non_exhaustive()
+    }
+}
+
 impl QueueIngress {
     pub(crate) fn new(state: AppState) -> Self {
         Self { state }
@@ -1597,10 +1664,50 @@ impl QueueIngress {
         &self,
         req: QueueEnqueueRequest,
     ) -> Result<QueueEnqueueAck, QueueIngressError> {
-        self.enqueue_api(req).await.map_err(QueueIngressError::from)
+        self.enqueue_api(req, false)
+            .await
+            .map_err(QueueIngressError::from)
     }
 
-    async fn enqueue_api(&self, req: QueueEnqueueRequest) -> ApiResult<QueueEnqueueAck> {
+    /// Internal enqueue path used exclusively by `OutboxEntry::QueueDlq` (RFC 0003) to append
+    /// a structured failure envelope with the loop-prevention header `cairnflow-dlq-origin`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn enqueue_dlq(
+        &self,
+        tenant: cairn_store::TenantId,
+        scope: Option<Scope>,
+        dlq_queue: String,
+        source_queue: String,
+        key: Option<String>,
+        payload: Bytes,
+        idempotency_key: String,
+    ) -> Result<QueueEnqueueAck, QueueIngressError> {
+        let req = QueueEnqueueRequest {
+            tenant,
+            scope,
+            queue: dlq_queue,
+            messages: vec![QueueMessage {
+                key,
+                headers: vec![(
+                    cairn_engine::queue::HDR_DLQ_ORIGIN.to_string(),
+                    source_queue,
+                )],
+                payload,
+                is_json: true,
+            }],
+            idempotency_key: Some(idempotency_key),
+            match_seq: None,
+        };
+        self.enqueue_api(req, true)
+            .await
+            .map_err(QueueIngressError::from)
+    }
+
+    async fn enqueue_api(
+        &self,
+        req: QueueEnqueueRequest,
+        allow_dlq_origin: bool,
+    ) -> ApiResult<QueueEnqueueAck> {
         let st = &self.state;
         let tenant = req.tenant;
         let scope = req.scope;
@@ -1711,6 +1818,7 @@ impl QueueIngress {
             idem_hash,
             true,
             req.match_seq,
+            allow_dlq_origin,
         )
         .await
     }

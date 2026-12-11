@@ -59,6 +59,8 @@ fn spec(name: &str, tenant: Option<&str>, scope: Option<&str>) -> QueueUpsert {
         max_in_flight: if scope.is_some() { 2 } else { 0 },
         max_backlog_bytes: 0,
         paused: None,
+        dead_letter_queue: None,
+        on_failure: None,
     }
 }
 

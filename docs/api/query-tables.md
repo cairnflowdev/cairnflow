@@ -560,6 +560,9 @@ Durable ingestion queues of the tenant (`GET /queues`, ranges this node leads).
 | `rate_per_sec` | int | configured drain rate per second (0 = unlimited) |
 | `batch_size` | int | messages per invocation (1..=1000) |
 | `max_in_flight` | int | max concurrent live invocations (0 = unlimited) |
+| `dead_letter_queue` | text | opt-in physical dead-letter queue name (RFC 0003) |
+| `on_failure_service` | text | opt-in failure callback service (RFC 0003) |
+| `on_failure_handler` | text | opt-in failure callback handler (RFC 0003) |
 | `created_at` | int | time created, ms |
 | `updated_at` | int | time modified, ms |
 

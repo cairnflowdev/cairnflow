@@ -747,7 +747,14 @@ pub async fn fire_one_queue(
         head.last_refill_ms = new_refill_ms;
     }
 
-    let user_headers: Vec<(String, String)> = if row.batch_size <= 1 {
+    // Preserve `cairnflow-dlq-origin` from any item in the batch so DLQ items never loop (RFC 0003).
+    let dlq_origin = candidates.iter().find_map(|(_, item)| {
+        item.headers
+            .iter()
+            .find(|(k, _)| k == cairn_engine::queue::HDR_DLQ_ORIGIN)
+            .map(|(_, v)| v.clone())
+    });
+    let mut user_headers: Vec<(String, String)> = if row.batch_size <= 1 {
         candidates[0]
             .1
             .headers
@@ -758,6 +765,19 @@ pub async fn fire_one_queue(
     } else {
         Vec::new()
     };
+    if let Some(origin) = dlq_origin {
+        user_headers.push((cairn_engine::queue::HDR_DLQ_ORIGIN.to_string(), origin));
+    } else if engine.queues_dlq() {
+        if let Some(dlq) = &row.dead_letter_queue {
+            user_headers.push((cairn_engine::queue::HDR_QUEUE_DLQ.to_string(), dlq.clone()));
+        }
+        if let Some(ft) = &row.on_failure {
+            user_headers.push((
+                cairn_engine::queue::HDR_QUEUE_ON_FAILURE.to_string(),
+                cairn_engine::queue::format_failure_target(ft),
+            ));
+        }
+    }
     let seq_hdr = format_seq_header(from_seq, to_seq);
     let limit_key = row
         .limit_key

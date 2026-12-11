@@ -7,10 +7,13 @@
 
 use {
     super::*,
-    crate::queue::{
-        next_refill_due_ms, refill_tokens, ChunkStorage, QueueChunkRow, QueueHeadRow,
-        QueueIdempRow, QueueRow, QueueRowError, RateUnit, DEFAULT_IDEMP_TTL_MS,
-        MAX_INLINE_CHUNKS_PER_FIRE, MAX_SEGMENT_CHUNKS_PER_FIRE, UPLOAD_FRESHNESS_MS,
+    crate::{
+        outbox::{OutboundQueueDlq, OutboundQueueFire},
+        queue::{
+            next_refill_due_ms, refill_tokens, ChunkStorage, QueueChunkRow, QueueHeadRow,
+            QueueIdempRow, QueueRow, QueueRowError, RateUnit, DEFAULT_IDEMP_TTL_MS,
+            MAX_INLINE_CHUNKS_PER_FIRE, MAX_SEGMENT_CHUNKS_PER_FIRE, UPLOAD_FRESHNESS_MS,
+        },
     },
     cairn_store::keys as keyspace,
     std::collections::BTreeMap,
@@ -35,6 +38,10 @@ pub struct QueueUpsert {
     pub max_backlog_bytes: u64,
     /// `None` preserves the current pause state on update (and defaults to `false` on create).
     pub paused: Option<bool>,
+    /// Opt-in physical dead-letter queue name in the same tenant/scope (RFC 0003).
+    pub dead_letter_queue: Option<String>,
+    /// Opt-in failure callback target (RFC 0003).
+    pub on_failure: Option<crate::queue::FailureTarget>,
 }
 
 /// Outcome of [`Engine::queue_upsert`].
@@ -45,6 +52,7 @@ pub enum QueueUpsertOutcome {
     Unchanged(QueueRow, QueueHeadRow),
     Deleting,
     Disabled,
+    DlqDisabled,
     TenantRefused(crate::TenantState),
 }
 
@@ -305,6 +313,9 @@ impl<S: RangeStore> Engine<S> {
         if !self.queues {
             return Ok(QueueUpsertOutcome::Disabled);
         }
+        if !self.queues_dlq && (spec.dead_letter_queue.is_some() || spec.on_failure.is_some()) {
+            return Ok(QueueUpsertOutcome::DlqDisabled);
+        }
         let tenant = spec
             .tenant
             .as_deref()
@@ -347,6 +358,8 @@ impl<S: RangeStore> Engine<S> {
                     hash: [0u8; 16],
                     created_ms: row.created_ms,
                     updated_ms: now_ms,
+                    dead_letter_queue: spec.dead_letter_queue,
+                    on_failure: spec.on_failure,
                 };
                 next.hash = next.config_hash();
                 if next.hash == row.hash && next.last_error == row.last_error {
@@ -400,6 +413,8 @@ impl<S: RangeStore> Engine<S> {
                     hash: [0u8; 16],
                     created_ms: now_ms,
                     updated_ms: now_ms,
+                    dead_letter_queue: spec.dead_letter_queue,
+                    on_failure: spec.on_failure,
                 };
                 row.hash = row.config_hash();
                 let head = QueueHeadRow {
@@ -1240,6 +1255,93 @@ impl<S: RangeStore> Engine<S> {
         }
         muts.delete_queue_in_flight(&queue_id, epoch, old_inv)
             .put_queue_in_flight(&queue_id, epoch, new_inv);
+        Ok(())
+    }
+
+    /// Emits opt-in `OutboxEntry::QueueDlq` and/or one-way `onFailure` callback in the **same**
+    /// atomic commit as a terminal `InvocationStatus::Failed` (RFC 0003 §5.1).
+    ///
+    /// No-op when `queues/dlq` is off, when `code == 572` (explicit cancel), when entry 0 carries
+    /// `cairnflow-dlq-origin` (loop prevention), or when neither DLQ nor `onFailure` is set.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn stage_queue_failure_routes(
+        &mut self,
+        muts: &mut Mutations,
+        id: &InvocationId,
+        target: &Target,
+        first: &JournalEntry,
+        code: u32,
+        message: &str,
+        now_ms: u64,
+    ) -> Result<()> {
+        if !self.queues_dlq || code == 572 {
+            return Ok(());
+        }
+        let Some(policy) = queue_failure_policy_of(first) else {
+            return Ok(());
+        };
+        let tenant_opt = (!target.tenant.is_default()).then(|| target.tenant.as_str().to_string());
+        let scope_opt = target.scope().map(|s| s.as_str().to_string());
+        let envelope = crate::queue::build_dlq_envelope(
+            &policy.source_queue,
+            scope_opt.as_deref(),
+            id,
+            &target.service,
+            &target.handler,
+            &target.object_key,
+            &policy.seq,
+            code,
+            message,
+            now_ms,
+            policy.inline_input.as_deref(),
+        );
+        if let Some(dlq_queue) = policy.dlq_queue {
+            let entry = OutboxEntry::QueueDlq(Box::new(OutboundQueueDlq {
+                failed_invocation: *id,
+                tenant: tenant_opt.clone(),
+                scope: scope_opt.clone(),
+                source_queue: policy.source_queue.clone(),
+                dlq_queue,
+                key: (!target.object_key.is_empty()).then(|| target.object_key.clone()),
+                payload: envelope.clone(),
+            }));
+            self.stage_outbox_for(
+                *id,
+                muts,
+                partition_key_of(id),
+                (*id, u32::MAX - 1),
+                &entry.encode(),
+            )
+            .await?;
+        }
+        if let Some(ft) = policy.on_failure {
+            let entry = OutboxEntry::QueueFire(Box::new(OutboundQueueFire {
+                queue: *id,
+                fire_seq: 0,
+                name: policy.source_queue.clone(),
+                seq: policy.seq,
+                tenant: tenant_opt,
+                scope: scope_opt,
+                service: ft.service,
+                handler: ft.handler,
+                object_key: ft.key,
+                parameter: envelope,
+                limit_key: None,
+                idempotency_key: Some(format!("dlq-cb/{}", cairn_store::id_hex(id))),
+                user_headers: vec![(
+                    crate::queue::HDR_DLQ_ORIGIN.to_string(),
+                    policy.source_queue,
+                )],
+            }));
+            self.stage_outbox_for(
+                *id,
+                muts,
+                partition_key_of(id),
+                (*id, u32::MAX),
+                &entry.encode(),
+            )
+            .await?;
+        }
         Ok(())
     }
 

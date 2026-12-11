@@ -124,7 +124,7 @@ struct LoopOptions {
 /// They solve two different problems and **both are needed**: the concurrency cap bounds
 /// the *number* of turns in flight, the time cap bounds the *duration* of one turn. With
 /// only the first, 32 hung handlers still bring the partition to a halt, just more slowly.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct TurnLimits {
     /// Cap on the number of client-initiated turns running at once.
     pub max_concurrent_turns: usize,
@@ -186,6 +186,9 @@ pub struct TurnLimits {
     /// [`cairn_engine::RECOVER_CHUNK`]. No command-line flag: tests lower it so `recover` is
     /// replaced at every chunk boundary.
     pub recover_chunk: usize,
+    /// Shared late-bound handle to the node's [`crate::ingress::QueueIngress`] so the outbox
+    /// drainer can enqueue `OutboxEntry::QueueDlq` envelopes (RFC 0003).
+    pub queue_ingress: std::sync::Arc<std::sync::OnceLock<crate::ingress::QueueIngress>>,
 }
 
 /// Default cap for [`TurnLimits::durability_stall`].
@@ -206,6 +209,7 @@ impl Default for TurnLimits {
             sdk_timeout_max: Duration::from_millis(crate::discovery::INACTIVITY_TIMEOUT_MAX_MS),
             restore_chunk: cairn_engine::RESTORE_CHUNK,
             recover_chunk: cairn_engine::RECOVER_CHUNK,
+            queue_ingress: std::sync::Arc::new(std::sync::OnceLock::new()),
         }
     }
 }

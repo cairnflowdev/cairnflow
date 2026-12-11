@@ -817,6 +817,21 @@ impl<S: RangeStore> Engine<S> {
                     b.wake_queue = true;
                 }
             }
+            if let InvocationStatus::Failed { code, message } = &status {
+                if let Some(first) = inv.machine.journal().get(0) {
+                    let now_ms = self.clock.wall_ms();
+                    self.stage_queue_failure_routes(
+                        &mut b.muts,
+                        &inv.id,
+                        &inv.target,
+                        first,
+                        *code,
+                        message,
+                        now_ms,
+                    )
+                    .await?;
+                }
+            }
             // Leaves the queue **in the same commit**: previously
             // `dequeue` was a separate commit after `End`, and
             // answering the caller had to wait one more WAL flush

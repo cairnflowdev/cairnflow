@@ -50,6 +50,8 @@ pub type RefSlot = Arc<Mutex<Vec<([u8; 32], u64, u64)>>>;
 /// One step in a handler's script.
 #[derive(Clone, Debug)]
 pub enum Step {
+    /// Return a terminal failure (`OutputCommandMessage` with `Failure`) and end the invocation.
+    FailTerminal(u16, String),
     /// Return a result and finish the invocation.
     Output(Bytes),
     /// Return exactly the result of the latest `Call` (to check the completion came
@@ -851,6 +853,22 @@ async fn invoke_turn(
     };
     for step in &h.steps {
         match step {
+            Step::FailTerminal(code, message) => {
+                emit(
+                    &mut cmd,
+                    &mut out,
+                    Message::Output(pb::OutputCommandMessage {
+                        result: Some(pb::output_command_message::Result::Failure(pb::Failure {
+                            code: u32::from(*code),
+                            message: message.clone(),
+                            metadata: vec![],
+                        })),
+                        name: String::new(),
+                    }),
+                );
+                ended = true;
+                break;
+            }
             Step::Output(v) => {
                 emit(&mut cmd, &mut out, output(v.clone()));
                 ended = true;

@@ -187,8 +187,14 @@ pub(super) fn input_entry(
             ));
         }
         for (k, v) in q.user_headers {
-            // Defense-in-depth: never let stored user headers collide with internal headers.
-            if k.len() >= 10 && k[..10].eq_ignore_ascii_case("cairnflow-") {
+            // Defense-in-depth: external user headers never use `cairnflow-*` (rejected at
+            // ingress), while internal queue DLQ / failure-routing headers carried from the
+            // feeder (Path A & Path B) are passed through explicitly.
+            let is_reserved = k.len() >= 10 && k[..10].eq_ignore_ascii_case("cairnflow-");
+            let is_trusted_dlq = k == crate::queue::HDR_QUEUE_DLQ
+                || k == crate::queue::HDR_QUEUE_ON_FAILURE
+                || k == crate::queue::HDR_DLQ_ORIGIN;
+            if is_reserved && !is_trusted_dlq {
                 continue;
             }
             headers.push(hdr(k, v));
@@ -269,6 +275,74 @@ pub(super) fn queue_origin_of(entry: &JournalEntry) -> Option<(InvocationId, u64
         .into_iter()
         .find(|h| h.key == crate::queue::HDR_QUEUE_ORIGIN)
         .and_then(|h| crate::queue::parse_origin_header(&h.value))
+}
+
+/// Failure-routing metadata parsed from entry 0 of a queue-spawned invocation (RFC 0003).
+pub(super) struct QueueFailurePolicy {
+    pub source_queue: String,
+    pub seq: String,
+    pub dlq_queue: Option<String>,
+    pub on_failure: Option<crate::queue::FailureTarget>,
+    /// Inline input bytes (None if segmented or absent).
+    pub inline_input: Option<Bytes>,
+}
+
+/// Extracts opt-in DLQ / `onFailure` policy from entry 0. Returns `None` immediately when:
+/// - entry 0 has `cairnflow-dlq-origin` (loop prevention, RFC 0003 §5.3), OR
+/// - neither `cairnflow-queue-dlq` nor `cairnflow-queue-on-failure` is present.
+pub(super) fn queue_failure_policy_of(entry: &JournalEntry) -> Option<QueueFailurePolicy> {
+    use cairn_protocol::{Flags, Frame, MessageType};
+    if entry.ty != MessageType::INPUT {
+        return None;
+    }
+    let frame = Frame::new(MessageType::INPUT, Flags::NONE, entry.payload.clone());
+    let Message::Input(msg) = cairn_protocol::decode(&frame).ok()? else {
+        return None;
+    };
+    if msg
+        .headers
+        .iter()
+        .any(|h| h.key == crate::queue::HDR_DLQ_ORIGIN)
+    {
+        return None;
+    }
+    let dlq_queue = msg
+        .headers
+        .iter()
+        .find(|h| h.key == crate::queue::HDR_QUEUE_DLQ)
+        .map(|h| h.value.clone())
+        .filter(|s| !s.is_empty());
+    let on_failure = msg
+        .headers
+        .iter()
+        .find(|h| h.key == crate::queue::HDR_QUEUE_ON_FAILURE)
+        .and_then(|h| crate::queue::parse_failure_target(&h.value));
+    if dlq_queue.is_none() && on_failure.is_none() {
+        return None;
+    }
+    let source_queue = msg
+        .headers
+        .iter()
+        .find(|h| h.key == crate::queue::HDR_QUEUE)
+        .map(|h| h.value.clone())
+        .unwrap_or_default();
+    let seq = msg
+        .headers
+        .iter()
+        .find(|h| h.key == crate::queue::HDR_QUEUE_SEQ)
+        .map(|h| h.value.clone())
+        .unwrap_or_default();
+    let inline_input = match cairn_protocol::value::Logical::of(msg.value.as_ref()).ok()? {
+        cairn_protocol::value::Logical::Inline(bytes) => Some(bytes),
+        cairn_protocol::value::Logical::Segmented { .. } => None,
+    };
+    Some(QueueFailurePolicy {
+        source_queue,
+        seq,
+        dlq_queue,
+        on_failure,
+        inline_input,
+    })
 }
 
 /// The [`HDR_CALL_PREFIX`] and [`HDR_CALL_PLACEMENT`] marks of entry 0. Absent

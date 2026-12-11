@@ -49,7 +49,8 @@ pub use {
     lineage::Lineage,
     next_due::NextDue,
     outbox::{
-        OutboundCall, OutboundCancel, OutboundFire, OutboundQueueFire, OutboundReply,
+        OutboundCall, OutboundCancel, OutboundFire, OutboundQueueDlq, OutboundQueueFire,
+        OutboundReply,
         OutboundWatch, OutboxEntry, OutboxError, ReplyResult,
     },
     output::{output_of, output_owner, InvocationOutput, SegmentedOutput, MAX_ASSEMBLE},

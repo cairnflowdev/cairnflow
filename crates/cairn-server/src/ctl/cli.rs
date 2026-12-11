@@ -112,6 +112,9 @@ fn usage() -> ! {
          \x20                                     checks every session knows step 13, sets\n\
          \x20                                     min_binary=13, writes queues=on; ranges run durable queues from\n\
          \x20                                     their next open\n\
+         \x20 cluster enable-queues-dlq [--apply]  enable the queue DLQ and failure callbacks gate (one-way, step 14):\n\
+         \x20                                     checks every session knows step 14, sets\n\
+         \x20                                     min_binary=14, writes queues_dlq=on; enables deadLetterQueue/onFailure\n\
          \x20 keys create <tenant> <role> [--apply]\n\
          \x20                                     create an API key directly in the auth/keys registry (role: invoke | view |\n\
          \x20                                     admin | provision | cluster-admin; view/provision need\n\
@@ -763,7 +766,8 @@ async fn run(
         | "enable-audit"
         | "enable-tenant-purge"
         | "enable-values"
-        | "enable-queues")] => {
+        | "enable-queues"
+        | "enable-queues-dlq")] => {
             let r = match *gate {
                 "enable-call-prefix" => ctl.enable_call_prefix(&repair).await?,
                 "enable-streams" => ctl.enable_streams(&repair).await?,
@@ -773,6 +777,7 @@ async fn run(
                 "enable-tenant-purge" => ctl.enable_tenant_purge(&repair).await?,
                 "enable-values" => ctl.enable_values(&repair).await?,
                 "enable-queues" => ctl.enable_queues(&repair).await?,
+                "enable-queues-dlq" => ctl.enable_queues_dlq(&repair).await?,
                 _ => ctl.enable_key_roles(&repair).await?,
             };
             keep(serde_json::to_value(&r));

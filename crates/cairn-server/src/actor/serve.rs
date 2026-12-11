@@ -60,6 +60,7 @@ pub(super) struct Shared {
     /// Incremental replay hints — the term's RAM: a leader change, a split/merge, a node
     /// reopening ⇒ a new registry, the next turn replays in full.
     pub(super) replay: Rc<turn::ReplayHints>,
+    pub(super) queue_ingress: Arc<std::sync::OnceLock<crate::ingress::QueueIngress>>,
     /// The partition's outbox drainer. See [`crate::drainer`].
     ///
     /// One per `Shared`, i.e. one per leader term — and every command task sees exactly that
@@ -164,6 +165,7 @@ impl Shared {
             live: &self.live,
             audit: self.audit.as_deref(),
             replay: &self.replay,
+            queue_ingress: self.queue_ingress.get(),
         }
     }
 
