@@ -197,7 +197,7 @@ export function QueueEnqueueDialog({
                     id="qe-idemp"
                     value={idempotencyKey}
                     onChange={(e) => setIdempotencyKey(e.target.value)}
-                    placeholder="auto-generated if empty"
+                    placeholder="optional — provide to deduplicate retries"
                     spellCheck={false}
                   />
                 </div>
@@ -264,7 +264,9 @@ export function QueueEnqueueDialog({
             <Button
               type="submit"
               form="queue-enqueue-form"
-              disabled={send.isPending || !!parsedPreview.error}
+              disabled={
+                send.isPending || !!parsedPreview.error || parsedPreview.messages.length === 0
+              }
             >
               {m.queue_enqueue_send()}
             </Button>

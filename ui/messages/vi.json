@@ -438,6 +438,8 @@
   "queue_tab_curl": "cURL",
   "queue_tab_overview": "Tổng quan",
   "queue_tab_dlq": "Lỗi & Tạm dừng ({n})",
+  "queue_tab_dlq_plain": "Lỗi & Tạm dừng",
+  "queue_dlq_target_fallback": "Queue không có scope và không có key không gắn idempotency key riêng. Đang hiển thị các invocation lỗi/tạm dừng của {target} (tắt thao tác hàng loạt ở đây; hãy quản lý tại trang Invocations).",
   "queue_dlq_empty": "Không có invocation nào đang tạm dừng hoặc lỗi thuộc riêng queue này.",
   "queue_dlq_open_invocations": "Xem mọi invocation đang tạm dừng hoặc lỗi của {target} trong trang Invocations",
   "queue_dlq_lock_warning": "{n} invocation đang tạm dừng vẫn giữ slot live (và khoá virtual object / max in-flight). Hãy deploy bản vá rồi tiếp tục, hoặc huỷ để giải phóng slot.",
