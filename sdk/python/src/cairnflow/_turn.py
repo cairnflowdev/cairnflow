@@ -160,6 +160,8 @@ class Turn:
         self.attempt = 0
         self.min_log_level = "info"
         self.schedule: tuple[str, int] | None = None
+        self.queue: Any = None
+        self.headers: dict[str, str] = {}
         #: The SDK's wall clock (ms). Fixed by the conformance runner.
         self.now: Callable[[], int] = lambda: int(time.time() * 1000)
         self._pending_streams: dict[str, tuple[bool, list[StreamRecord], list[bool]]] = {}

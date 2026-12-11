@@ -54,6 +54,11 @@ type Context interface {
 	// Schedule is the server-side schedule time this run belongs to, if a schedule
 	// fired it.
 	Schedule() (ScheduleMark, bool)
+	// Queue is the durable queue origin of this run, if a durable queue spawned it.
+	Queue() (QueueMark, bool)
+	// Headers returns a copy of entry-0 invocation headers (including custom queue
+	// message headers).
+	Headers() map[string]string
 
 	// Rand is a deterministic *rand.Rand seeded from the invocation (identical on every
 	// replay). Do not share it with other goroutines.
@@ -123,6 +128,16 @@ type ScheduleMark struct {
 	At time.Time
 }
 
+// QueueMark is the durable queue origin of a run.
+type QueueMark struct {
+	// Name is the queue's name.
+	Name string
+	// StartSeq is the inclusive start sequence number of the drained item(s).
+	StartSeq uint64
+	// EndSeq is the exclusive end sequence number of the drained item(s).
+	EndSeq uint64
+}
+
 // ctxBase is the state shared by every context kind of one handler run.
 type ctxBase struct {
 	inv  *core.Invocation
@@ -155,6 +170,22 @@ func (b *ctxBase) Schedule() (ScheduleMark, bool) {
 		return ScheduleMark{}, false
 	}
 	return ScheduleMark{Name: s.Name, At: time.UnixMilli(s.AtMs)}, true
+}
+
+func (b *ctxBase) Queue() (QueueMark, bool) {
+	q := b.info.Queue
+	if q == nil {
+		return QueueMark{}, false
+	}
+	return QueueMark{Name: q.Name, StartSeq: q.StartSeq, EndSeq: q.EndSeq}, true
+}
+
+func (b *ctxBase) Headers() map[string]string {
+	out := make(map[string]string, len(b.info.Headers))
+	for k, v := range b.info.Headers {
+		out[k] = v
+	}
+	return out
 }
 
 func (b *ctxBase) Rand() *rand.Rand {

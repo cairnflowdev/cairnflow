@@ -391,6 +391,10 @@ class Turn {
   minLogLevel: LogLevel = "info";
   /** The invocation's schedule time (`cairnflow-schedule` header), if any. */
   schedule: ScheduleMark | undefined = undefined;
+  /** The invocation's durable queue origin (`cairnflow-queue` / `cairnflow-queue-seq`), if any. */
+  queue: QueueMark | undefined = undefined;
+  /** Entry-0 invocation headers (including custom queue/invoke headers). */
+  headers: Readonly<Record<string, string>> = EMPTY_HEADERS;
   /** Appended records not yet on the wire, by stream. */
   private readonly pendingStreams = new Map<
     string,
@@ -1467,6 +1471,23 @@ export class Context {
     return this.turn.schedule;
   }
 
+  /**
+   * Queue origin when the invocation was spawned by a durable queue:
+   * `{ name, startSeq, endSeq }` (`startSeq..endSeq` is the inclusive..exclusive sequence span),
+   * or `undefined` otherwise. Read from entry 0 (`cairnflow-queue` and `cairnflow-queue-seq`).
+   */
+  get queue(): QueueMark | undefined {
+    return this.turn.queue;
+  }
+
+  /**
+   * Entry-0 invocation headers as a read-only map (including per-item headers attached
+   * to a durable queue message).
+   */
+  get headers(): Readonly<Record<string, string>> {
+    return this.turn.headers;
+  }
+
   get debugId(): string {
     return this.start.debugId;
   }
@@ -2533,6 +2554,11 @@ const TRACE_STREAM = "$trace";
 const LOG_LEVEL_HEADER = "cairnflow-log-level";
 /** Entry-0 header of a run fired by a schedule: `<name>@<time ms>`. */
 const SCHEDULE_HEADER = "cairnflow-schedule";
+/** Entry-0 header naming the durable queue that spawned a run. */
+const QUEUE_HEADER = "cairnflow-queue";
+/** Entry-0 header naming the drained sequence span (`<start>..<end>`). */
+const QUEUE_SEQ_HEADER = "cairnflow-queue-seq";
+const EMPTY_HEADERS: Readonly<Record<string, string>> = Object.freeze({});
 
 /** `<name>@<time>` ⇒ `{ name, at }`; malformed ⇒ `undefined` (does not throw — it is the runtime's header). */
 function parseScheduleHeader(v: string | undefined): ScheduleMark | undefined {
@@ -2542,6 +2568,22 @@ function parseScheduleHeader(v: string | undefined): ScheduleMark | undefined {
   const at = v.slice(i + 1);
   if (!/^\d+$/.test(at)) return undefined;
   return { name: v.slice(0, i), at: Number(at) };
+}
+
+/** `cairnflow-queue` + `cairnflow-queue-seq` (`<start>..<end>`) ⇒ `QueueMark`; malformed ⇒ `undefined`. */
+function parseQueueHeaders(headers: ReadonlyMap<string, string>): QueueMark | undefined {
+  const name = headers.get(QUEUE_HEADER);
+  if (name === undefined || name.length === 0) return undefined;
+  const seq = headers.get(QUEUE_SEQ_HEADER);
+  if (seq === undefined) return undefined;
+  const m = /^(\d+)\.\.(\d+)$/.exec(seq);
+  if (m === null) return undefined;
+  const startSeq = Number(m[1]);
+  const endSeq = Number(m[2]);
+  if (!Number.isSafeInteger(startSeq) || !Number.isSafeInteger(endSeq) || endSeq < startSeq) {
+    return undefined;
+  }
+  return { name, startSeq, endSeq };
 }
 
 /**
@@ -2755,6 +2797,15 @@ export interface ScheduleMark {
   readonly at: number;
 }
 
+/** Queue metadata of a run spawned by a durable queue — see {@link Context.queue}. */
+export interface QueueMark {
+  readonly name: string;
+  /** Inclusive start sequence number of the drained item(s). */
+  readonly startSeq: number;
+  /** Exclusive end sequence number of the drained item(s). */
+  readonly endSeq: number;
+}
+
 export type ServiceContext = Omit<
   Context,
   "get" | "set" | "clear" | "clearAll" | "getKeys" | "promise"
@@ -2808,6 +2859,8 @@ async function runOnce(
     const level = headers.get(LOG_LEVEL_HEADER);
     if (isLogLevel(level)) turn.minLogLevel = level;
     turn.schedule = parseScheduleHeader(headers.get(SCHEDULE_HEADER));
+    turn.queue = parseQueueHeaders(headers);
+    turn.headers = headers.size === 0 ? EMPTY_HEADERS : Object.freeze(Object.fromEntries(headers));
   }
 
   const ctx = new Context(turn, start, wireVersion);
