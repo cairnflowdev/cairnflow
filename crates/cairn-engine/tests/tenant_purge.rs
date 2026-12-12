@@ -343,7 +343,7 @@ async fn tenant_purge_removes_all_queue_tables_without_unattributed_rows() {
         AppendChunkRequest, QueueUpsert, QueueUpsertOutcome,
     };
 
-    let mut e = engine().await.with_queues(true);
+    let mut e = engine().await.with_queues(true).with_queues_coalesce(true);
     let acme = TenantId::new("acme").unwrap();
     let other = TenantId::new("other").unwrap();
     let q_acme = cairn_store::queue_id(&acme, None, "q");
@@ -371,6 +371,9 @@ async fn tenant_purge_removes_all_queue_tables_without_unattributed_rows() {
                     paused: Some(false),
                     dead_letter_queue: None,
                     on_failure: None,
+                    debounce_ms: 500,
+                    debounce_max_wait_ms: 0,
+                    singleton_mode: None,
                 },
                 T0,
             )
@@ -396,6 +399,29 @@ async fn tenant_purge_removes_all_queue_tables_without_unattributed_rows() {
                 match_seq: None,
             },
             T0 + 1,
+        )
+        .await
+        .unwrap();
+        e.queue_enqueue_debounced(
+            qid,
+            cairn_engine::EnqueueDebouncedRequest {
+                expected_epoch: row.queue_epoch,
+                items: vec![cairn_engine::DebouncedItem {
+                    key: "doc-1".into(),
+                    event_ts_ms: Some(T0),
+                    item: cairn_store::queue_chunk::ChunkItem {
+                        enqueued_ms: T0,
+                        is_json: true,
+                        object_key: "doc-1".into(),
+                        headers: vec![],
+                        payload: Bytes::from_static(br#"{"k":1}"#),
+                    },
+                }],
+                idempotency_hash: None,
+                idempotency_ttl_ms: None,
+                match_seq: None,
+            },
+            T0 + 2,
         )
         .await
         .unwrap();

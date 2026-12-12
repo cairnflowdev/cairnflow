@@ -618,6 +618,11 @@ pub struct ClusterStatus {
     pub queues_dlq: bool,
     /// That gate's step — [`migrate::QUEUES_DLQ`].
     pub queues_dlq_knows: u32,
+    /// The durable queue debounce and singleton coalescing gate (`queues_coalesce=on` and a
+    /// sufficient `min_binary` — [`migrate::ClusterVersion::queues_coalesce_on`]).
+    pub queues_coalesce: bool,
+    /// That gate's step — [`migrate::QUEUES_COALESCE`].
+    pub queues_coalesce_knows: u32,
     pub sessions: Vec<SessionView>,
 }
 
@@ -2046,6 +2051,8 @@ impl Ctl {
             queues_knows: migrate::QUEUES_TABLE,
             queues_dlq: cv.queues_dlq_on(),
             queues_dlq_knows: migrate::QUEUES_DLQ,
+            queues_coalesce: cv.queues_coalesce_on(),
+            queues_coalesce_knows: migrate::QUEUES_COALESCE,
             sessions: self.sessions(now).await?,
         })
     }
@@ -2800,6 +2807,33 @@ impl Ctl {
         .await
     }
 
+    /// `cluster enable-queues-coalesce`: turns on the `queues/coalesce` gate (step 15, RFC 0004).
+    /// Requires `queues/table` (`cv.queues_on()`) to be enabled first.
+    pub async fn enable_queues_coalesce(&self, opts: &RepairOptions) -> CtlResult<RepairReport> {
+        let main = self.stores.main();
+        let cv = migrate::read_cluster_version(main.store(), main.prefix())
+            .await?
+            .map(|(cv, _)| cv)
+            .unwrap_or_default();
+        if !cv.queues_on() {
+            return Err(CtlError::Refused(
+                "gate queues/table must be enabled first — run `cairn-ctl cluster enable-queues --apply`"
+                    .into(),
+            ));
+        }
+        self.enable_gate(
+            opts,
+            &OneWayGate {
+                k: migrate::QUEUES_COALESCE,
+                what: "durable queues coalesce gate",
+                failpoint: "ctl::enable_queues_coalesce::raised",
+                on: migrate::ClusterVersion::queues_coalesce_on,
+                set: |cv| cv.queues_coalesce = true,
+            },
+        )
+        .await
+    }
+
     /// `cluster enable-tenant-purge`: turns on the `tenants/purge` gate — refused while
     /// there is a session of a binary not knowing step 11 (that binary reads `deleting` as
     /// `suspended`: it does not block reads and does not delete rows), CAS
@@ -3210,7 +3244,9 @@ impl Ctl {
         // One-way gates: v6 outbox rows, callers carrying the `cairnflow-call-placement`
         // marker, `Streams` rows or schedules may already be in the Db, the key registry
         // may already be `/2` — a binary not knowing that step must not start again.
-        let floor = if cv.queues_dlq {
+        let floor = if cv.queues_coalesce {
+            migrate::QUEUES_COALESCE
+        } else if cv.queues_dlq {
             migrate::QUEUES_DLQ
         } else if cv.queues {
             migrate::QUEUES_TABLE

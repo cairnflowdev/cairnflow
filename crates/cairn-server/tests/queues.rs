@@ -1999,3 +1999,468 @@ async fn multi_node_dlq_forwards_across_nodes() -> Result<()> {
     b.node.shutdown().await;
     r
 }
+
+/// RFC 0004 Milestone A: keyed trailing-edge debounce burst coalescing, out-of-order
+/// `eventTimestampMs` protection, operational `GET`/`flush`/`DELETE` debounce routes,
+/// live `debounceMs` config toggle, and `cairn-ctl verify` cleanliness.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queue_debounce_burst_coalescing_event_ts_ops_and_live_toggle() -> Result<()> {
+    let sdk = FakeSdk::builder()
+        .service("DebSvc", "run", vec![Step::output("ok")])
+        .spawn()
+        .await?;
+    let bucket = common::bucket();
+    let cfg = single_cfg(&bucket);
+    let node = common::start_led(cfg).await?;
+    let url = node.url();
+    let http = Client::new();
+
+    let r = common::within(DEADLINE, "queue debounce burst + ops + toggle", async {
+        common::register(&url, &sdk.url).await?;
+
+        // Validation guards.
+        for bad_body in [
+            json!({ "target": { "service": "DebSvc", "handler": "run" }, "debounceMs": 50 }),
+            json!({ "target": { "service": "DebSvc", "handler": "run" }, "debounceMs": 500, "debounceMaxWaitMs": 200 }),
+            json!({ "target": { "service": "DebSvc", "handler": "run" }, "debounceMs": 500, "batchSize": 2 }),
+            json!({ "target": { "service": "DebSvc", "handler": "run" }, "debounceMs": 500, "batchWindowMs": 100 }),
+        ] {
+            let (st, v) = call_json(http.put(format!("{url}/queues/bad-deb")).json(&bad_body)).await?;
+            ensure!(
+                st == StatusCode::BAD_REQUEST && v["code"] == "invalid_queue_config",
+                "expected 400 invalid_queue_config for {bad_body}, got {st} {v}"
+            );
+        }
+
+        // Create debounced queue with a generous window so we can inspect/flush deterministically.
+        let (st, q) = call_json(http.put(format!("{url}/queues/deb")).json(&json!({
+            "target": { "service": "DebSvc", "handler": "run" },
+            "debounceMs": 800,
+            "debounceMaxWaitMs": 3_000,
+        })))
+        .await?;
+        ensure!(st == StatusCode::OK, "put deb: {st} {q}");
+        ensure!(q["debounceMs"] == 800 && q["debounceMaxWaitMs"] == 3_000);
+
+        // Missing key is rejected with 400 missing_debounce_key.
+        let (st, v) = call_json(
+            http.post(format!("{url}/queues/deb/messages"))
+                .json(&json!({ "messages": [{ "body": { "x": 1 } }] })),
+        )
+        .await?;
+        ensure!(
+            st == StatusCode::BAD_REQUEST && v["code"] == "missing_debounce_key",
+            "expected missing_debounce_key, got {st} {v}"
+        );
+
+        // Enqueue burst for doc-1 (intra-batch dup + stale out-of-order eventTimestampMs) and doc-2.
+        let (st, ack1) = call_json(
+            http.post(format!("{url}/queues/deb/messages"))
+                .json(&json!({
+                    "messages": [
+                        { "key": "doc-1", "eventTimestampMs": 1_000, "body": { "ver": 1 } },
+                        { "key": "doc-1", "eventTimestampMs": 2_000, "body": { "ver": 2 } },
+                        { "key": "doc-1", "eventTimestampMs": 1_500, "body": { "ver": 99 } },
+                        { "key": "doc-2", "body": { "ver": 10 } }
+                    ]
+                })),
+        )
+        .await?;
+        ensure!(st == StatusCode::OK, "enq1: {st} {ack1}");
+        ensure!(ack1["startSeq"] == 0 && ack1["endSeq"] == 4 && ack1["tailSeq"] == 4);
+
+        // Second HTTP request with newer payload for doc-1 and another stale out-of-order message.
+        let (st, ack2) = call_json(
+            http.post(format!("{url}/queues/deb/messages"))
+                .json(&json!({
+                    "matchSeq": 4,
+                    "messages": [
+                        { "key": "doc-1", "eventTimestampMs": 3_000, "body": { "ver": 3 } },
+                        { "key": "doc-1", "eventTimestampMs": 500, "body": { "ver": 0 } }
+                    ]
+                })),
+        )
+        .await?;
+        ensure!(st == StatusCode::OK, "enq2: {st} {ack2}");
+        ensure!(ack2["startSeq"] == 4 && ack2["endSeq"] == 6 && ack2["tailSeq"] == 6);
+
+        // Operational inspection: list + get pending debounce entries.
+        let (st, list) = call_json(http.get(format!("{url}/queues/deb/debounce"))).await?;
+        ensure!(st == StatusCode::OK, "list debounce: {st} {list}");
+        ensure!(
+            list["entries"].as_array().map(Vec::len) == Some(2),
+            "expected 2 pending debounce keys: {list}"
+        );
+        let (st, d1) = call_json(http.get(format!("{url}/queues/deb/debounce/doc-1"))).await?;
+        ensure!(st == StatusCode::OK, "get doc-1: {st} {d1}");
+        ensure!(
+            d1["coalescedCount"] == 5 && d1["eventTimestampMs"] == 3_000,
+            "unexpected doc-1 state: {d1}"
+        );
+
+        // Force-flush doc-2 immediately (202 Accepted) before its 800ms window elapses.
+        let (st, fl) =
+            call_json(http.post(format!("{url}/queues/deb/debounce/doc-2/flush"))).await?;
+        ensure!(st == StatusCode::ACCEPTED && fl["key"] == "doc-2", "flush: {st} {fl}");
+
+        // Wait for both doc-2 (flushed) and doc-1 (trailing debounce window) to complete.
+        wait_until("both debounced keys fired", Duration::from_secs(10), || async {
+            let (_, qv) = call_json(http.get(format!("{url}/queues/deb"))).await?;
+            Ok(sdk.starts_count_of("DebSvc", "run") == 2
+                && qv["pendingDebounceKeys"] == 0
+                && qv["backlog"] == 0
+                && qv["backlogBytes"] == 0)
+        })
+        .await?;
+
+        // Inspect journals of the 2 invocations to verify winning payload & cairnflow-queue-coalesced.
+        let (_, invs) = call_json(http.get(format!("{url}/invocations"))).await?;
+        let arr = invs.as_array().cloned().unwrap_or_default();
+        ensure!(arr.len() == 2, "expected 2 invocations, got {}", arr.len());
+        let mut saw_doc1 = false;
+        let mut saw_doc2 = false;
+        for inv in &arr {
+            let iid = inv["id"].as_str().unwrap();
+            let (_, j) = call_json(http.get(format!("{url}/invocations/{iid}/journal"))).await?;
+            let text = decode_journal_payload(&j[0]);
+            if text.contains(r#"{"ver":3}"#) {
+                ensure!(
+                    text.contains("cairnflow-queue-coalesced") && text.contains('5'),
+                    "expected coalesced=5 header in doc-1 journal: {text}"
+                );
+                saw_doc1 = true;
+            } else if text.contains(r#"{"ver":10}"#) {
+                saw_doc2 = true;
+            }
+        }
+        ensure!(saw_doc1 && saw_doc2, "did not see expected winning payloads for doc-1 and doc-2");
+
+        // Enqueue doc-3 with long debounce, then DELETE it and verify backlog zeroes cleanly.
+        let (st, _) = call_json(http.put(format!("{url}/queues/deb")).json(&json!({
+            "target": { "service": "DebSvc", "handler": "run" },
+            "debounceMs": 30_000,
+        })))
+        .await?;
+        ensure!(st == StatusCode::OK);
+        let (st, _) = call_json(
+            http.post(format!("{url}/queues/deb/messages"))
+                .json(&json!({ "messages": [{ "key": "doc-3", "body": { "discard": true } }] })),
+        )
+        .await?;
+        ensure!(st == StatusCode::OK);
+        let del_st = http
+            .delete(format!("{url}/queues/deb/debounce/doc-3"))
+            .send()
+            .await?
+            .status();
+        ensure!(del_st == StatusCode::NO_CONTENT, "delete debounce: {del_st}");
+        let (_, qv) = call_json(http.get(format!("{url}/queues/deb"))).await?;
+        ensure!(
+            qv["pendingDebounceKeys"] == 0 && qv["backlog"] == 0 && qv["backlogBytes"] == 0,
+            "after delete debounce: {qv}"
+        );
+
+        // Live toggle test: enqueue pending debounced key (500ms), immediately toggle debounceMs -> 0,
+        // enqueue regular chunk item, and verify BOTH fire without stranding.
+        let (st, _) = call_json(http.put(format!("{url}/queues/deb")).json(&json!({
+            "target": { "service": "DebSvc", "handler": "run" },
+            "debounceMs": 500,
+        })))
+        .await?;
+        ensure!(st == StatusCode::OK);
+        let (st, _) = call_json(
+            http.post(format!("{url}/queues/deb/messages"))
+                .json(&json!({ "messages": [{ "key": "live-deb", "body": { "kind": "deb" } }] })),
+        )
+        .await?;
+        ensure!(st == StatusCode::OK);
+        let (st, _) = call_json(http.put(format!("{url}/queues/deb")).json(&json!({
+            "target": { "service": "DebSvc", "handler": "run" },
+            "debounceMs": 0,
+        })))
+        .await?;
+        ensure!(st == StatusCode::OK);
+        let (st, _) = call_json(
+            http.post(format!("{url}/queues/deb/messages"))
+                .json(&json!({ "messages": [{ "body": { "kind": "chunk" } }] })),
+        )
+        .await?;
+        ensure!(st == StatusCode::OK);
+
+        wait_until("both chunk and pending debounce drain after live toggle", Duration::from_secs(10), || async {
+            let (_, qv) = call_json(http.get(format!("{url}/queues/deb"))).await?;
+            Ok(sdk.starts_count_of("DebSvc", "run") == 4
+                && qv["pendingDebounceKeys"] == 0
+                && qv["backlog"] == 0
+                && qv["backlogBytes"] == 0)
+        })
+        .await?;
+
+        // Check SQL `sys_queue` columns and `cairn-ctl verify` cleanliness.
+        let (st, sql) = call_json(http.post(format!("{url}/query")).json(&json!({
+            "sql": "SELECT name, debounce_ms, debounce_max_wait_ms, singleton_mode, pending_debounce_keys FROM sys_queue WHERE name = 'deb'"
+        })))
+        .await?;
+        ensure!(st == StatusCode::OK, "sys_queue query: {st} {sql}");
+        ensure!(sql["rows"].as_array().map(Vec::len) == Some(1), "sys_queue rows: {sql}");
+
+        Ok(())
+    })
+    .await;
+
+    node.shutdown().await;
+    r?;
+
+    let ctl = Ctl::new(bucket_stores(&bucket));
+    let rep = ctl.verify(VerifyOptions::default()).await?;
+    ensure!(
+        rep.findings.is_empty(),
+        "cairn-ctl verify found unexpected issues: {:?}",
+        rep.findings
+    );
+    Ok(())
+}
+
+/// RFC 0004 Milestone A: `debounceMaxWaitMs` prevents starvation under continuous traffic,
+/// and `rateUnit: "messages"` with `burst < coalesced_count` never stalls.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queue_debounce_max_wait_and_rate_unit_messages_no_starvation() -> Result<()> {
+    let sdk = FakeSdk::builder()
+        .service("HotSvc", "run", vec![Step::output("ok")])
+        .spawn()
+        .await?;
+    let bucket = common::bucket();
+    let cfg = single_cfg(&bucket);
+    let node = common::start_led(cfg).await?;
+    let url = node.url();
+    let http = Client::new();
+
+    let r = common::within(DEADLINE, "debounce max wait + rateUnit messages", async {
+        common::register(&url, &sdk.url).await?;
+        let (st, q) = call_json(http.put(format!("{url}/queues/hot")).json(&json!({
+            "target": { "service": "HotSvc", "handler": "run" },
+            "debounceMs": 300,
+            "debounceMaxWaitMs": 550,
+            "ratePerSec": 10,
+            "burst": 2,
+            "rateUnit": "messages",
+        })))
+        .await?;
+        ensure!(st == StatusCode::OK, "put hot: {st} {q}");
+
+        // Send 5 updates every 150 ms (< debounceMs = 300 ms): without debounceMaxWaitMs this
+        // stream would starve until after 750+300ms; with maxWait=550ms it must fire mid-stream
+        // and charge 1 token even though coalescedCount > burst (2).
+        for i in 0..5 {
+            let (st, v) = call_json(
+                http.post(format!("{url}/queues/hot/messages"))
+                    .json(&json!({ "messages": [{ "key": "hot-key", "body": { "i": i } }] })),
+            )
+            .await?;
+            ensure!(st == StatusCode::OK, "enqueue {i}: {st} {v}");
+            tokio::time::sleep(Duration::from_millis(140)).await;
+        }
+
+        wait_until(
+            "hot queue drains without stalling",
+            Duration::from_secs(10),
+            || async {
+                let (_, qv) = call_json(http.get(format!("{url}/queues/hot"))).await?;
+                Ok(sdk.starts_count_of("HotSvc", "run") >= 1
+                    && qv["pendingDebounceKeys"] == 0
+                    && qv["backlog"] == 0)
+            },
+        )
+        .await?;
+        Ok(())
+    })
+    .await;
+
+    node.shutdown().await;
+    r
+}
+
+/// RFC 0004 Milestone A: `singletonMode: "skip"` with `maxInFlight == 0` (independent
+/// `Table::QueueKeyInFlight` cleanup), `GET .../singleton/{key}`, per-key isolation,
+/// validation guards, and Prometheus metrics.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queue_singleton_skip_independent_cleanup_and_inspection() -> Result<()> {
+    let sdk = FakeSdk::builder()
+        .service("SlowSvc", "run", vec![Step::Suspend, Step::output("done")])
+        .spawn()
+        .await?;
+    let bucket = common::bucket();
+    let cfg = single_cfg(&bucket);
+    let node = common::start_led(cfg).await?;
+    let url = node.url();
+    let http = Client::new();
+
+    let r = common::within(DEADLINE, "queue singleton skip e2e", async {
+        common::register(&url, &sdk.url).await?;
+
+        // Unscoped singletonMode -> 400 singleton_requires_scope.
+        let (st, v) = call_json(http.put(format!("{url}/queues/bad-unscoped")).json(&json!({
+            "target": { "service": "SlowSvc", "handler": "run" },
+            "singletonMode": "skip",
+        })))
+        .await?;
+        ensure!(
+            st == StatusCode::BAD_REQUEST && v["code"] == "singleton_requires_scope",
+            "expected singleton_requires_scope, got {st} {v}"
+        );
+
+        // Milestone A guard on singletonMode: "cancel".
+        let (st, v) = call_json(http.put(format!("{url}/scope/s1/queues/bad-cancel")).json(
+            &json!({
+                "target": { "service": "SlowSvc", "handler": "run" },
+                "singletonMode": "cancel",
+            }),
+        ))
+        .await?;
+        ensure!(
+            st == StatusCode::BAD_REQUEST && v["code"] == "invalid_queue_config",
+            "expected 400 invalid_queue_config for cancel, got {st} {v}"
+        );
+
+        // Create scoped singleton skip queue with maxInFlight = 0.
+        let (st, q) = call_json(http.put(format!("{url}/scope/s1/queues/single-skip")).json(
+            &json!({
+                "target": { "service": "SlowSvc", "handler": "run" },
+                "singletonMode": "skip",
+                "maxInFlight": 0,
+            }),
+        ))
+        .await?;
+        ensure!(
+            st == StatusCode::OK && q["singletonMode"] == "skip",
+            "put: {st} {q}"
+        );
+
+        // Unkeyed enqueue rejected with 400 missing_singleton_key.
+        let (st, v) = call_json(
+            http.post(format!("{url}/scope/s1/queues/single-skip/messages"))
+                .json(&json!({ "messages": [{ "body": { "n": 1 } }] })),
+        )
+        .await?;
+        ensure!(
+            st == StatusCode::BAD_REQUEST && v["code"] == "missing_singleton_key",
+            "expected missing_singleton_key, got {st} {v}"
+        );
+
+        // Enqueue k1 -> starts inv1 and holds.
+        let (st, _) = call_json(
+            http.post(format!("{url}/scope/s1/queues/single-skip/messages"))
+                .json(&json!({ "messages": [{ "key": "k1", "body": { "n": 1 } }] })),
+        )
+        .await?;
+        ensure!(st == StatusCode::OK);
+
+        wait_until(
+            "inv1 holds singleton slot for k1",
+            Duration::from_secs(10),
+            || async {
+                let (_, sg) =
+                    call_json(http.get(format!("{url}/scope/s1/queues/single-skip/singleton/k1")))
+                        .await?;
+                Ok(sg["activeInvocationId"].is_string()
+                    && sdk.starts_count_of("SlowSvc", "run") == 1)
+            },
+        )
+        .await?;
+        let (_, sg1) =
+            call_json(http.get(format!("{url}/scope/s1/queues/single-skip/singleton/k1"))).await?;
+        let inv1_id = sg1["activeInvocationId"].as_str().unwrap().to_string();
+
+        // Enqueue overlapping k1 (must be skipped!) AND distinct k2 (must run concurrently!).
+        let (st, _) = call_json(
+            http.post(format!("{url}/scope/s1/queues/single-skip/messages"))
+                .json(&json!({
+                    "messages": [
+                        { "key": "k1", "body": { "n": 2 } },
+                        { "key": "k2", "body": { "n": 1 } }
+                    ]
+                })),
+        )
+        .await?;
+        ensure!(st == StatusCode::OK);
+
+        wait_until(
+            "k1 skipped and k2 running",
+            Duration::from_secs(10),
+            || async {
+                let (_, qv) =
+                    call_json(http.get(format!("{url}/scope/s1/queues/single-skip"))).await?;
+                let (_, sg2) =
+                    call_json(http.get(format!("{url}/scope/s1/queues/single-skip/singleton/k2")))
+                        .await?;
+                Ok(qv["backlog"] == 0
+                    && sg2["activeInvocationId"].is_string()
+                    && sdk.starts_count_of("SlowSvc", "run") == 2)
+            },
+        )
+        .await?;
+
+        // Release inv1 -> completes -> singleton slot for k1 clears even with maxInFlight == 0!
+        let (st, _) = call_json(
+            http.post(format!("{url}/invocations/{inv1_id}/signal"))
+                .json(&json!({ "signal": HOLD_SIGNAL, "value": "go" })),
+        )
+        .await?;
+        ensure!(st.is_success(), "release inv1: {st}");
+
+        wait_until(
+            "k1 singleton slot cleared after completion",
+            Duration::from_secs(10),
+            || async {
+                let (_, sg) =
+                    call_json(http.get(format!("{url}/scope/s1/queues/single-skip/singleton/k1")))
+                        .await?;
+                Ok(sg["activeInvocationId"].is_null())
+            },
+        )
+        .await?;
+
+        // Enqueue k1 again -> now runs!
+        let (st, _) = call_json(
+            http.post(format!("{url}/scope/s1/queues/single-skip/messages"))
+                .json(&json!({ "messages": [{ "key": "k1", "body": { "n": 3 } }] })),
+        )
+        .await?;
+        ensure!(st == StatusCode::OK);
+
+        wait_until(
+            "k1 fires again after previous run completed",
+            Duration::from_secs(10),
+            || async {
+                let (_, sg) =
+                    call_json(http.get(format!("{url}/scope/s1/queues/single-skip/singleton/k1")))
+                        .await?;
+                let (_, invs) = call_json(http.get(format!("{url}/invocations"))).await?;
+                Ok(sg["activeInvocationId"]
+                    .as_str()
+                    .is_some_and(|id| id != inv1_id)
+                    && invs.as_array().map(Vec::len) == Some(3))
+            },
+        )
+        .await?;
+
+        // Verify Prometheus metrics include the new coalescing counters.
+        let metrics = http
+            .get(format!("{url}/metrics"))
+            .send()
+            .await?
+            .text()
+            .await?;
+        ensure!(
+            metrics.contains("cairnflow_queue_debounce_coalesced_total")
+                && metrics.contains("cairnflow_queue_singleton_skipped_total")
+                && metrics.contains("cairnflow_queue_singleton_replaced_total"),
+            "missing RFC 0004 queue metrics"
+        );
+        Ok(())
+    })
+    .await;
+
+    node.shutdown().await;
+    r
+}

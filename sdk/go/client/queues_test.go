@@ -39,8 +39,11 @@ func TestQueuesCRUDHandleScopedAndAdvance(t *testing.T) {
 				Name:            "ingest",
 				RatePerSec:      100,
 				BatchSize:       10,
-				DeadLetterQueue: "ingest-dlq",
-				OnFailure:       &QueueTarget{Service: "Alerts", Handler: "onFailed", Key: "ops"},
+				DeadLetterQueue:   "ingest-dlq",
+				OnFailure:         &QueueTarget{Service: "Alerts", Handler: "onFailed", Key: "ops"},
+				DebounceMs:        5000,
+				DebounceMaxWaitMs: 20000,
+				SingletonMode:     "skip",
 			})
 		}
 	})
@@ -53,11 +56,14 @@ func TestQueuesCRUDHandleScopedAndAdvance(t *testing.T) {
 		BatchWindow:     500 * time.Millisecond,
 		DeadLetterQueue: "ingest-dlq",
 		OnFailure:       &QueueTarget{Service: "Alerts", Handler: "onFailed", Key: "ops"},
+		Debounce:        5 * time.Second,
+		DebounceMaxWait: 20 * time.Second,
+		SingletonMode:   "skip",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if created.Name != "ingest" || created.DeadLetterQueue != "ingest-dlq" || created.OnFailure == nil || created.OnFailure.Handler != "onFailed" {
+	if created.Name != "ingest" || created.DeadLetterQueue != "ingest-dlq" || created.OnFailure == nil || created.OnFailure.Handler != "onFailed" || created.DebounceMs != 5000 || created.SingletonMode != "skip" {
 		t.Fatalf("got %+v", created)
 	}
 	var putBody map[string]any
@@ -66,6 +72,9 @@ func TestQueuesCRUDHandleScopedAndAdvance(t *testing.T) {
 	}
 	if putBody["deadLetterQueue"] != "ingest-dlq" {
 		t.Fatalf("deadLetterQueue = %v", putBody["deadLetterQueue"])
+	}
+	if putBody["debounceMs"] != float64(5000) || putBody["debounceMaxWaitMs"] != float64(20000) || putBody["singletonMode"] != "skip" {
+		t.Fatalf("coalesce fields = %v", putBody)
 	}
 	onFail, _ := putBody["onFailure"].(map[string]any)
 	if onFail["service"] != "Alerts" || onFail["handler"] != "onFailed" || onFail["key"] != "ops" {
@@ -80,7 +89,10 @@ func TestQueuesCRUDHandleScopedAndAdvance(t *testing.T) {
 	}
 
 	qh := c.Queue("ingest", InScope("s1"))
-	ack, err := qh.Enqueue(bg, []QueueMessage{{Body: map[string]int{"a": 1}}, {Body: map[string]int{"a": 2}}}, MatchSeq(0))
+	ack, err := qh.Enqueue(bg, []QueueMessage{
+		{Key: "doc-1", Body: map[string]int{"a": 1}, EventTimestampMs: 1700000000000},
+		{Body: map[string]int{"a": 2}},
+	}, MatchSeq(0))
 	if err != nil {
 		t.Fatal(err)
 	}

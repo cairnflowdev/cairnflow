@@ -85,10 +85,13 @@ fn usage() -> ! {
          \x20 queues put <name> --target S/H       create or replace a queue (unspecified options reset\n\
          \x20        [--rate N] [--burst N]        to defaults; --key K, --scope S, --rate-unit invocations|messages,\n\
          \x20        [--batch N] [--window MS]     --max-in-flight N, --max-backlog-bytes N, --limit-key L,\n\
-         \x20        [--dlq Q] [--on-failure S/H[:K]] [--paused])\n\
+         \x20        [--dlq Q] [--on-failure S/H[:K]] [--debounce-ms MS] [--debounce-max-wait-ms MS]\n\
+         \x20        [--singleton skip|cancel] [--paused])\n\
          \x20 queues enqueue <name>                enqueue JSON (--data JSON|- or --file NDJSON|-,\n\
          \x20        [--scope S] [--key K]         --header K=V, --idempotency-key ID, --match-seq N)\n\
          \x20 queues pause|resume|rm <name> [--scope S] pause, resume, or delete a queue\n\
+         \x20 queues debounce [ls|get|flush|rm] <name> [<key>] [--scope S]\n\
+         \x20                                      inspect, force-flush, or discard pending debounce keys\n\
          \x20 queues advance <name> [--scope S]    skip a missing/corrupt chunk (dry-run by\n\
          \x20        --past-chunk SEQ [--apply]    default; pass --apply to commit)\n\
          \x20 schedules [ls] [--scope S]           list server-side schedules\n\
@@ -1012,11 +1015,23 @@ fn render_queue_row(q: &Value) -> String {
             format!("  on_failure={fs}/{fh}{fk}")
         })
         .unwrap_or_default();
+    let deb_ms = n(q, "debounceMs");
+    let deb = if deb_ms > 0 {
+        let pend = n(q, "pendingDebounceKeys");
+        format!("  debounce={deb_ms}ms(pending={pend})")
+    } else {
+        String::new()
+    };
+    let singleton = q
+        .get("singletonMode")
+        .and_then(Value::as_str)
+        .map(|m| format!("  singleton={m}"))
+        .unwrap_or_default();
     let state = if q.get("deleting").and_then(Value::as_bool) == Some(true) {
         "  [deleting]"
     } else if let Some(err) = q.get("lastError").and_then(Value::as_str) {
         return format!(
-            "{name}{scope}  {svc}/{handler}{key}  rate={rate}/s batch={batch}  backlog={} ({} B)  in_flight={}{}{dlq}{on_fail}  [ERROR: {err}]",
+            "{name}{scope}  {svc}/{handler}{key}  rate={rate}/s batch={batch}  backlog={} ({} B)  in_flight={}{}{dlq}{on_fail}{deb}{singleton}  [ERROR: {err}]",
             n(q, "backlog"),
             n(q, "backlogBytes"),
             n(q, "inFlight"),
@@ -1028,12 +1043,50 @@ fn render_queue_row(q: &Value) -> String {
         ""
     };
     format!(
-        "{name}{scope}  {svc}/{handler}{key}  rate={rate}/s batch={batch}  backlog={} ({} B)  in_flight={}{}{dlq}{on_fail}{state}",
+        "{name}{scope}  {svc}/{handler}{key}  rate={rate}/s batch={batch}  backlog={} ({} B)  in_flight={}{}{dlq}{on_fail}{deb}{singleton}{state}",
         n(q, "backlog"),
         n(q, "backlogBytes"),
         n(q, "inFlight"),
         if max_if > 0 { format!("/{max_if}") } else { String::new() },
     )
+}
+
+fn render_debounce_row(e: &Value) -> String {
+    let key = s(e, "key");
+    let count = n(e, "coalescedCount");
+    let due = n(e, "dueMs");
+    let first = n(e, "firstSeenMs");
+    let bytes = n(e, "encodedBytes");
+    format!("{key}  coalesced={count}  due_ms={due}  first_seen_ms={first}  bytes={bytes}")
+}
+
+fn render_debounce_list(v: &Value) -> String {
+    let rows = v
+        .get("entries")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if rows.is_empty() {
+        return "(no pending debounce keys)".into();
+    }
+    let mut lines: Vec<String> = rows.iter().map(render_debounce_row).collect();
+    if let Some(cur) = v.get("nextCursor").and_then(Value::as_str) {
+        lines.push(format!("next_cursor={cur}"));
+    }
+    lines.join("\n")
+}
+
+fn encode_path_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
 }
 
 fn render_queues(v: &Value) -> String {
@@ -1814,6 +1867,13 @@ async fn run() -> Result<()> {
                     let on_failure = take_flag(&mut args, "--on-failure")?
                         .map(|raw| parse_on_failure_target(&raw))
                         .transpose()?;
+                    let debounce_ms =
+                        parse_u64_flag(take_flag(&mut args, "--debounce-ms")?, "--debounce-ms")?;
+                    let debounce_max_wait_ms = parse_u64_flag(
+                        take_flag(&mut args, "--debounce-max-wait-ms")?,
+                        "--debounce-max-wait-ms",
+                    )?;
+                    let singleton = take_flag(&mut args, "--singleton")?;
                     let paused = take_switch(&mut args, "--paused");
                     let name = take_single_name(&mut args)?;
 
@@ -1855,6 +1915,15 @@ async fn run() -> Result<()> {
                             cb["key"] = Value::String(k);
                         }
                         body["onFailure"] = cb;
+                    }
+                    if let Some(dms) = debounce_ms {
+                        body["debounceMs"] = dms.into();
+                    }
+                    if let Some(dmw) = debounce_max_wait_ms {
+                        body["debounceMaxWaitMs"] = dmw.into();
+                    }
+                    if let Some(sm) = singleton {
+                        body["singletonMode"] = Value::String(sm);
                     }
                     if paused {
                         body["paused"] = Value::Bool(true);
@@ -2010,6 +2079,100 @@ async fn run() -> Result<()> {
                             format!("deleted queue {name}")
                         }
                     })
+                }
+                "debounce" => {
+                    let scope = take_flag(&mut args, "--scope")?;
+                    let limit = parse_u32_flag(take_flag(&mut args, "--limit")?, "--limit")?;
+                    let cursor = take_flag(&mut args, "--cursor")?;
+                    let dsub = match args.first().map(String::as_str) {
+                        Some("ls" | "list" | "get" | "flush" | "rm" | "delete") => args.remove(0),
+                        Some(_) => "ls".to_string(),
+                        None => usage(),
+                    };
+                    if let Some(flag) = args.iter().find(|a| a.starts_with('-')) {
+                        return Err(CliError(format!("unknown flag: {flag}")));
+                    }
+                    let prefix = scope_prefix(scope.as_deref());
+                    match dsub.as_str() {
+                        "ls" | "list" => {
+                            let name = take_single_name(&mut args)?;
+                            let mut qs = Vec::new();
+                            if let Some(l) = limit {
+                                qs.push(format!("limit={l}"));
+                            }
+                            if let Some(c) = cursor {
+                                qs.push(format!("cursor={}", encode_path_segment(&c)));
+                            }
+                            let qstr = if qs.is_empty() {
+                                String::new()
+                            } else {
+                                format!("?{}", qs.join("&"))
+                            };
+                            let path = format!("{prefix}/queues/{name}/debounce{qstr}");
+                            let (st, text) = cli.get(&path).await?;
+                            emit(&cli, st, &text, render_debounce_list)
+                        }
+                        "get" => {
+                            if args.len() != 2 {
+                                usage();
+                            }
+                            let name = args.remove(0);
+                            let key = args.remove(0);
+                            let path = format!(
+                                "{prefix}/queues/{name}/debounce/{}",
+                                encode_path_segment(&key)
+                            );
+                            let (st, text) = cli.get(&path).await?;
+                            emit(&cli, st, &text, render_debounce_row)
+                        }
+                        "flush" => {
+                            if args.len() != 2 {
+                                usage();
+                            }
+                            let name = args.remove(0);
+                            let key = args.remove(0);
+                            let path = format!(
+                                "{prefix}/queues/{name}/debounce/{}/flush",
+                                encode_path_segment(&key)
+                            );
+                            let (st, text) = cli.post(&path, Vec::new()).await?;
+                            emit(&cli, st, &text, |v| {
+                                format!(
+                                    "flushed {name} key={} due_ms={}",
+                                    s(v, "key"),
+                                    n(v, "dueMs")
+                                )
+                            })
+                        }
+                        "rm" | "delete" => {
+                            if args.len() != 2 {
+                                usage();
+                            }
+                            let name = args.remove(0);
+                            let key = args.remove(0);
+                            let path = format!(
+                                "{prefix}/queues/{name}/debounce/{}",
+                                encode_path_segment(&key)
+                            );
+                            let (st, text) = cli.delete(&path).await?;
+                            if st.is_success() && text.is_empty() {
+                                if cli.json {
+                                    println!(
+                                        "{}",
+                                        serde_json::json!({ "deleted": true, "key": key })
+                                    );
+                                } else {
+                                    println!("deleted debounce key {key} from {name}");
+                                }
+                                Ok(())
+                            } else {
+                                emit(&cli, st, &text, |_| {
+                                    format!("deleted debounce key {key} from {name}")
+                                })
+                            }
+                        }
+                        _ => usage(),
+                    }
                 }
                 "advance" => {
                     let scope = take_flag(&mut args, "--scope")?;

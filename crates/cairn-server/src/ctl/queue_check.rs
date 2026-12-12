@@ -16,7 +16,7 @@
 use {
     super::{Finding, VerifyReport},
     cairn_engine::{
-        queue::{ChunkStorage, QueueChunkRow, QueueHeadRow, QueueRow},
+        queue::{ChunkStorage, DebounceRow, QueueChunkRow, QueueHeadRow, QueueRow},
         InvocationStatus,
     },
     cairn_store::{
@@ -41,18 +41,27 @@ pub const INFLIGHT_DRIFT: &str = "queue_inflight_drift";
 /// (matching `queue_sweep::DEFAULT_MIN_AGE`).
 pub const MIN_AGE_MS: u64 = 3_600_000;
 
+type QueueEpoch = (InvocationId, u64);
+type KeyHash = [u8; 16];
+
 #[derive(Default)]
 pub(super) struct Facts {
     /// `(queue_id) -> (tenant, pk, range, deleting)`
     queues: BTreeMap<InvocationId, (String, PartitionKey, u32, bool)>,
-    /// `(queue_id) -> (range, epoch, in_flight)`
-    heads: BTreeMap<InvocationId, (u32, u64, u32)>,
+    /// `(queue_id) -> (range, epoch, in_flight, active_debounce_keys)`
+    heads: BTreeMap<InvocationId, (u32, u64, u32, u64)>,
     /// `Table::QueueChunkRefs` rows: `(queue_id, epoch, chunk_gen) -> range`
     refs: BTreeMap<(InvocationId, u64, u64), u32>,
     /// Segment chunks in `Table::QueueChunks`: `(queue_id, epoch, start_seq, chunk_gen, range)`
     segment_chunks: Vec<(InvocationId, u64, u64, u64, u32)>,
     /// `Table::QueueInFlight` rows: `(queue_id, epoch) -> Vec<(inv_id, range)>`
-    in_flight: BTreeMap<(InvocationId, u64), Vec<(InvocationId, u32)>>,
+    in_flight: BTreeMap<QueueEpoch, Vec<(InvocationId, u32)>>,
+    /// `Table::QueueDebounce` rows: `(queue_id, epoch) -> BTreeMap<key_hash, (due_ms, range)>`
+    debounce: BTreeMap<QueueEpoch, BTreeMap<KeyHash, (u64, u32)>>,
+    /// `Table::QueueDebounceDue` rows: `(queue_id, epoch) -> BTreeSet<(due_ms, key_hash)>`
+    debounce_due: BTreeMap<QueueEpoch, BTreeSet<(u64, KeyHash)>>,
+    /// `Table::QueueKeyInFlight` rows: `(queue_id, epoch) -> Vec<(key_hash, inv_id, range)>`
+    key_in_flight: BTreeMap<QueueEpoch, Vec<(KeyHash, InvocationId, u32)>>,
     /// Invocation statuses seen in the same range(s) as `QueueInFlight`: `inv_id -> is_terminal`
     inv_terminal: BTreeMap<InvocationId, bool>,
     /// Unreadable rows: `(range, detail)`
@@ -103,9 +112,15 @@ pub(super) async fn collect(
                     };
                     match QueueHeadRow::decode(body) {
                         Ok(head) => {
-                            facts
-                                .heads
-                                .insert(id, (range, head.queue_epoch, head.in_flight));
+                            facts.heads.insert(
+                                id,
+                                (
+                                    range,
+                                    head.queue_epoch,
+                                    head.in_flight,
+                                    head.active_debounce_keys,
+                                ),
+                            );
                         }
                         Err(e) => facts.bad.push((
                             range,
@@ -158,6 +173,64 @@ pub(super) async fn collect(
                         .entry((id, epoch))
                         .or_default()
                         .push((inv, range));
+                    local_in_flight.push(inv);
+                }
+                Some(Table::QueueDebounce) => {
+                    let Some((id, epoch, kh)) = keys::parse_queue_debounce(k) else {
+                        facts
+                            .bad
+                            .push((range, "QueueDebounce key is unreadable".into()));
+                        return true;
+                    };
+                    match DebounceRow::decode(v) {
+                        Ok(row) => {
+                            facts
+                                .debounce
+                                .entry((id, epoch))
+                                .or_default()
+                                .insert(kh, (row.due_ms, range));
+                        }
+                        Err(e) => facts.bad.push((
+                            range,
+                            format!("queue {} QueueDebounce row is unreadable: {e}", id_hex(&id)),
+                        )),
+                    }
+                }
+                Some(Table::QueueDebounceDue) => {
+                    let Some((id, epoch, due_ms, kh)) = keys::parse_queue_debounce_due(k) else {
+                        facts
+                            .bad
+                            .push((range, "QueueDebounceDue key is unreadable".into()));
+                        return true;
+                    };
+                    facts
+                        .debounce_due
+                        .entry((id, epoch))
+                        .or_default()
+                        .insert((due_ms, kh));
+                }
+                Some(Table::QueueKeyInFlight) => {
+                    let Some((id, epoch, kh)) = keys::parse_queue_key_in_flight(k) else {
+                        facts
+                            .bad
+                            .push((range, "QueueKeyInFlight key is unreadable".into()));
+                        return true;
+                    };
+                    let Ok(inv): Result<InvocationId, _> = v.try_into() else {
+                        facts.bad.push((
+                            range,
+                            format!(
+                                "queue {} QueueKeyInFlight value is not 24 bytes",
+                                id_hex(&id)
+                            ),
+                        ));
+                        return true;
+                    };
+                    facts
+                        .key_in_flight
+                        .entry((id, epoch))
+                        .or_default()
+                        .push((kh, inv, range));
                     local_in_flight.push(inv);
                 }
                 _ => {}
@@ -314,8 +387,8 @@ fn compare(
         }
     }
 
-    // 4. QueueInFlight consistency against InvocationStatus and QueueHeadRow.in_flight.
-    for (&id, &(range, epoch, head_in_flight)) in &facts.heads {
+    // 4. QueueInFlight, QueueDebounce/QueueDebounceDue, and QueueKeyInFlight consistency.
+    for (&id, &(range, epoch, head_in_flight, head_active_debounce)) in &facts.heads {
         if facts.queues.get(&id).is_some_and(|(_, _, _, del)| *del) {
             continue;
         }
@@ -344,6 +417,77 @@ fn compare(
                 )
                 .heals("queue feeder"),
             );
+        }
+
+        // 4b. QueueDebounce <-> QueueDebounceDue 1:1 pairing and active_debounce_keys count.
+        let deb_map = facts.debounce.get(&(id, epoch));
+        let due_set = facts.debounce_due.get(&(id, epoch));
+        let deb_count = deb_map.map_or(0, BTreeMap::len) as u64;
+        if head_active_debounce != deb_count {
+            rep.findings.push(Finding::new(
+                DANGLING,
+                Some(range),
+                format!(
+                    "queue {} epoch {epoch:016x}: QueueHead.active_debounce_keys={head_active_debounce}, QueueDebounce rows={deb_count}",
+                    id_hex(&id)
+                ),
+            ));
+        }
+        if let Some(m) = deb_map {
+            for (&kh, &(due_ms, r)) in m {
+                let paired = due_set.is_some_and(|s| s.contains(&(due_ms, kh)));
+                if !paired {
+                    rep.findings.push(Finding::new(
+                        DANGLING,
+                        Some(r),
+                        format!(
+                            "queue {} epoch {epoch:016x}: QueueDebounce key missing QueueDebounceDue entry at due_ms={due_ms}",
+                            id_hex(&id)
+                        ),
+                    ));
+                }
+            }
+        }
+        if let Some(s) = due_set {
+            for &(due_ms, kh) in s {
+                let paired = deb_map
+                    .and_then(|m| m.get(&kh))
+                    .is_some_and(|&(d, _)| d == due_ms);
+                if !paired {
+                    rep.findings.push(Finding::new(
+                        DANGLING,
+                        Some(range),
+                        format!(
+                            "queue {} epoch {epoch:016x}: QueueDebounceDue at due_ms={due_ms} has no matching QueueDebounce row",
+                            id_hex(&id)
+                        ),
+                    ));
+                }
+            }
+        }
+
+        // 4c. Stale QueueKeyInFlight rows whose referenced invocation is already terminal/missing.
+        if let Some(krows) = facts.key_in_flight.get(&(id, epoch)) {
+            let mut stale_keys = 0u32;
+            for &(_, inv, _) in krows {
+                match facts.inv_terminal.get(&inv) {
+                    Some(false) => {}
+                    Some(true) | None => stale_keys = stale_keys.saturating_add(1),
+                }
+            }
+            if stale_keys > 0 {
+                rep.findings.push(
+                    Finding::new(
+                        INFLIGHT_DRIFT,
+                        Some(range),
+                        format!(
+                            "queue {} epoch {epoch:016x}: QueueKeyInFlight has {stale_keys} stale row(s)",
+                            id_hex(&id)
+                        ),
+                    )
+                    .heals("queue feeder"),
+                );
+            }
         }
     }
 }

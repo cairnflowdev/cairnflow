@@ -991,6 +991,15 @@ pub fn router(state: AppState) -> HttpRouter {
         .route("/queues/{name}/resume", post(queues::resume_queue))
         .route("/queues/{name}/messages", post(queues::enqueue_messages))
         .route("/queues/{name}/advance", post(queues::advance_queue))
+        .route("/queues/{name}/debounce", get(queues::list_debounce))
+        .route(
+            "/queues/{name}/debounce/{key}",
+            get(queues::get_debounce).delete(queues::delete_debounce),
+        )
+        .route(
+            "/queues/{name}/debounce/{key}/flush",
+            post(queues::flush_debounce),
+        )
         .route("/scope/{scope}/queues", get(queues::scoped_list_queues))
         .route(
             "/scope/{scope}/queues/{name}",
@@ -1013,6 +1022,22 @@ pub fn router(state: AppState) -> HttpRouter {
         .route(
             "/scope/{scope}/queues/{name}/advance",
             post(queues::scoped_advance_queue),
+        )
+        .route(
+            "/scope/{scope}/queues/{name}/debounce",
+            get(queues::scoped_list_debounce),
+        )
+        .route(
+            "/scope/{scope}/queues/{name}/debounce/{key}",
+            get(queues::scoped_get_debounce).delete(queues::scoped_delete_debounce),
+        )
+        .route(
+            "/scope/{scope}/queues/{name}/debounce/{key}/flush",
+            post(queues::scoped_flush_debounce),
+        )
+        .route(
+            "/scope/{scope}/queues/{name}/singleton/{key}",
+            get(queues::scoped_get_singleton),
         )
         .route("/metering", get(metering_view))
         .route("/metering/hours", get(metering_hours))

@@ -816,6 +816,16 @@ pub const CLASSES: &[(&str, &str, Class)] = &[
         Class::InRange("queue.advance"),
     ),
     (
+        "DELETE",
+        "/queues/{name}/debounce/{key}",
+        Class::InRange("queue.debounce_delete"),
+    ),
+    (
+        "POST",
+        "/queues/{name}/debounce/{key}/flush",
+        Class::InRange("queue.debounce_flush"),
+    ),
+    (
         "POST",
         "/queues/{name}/messages",
         Class::Exempt("data-plane bulk enqueue, like /send"),
@@ -844,6 +854,16 @@ pub const CLASSES: &[(&str, &str, Class)] = &[
         "POST",
         "/scope/{scope}/queues/{name}/advance",
         Class::InRange("queue.advance"),
+    ),
+    (
+        "DELETE",
+        "/scope/{scope}/queues/{name}/debounce/{key}",
+        Class::InRange("queue.debounce_delete"),
+    ),
+    (
+        "POST",
+        "/scope/{scope}/queues/{name}/debounce/{key}/flush",
+        Class::InRange("queue.debounce_flush"),
     ),
     (
         "POST",

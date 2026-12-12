@@ -1,6 +1,6 @@
 # RFC 0004: Opt-In Keyed Debounce and Singleton Coalescing for Durable Queues
 
-- **Status:** Draft
+- **Status:** Accepted
 - **Scope:** `cairn-store`, `cairn-engine`, `cairn-server`, `cairn-query`, SDKs (`typescript`, `python`, `go`), CLI (`cairn`), Console UI (`ui/`)
 - **Format impact:** None (`DATA_FORMAT = 10` remains frozen). Introduces one-way migration gate `queues/coalesce` (step 15 of `MIGRATIONS`) gating `QueueRow` v3, `QueueHeadRow` v2, and three `Region::Bulk` entity tables: `Table::QueueDebounce` (`0x26`), `Table::QueueDebounceDue` (`0x27`), and `Table::QueueKeyInFlight` (`0x28`).
 
@@ -239,3 +239,7 @@ To keep review and verification blast radius small, implementation may proceed i
 
 1. **Milestone A:** Migration gate `queues/coalesce` (step 15), `QueueRow` v3, `QueueHeadRow` v2, tables `0x26..0x28`, keyed trailing-edge debounce (`debounceMs`, `debounceMaxWaitMs`), `singletonMode: "skip"`, `sys_queue`, `cairn-ctl verify`, CLI, and SDKs.
 2. **Milestone B:** `singletonMode: "cancel"` wired through `OutboxEntry::Cancel` + VO `EXCLUSIVE` and mid-turn cancellation integration tests.
+
+## 8. Deviations from the accepted version
+
+- **Milestone A temporary guard on `singletonMode: "cancel"`:** While Milestone B (`OutboxEntry::Cancel` replacement path) is pending, `PUT [/scope/{scope}]/queues/{name}` rejects `singletonMode: "cancel"` with `400 invalid_queue_config` (`"singletonMode 'cancel' is not yet enabled; use 'skip'"`), even though `SingletonMode::Cancel = 2` is reserved in the `QueueRow` v3 codec. Milestone B will remove this guard when implementing the replacement path.

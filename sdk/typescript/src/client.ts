@@ -623,6 +623,12 @@ export interface QueueDefinition {
   readonly deadLetterQueue?: string;
   /** Opt-in failure callback handler invoked durably on terminal failure. */
   readonly onFailure?: QueueTarget;
+  /** Opt-in keyed trailing-edge debounce window in ms (`0` = off, `100..=86_400_000`). */
+  readonly debounceMs?: number;
+  /** Optional anti-starvation ceiling in ms (`0` = auto `min(debounceMs * 4, 86_400_000)`). */
+  readonly debounceMaxWaitMs?: number;
+  /** Opt-in keyed singleton execution policy (scoped queues only): `"skip"` or `"cancel"`. */
+  readonly singletonMode?: "skip" | "cancel";
 }
 
 /** A durable ingestion queue as returned by the server. */
@@ -650,6 +656,10 @@ export interface QueueView {
   readonly lastError?: string;
   readonly deadLetterQueue?: string;
   readonly onFailure?: QueueTarget;
+  readonly debounceMs?: number;
+  readonly debounceMaxWaitMs?: number;
+  readonly singletonMode?: "skip" | "cancel";
+  readonly pendingDebounceKeys?: number;
   readonly createdAt: number;
   readonly updatedAt: number;
   readonly created?: boolean;
@@ -670,6 +680,8 @@ export interface QueueMessage {
   readonly headers?: Readonly<Record<string, string>>;
   readonly body?: unknown;
   readonly bodyBase64?: string;
+  /** Optional producer event timestamp (Unix ms) for monotonic out-of-order debounce protection. */
+  readonly eventTimestampMs?: number;
 }
 
 /** Options for `enqueue()`. */

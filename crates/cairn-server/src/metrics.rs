@@ -3067,6 +3067,9 @@ pub mod queues {
     static DLQ_ROUTED: AtomicU64 = AtomicU64::new(0);
     static DLQ_DROPPED: AtomicU64 = AtomicU64::new(0);
     static DLQ_RETRIED: AtomicU64 = AtomicU64::new(0);
+    static DEBOUNCE_COALESCED: AtomicU64 = AtomicU64::new(0);
+    static SINGLETON_SKIPPED: AtomicU64 = AtomicU64::new(0);
+    static SINGLETON_REPLACED: AtomicU64 = AtomicU64::new(0);
 
     pub fn dlq_routed() {
         DLQ_ROUTED.fetch_add(1, Ordering::Relaxed);
@@ -3078,6 +3081,20 @@ pub mod queues {
 
     pub fn dlq_retried() {
         DLQ_RETRIED.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn debounce_coalesced(n: u64) {
+        if n > 0 {
+            DEBOUNCE_COALESCED.fetch_add(n, Ordering::Relaxed);
+        }
+    }
+
+    pub fn singleton_skipped() {
+        SINGLETON_SKIPPED.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn singleton_replaced() {
+        SINGLETON_REPLACED.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn enqueued(messages: u64, raw_bytes: u64) {
@@ -3179,6 +3196,24 @@ pub mod queues {
             out,
             "{dlq_name}{{outcome=\"retried\"}} {}",
             DLQ_RETRIED.load(Ordering::Relaxed)
+        );
+        super::counter(
+            out,
+            "cairnflow_queue_debounce_coalesced_total",
+            "Durable queue messages coalesced into existing debounce keys",
+            DEBOUNCE_COALESCED.load(Ordering::Relaxed),
+        );
+        super::counter(
+            out,
+            "cairnflow_queue_singleton_skipped_total",
+            "Durable queue fires skipped because a singleton invocation was already live",
+            SINGLETON_SKIPPED.load(Ordering::Relaxed),
+        );
+        super::counter(
+            out,
+            "cairnflow_queue_singleton_replaced_total",
+            "Durable queue singleton invocations replaced by a newer fire",
+            SINGLETON_REPLACED.load(Ordering::Relaxed),
         );
     }
 }

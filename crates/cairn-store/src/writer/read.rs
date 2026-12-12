@@ -1476,6 +1476,126 @@ impl<S: RangeStore> PartitionWriter<S> {
         Ok(out)
     }
 
+    /// Point-GET of [`Table::QueueDebounce`] for `(id, epoch, key_hash)`.
+    pub async fn queue_debounce_get(
+        &self,
+        id: &InvocationId,
+        epoch: u64,
+        key_hash: &[u8; 16],
+    ) -> Result<Option<bytes::Bytes>> {
+        self.get(&keyspace::queue_debounce(id, epoch, key_hash))
+            .await
+    }
+
+    /// Bounded prefix scan of [`Table::QueueDebounce`] for `(id, epoch)` starting after
+    /// optional `after_key_hash`, returning at most `limit` pairs `(key_hash, raw_value)`.
+    pub async fn queue_debounce_under(
+        &self,
+        id: &InvocationId,
+        epoch: u64,
+        after_key_hash: Option<&[u8; 16]>,
+        limit: usize,
+    ) -> Result<Vec<([u8; 16], bytes::Bytes)>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let prefix = keyspace::queue_debounce_prefix(id, epoch);
+        let lo = match after_key_hash {
+            Some(h) => {
+                let mut k = keyspace::queue_debounce(id, epoch, h);
+                k.push(0);
+                k
+            }
+            None => prefix.clone(),
+        };
+        let hi = crate::query_index::prefix_end(&prefix);
+        if lo >= hi {
+            return Ok(Vec::new());
+        }
+        let mut s = self.scan_range(lo, hi, true).await?;
+        let mut out = Vec::new();
+        while out.len() < limit {
+            let Some(kv) = s.next().await? else {
+                break;
+            };
+            if let Some((_, _, hash)) = keyspace::parse_queue_debounce(&kv.key) {
+                out.push((hash, kv.value));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Bounded due-order scan of [`Table::QueueDebounceDue`] for `(id, epoch)`, returning at
+    /// most `limit` pairs `(due_ms, key_hash)` ordered by `due_ms` ascending.
+    pub async fn queue_debounce_due_under(
+        &self,
+        id: &InvocationId,
+        epoch: u64,
+        limit: usize,
+    ) -> Result<Vec<(u64, [u8; 16])>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let prefix = keyspace::queue_debounce_due_prefix(id, epoch);
+        let mut s = self.scan_prefix(&prefix, true).await?;
+        let mut out = Vec::new();
+        while out.len() < limit {
+            let Some(kv) = s.next().await? else {
+                break;
+            };
+            if let Some((_, _, due_ms, hash)) = keyspace::parse_queue_debounce_due(&kv.key) {
+                out.push((due_ms, hash));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Point-GET of [`Table::QueueKeyInFlight`] for `(id, epoch, key_hash)`.
+    pub async fn queue_key_in_flight_get(
+        &self,
+        id: &InvocationId,
+        epoch: u64,
+        key_hash: &[u8; 16],
+    ) -> Result<Option<InvocationId>> {
+        let Some(raw) = self
+            .get(&keyspace::queue_key_in_flight(id, epoch, key_hash))
+            .await?
+        else {
+            return Ok(None);
+        };
+        let Ok(arr) = <[u8; keyspace::ID_LEN]>::try_from(raw.as_ref()) else {
+            return Ok(None);
+        };
+        Ok(Some(arr))
+    }
+
+    /// Bounded prefix scan of [`Table::QueueKeyInFlight`] for `(id, epoch)`, returning at
+    /// most `limit` pairs `(key_hash, inv_id)`.
+    pub async fn queue_key_in_flight_under(
+        &self,
+        id: &InvocationId,
+        epoch: u64,
+        limit: usize,
+    ) -> Result<Vec<([u8; 16], InvocationId)>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let prefix = keyspace::queue_key_in_flight_prefix(id, epoch);
+        let mut s = self.scan_prefix(&prefix, true).await?;
+        let mut out = Vec::new();
+        while out.len() < limit {
+            let Some(kv) = s.next().await? else {
+                break;
+            };
+            if let Some((_, _, hash)) = keyspace::parse_queue_key_in_flight(&kv.key) {
+                if let Ok(inv) = <[u8; keyspace::ID_LEN]>::try_from(kv.value.as_ref()) {
+                    out.push((hash, inv));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Cleanup schedules that are due, in due order.
     ///
     /// There is a `limit` because each cleanup is a series of deletes (the whole journal);

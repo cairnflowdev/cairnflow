@@ -188,13 +188,15 @@ pub(super) fn input_entry(
         }
         for (k, v) in q.user_headers {
             // Defense-in-depth: external user headers never use `cairnflow-*` (rejected at
-            // ingress), while internal queue DLQ / failure-routing headers carried from the
-            // feeder (Path A & Path B) are passed through explicitly.
+            // ingress), while internal queue DLQ / failure-routing and coalescing headers
+            // carried from the feeder (Path A & Path B) are passed through explicitly.
             let is_reserved = k.len() >= 10 && k[..10].eq_ignore_ascii_case("cairnflow-");
-            let is_trusted_dlq = k == crate::queue::HDR_QUEUE_DLQ
+            let is_trusted_queue_hdr = k == crate::queue::HDR_QUEUE_DLQ
                 || k == crate::queue::HDR_QUEUE_ON_FAILURE
-                || k == crate::queue::HDR_DLQ_ORIGIN;
-            if is_reserved && !is_trusted_dlq {
+                || k == crate::queue::HDR_DLQ_ORIGIN
+                || k == crate::queue::HDR_QUEUE_COALESCED
+                || k == crate::queue::HDR_QUEUE_KEY_HASH;
+            if is_reserved && !is_trusted_queue_hdr {
                 continue;
             }
             headers.push(hdr(k, v));
@@ -275,6 +277,14 @@ pub(super) fn queue_origin_of(entry: &JournalEntry) -> Option<(InvocationId, u64
         .into_iter()
         .find(|h| h.key == crate::queue::HDR_QUEUE_ORIGIN)
         .and_then(|h| crate::queue::parse_origin_header(&h.value))
+}
+
+/// The coalescing key hash recorded in entry 0 for singleton slot cleanup (`Table::QueueKeyInFlight`).
+pub(super) fn queue_key_hash_of(entry: &JournalEntry) -> Option<[u8; 16]> {
+    input_headers(entry)?
+        .into_iter()
+        .find(|h| h.key == crate::queue::HDR_QUEUE_KEY_HASH)
+        .and_then(|h| crate::queue::parse_key_hash(&h.value))
 }
 
 /// Failure-routing metadata parsed from entry 0 of a queue-spawned invocation (RFC 0003).

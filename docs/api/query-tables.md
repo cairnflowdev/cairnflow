@@ -563,6 +563,10 @@ Durable ingestion queues of the tenant (`GET /queues`, ranges this node leads).
 | `dead_letter_queue` | text | opt-in physical dead-letter queue name |
 | `on_failure_service` | text | opt-in failure callback service |
 | `on_failure_handler` | text | opt-in failure callback handler |
+| `debounce_ms` | int | trailing-edge debounce window in ms (0 = off) |
+| `debounce_max_wait_ms` | int | maximum debounce wait ceiling in ms (0 = auto) |
+| `singleton_mode` | text | per-key singleton execution policy (skip, cancel, or NULL) |
+| `pending_debounce_keys` | int | currently pending coalesced debounce keys |
 | `created_at` | int | time created, ms |
 | `updated_at` | int | time modified, ms |
 
@@ -860,6 +864,9 @@ Data-plane audit log of the tenant (`GET /audit`, last 24 hours): every action b
 | `QueueChunkRefs` | — internal O(1) chunk holder truth for DeleteProof |
 | `QueueInFlight` | — internal per-queue in-flight invocation set |
 | `QueueIdempExpiry` | — internal expiry-ordered enqueue idempotency scrub index |
+| `QueueDebounce` | — pending keyed debounce entries; inspected via sys_queue.pending_debounce_keys and GET /queues/{name}/debounce |
+| `QueueDebounceDue` | — internal deadline-ordered debounce schedule index |
+| `QueueKeyInFlight` | — internal per-key singleton invocation pointers; inspected via GET /scope/{scope}/queues/{name}/singleton/{key} |
 
 ## Feature coverage matrix
 

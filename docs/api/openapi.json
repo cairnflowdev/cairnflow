@@ -4192,6 +4192,116 @@
         }
       }
     },
+    "/queues/{name}/debounce": {
+      "get": {
+        "summary": "List pending keyed debounce entries (bounded keyset pagination)",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/queueName"
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 500
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/queues/{name}/debounce/{key}": {
+      "get": {
+        "summary": "Get one pending keyed debounce entry",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/queueName"
+          },
+          {
+            "name": "key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "delete": {
+        "summary": "Discard a pending keyed debounce entry (Operate/admin)",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/queueName"
+          },
+          {
+            "name": "key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/queues/{name}/debounce/{key}/flush": {
+      "post": {
+        "summary": "Force-fire a pending keyed debounce entry immediately (Operate/admin)",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/queueName"
+          },
+          {
+            "name": "key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Accepted"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
     "/scope/{scope}/queues": {
       "get": {
         "summary": "List durable ingestion queues of the tenant across the cluster (fan-out). ?tenant= for cluster-admin only",
@@ -4452,6 +4562,157 @@
                 }
               }
             }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/scope/{scope}/queues/{name}/debounce": {
+      "get": {
+        "summary": "List pending keyed debounce entries of a scoped queue",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/scope"
+          },
+          {
+            "$ref": "#/components/parameters/queueName"
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 500
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/scope/{scope}/queues/{name}/debounce/{key}": {
+      "get": {
+        "summary": "Get one pending keyed debounce entry of a scoped queue",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/scope"
+          },
+          {
+            "$ref": "#/components/parameters/queueName"
+          },
+          {
+            "name": "key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "delete": {
+        "summary": "Discard a pending keyed debounce entry of a scoped queue (Operate/admin)",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/scope"
+          },
+          {
+            "$ref": "#/components/parameters/queueName"
+          },
+          {
+            "name": "key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/scope/{scope}/queues/{name}/debounce/{key}/flush": {
+      "post": {
+        "summary": "Force-fire a pending keyed debounce entry of a scoped queue immediately (Operate/admin)",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/scope"
+          },
+          {
+            "$ref": "#/components/parameters/queueName"
+          },
+          {
+            "name": "key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Accepted"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/scope/{scope}/queues/{name}/singleton/{key}": {
+      "get": {
+        "summary": "Inspect the active live singleton invocation for a key in a scoped queue",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/scope"
+          },
+          {
+            "$ref": "#/components/parameters/queueName"
+          },
+          {
+            "name": "key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
           },
           "default": {
             "$ref": "#/components/responses/Error"
@@ -9273,6 +9534,24 @@
           },
           "onFailure": {
             "$ref": "#/components/schemas/QueueTarget"
+          },
+          "debounceMs": {
+            "description": "Opt-in keyed trailing-edge debounce window in ms (0 = off, 100..=86400000).",
+            "type": "integer",
+            "minimum": 0
+          },
+          "debounceMaxWaitMs": {
+            "description": "Optional anti-starvation ceiling in ms (0 = auto min(debounceMs * 4, 86400000)).",
+            "type": "integer",
+            "minimum": 0
+          },
+          "singletonMode": {
+            "description": "Opt-in keyed singleton execution policy (scoped queues only).",
+            "type": "string",
+            "enum": [
+              "skip",
+              "cancel"
+            ]
           }
         }
       },
@@ -9362,6 +9641,25 @@
           },
           "onFailure": {
             "$ref": "#/components/schemas/QueueTarget"
+          },
+          "debounceMs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "debounceMaxWaitMs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "singletonMode": {
+            "type": "string",
+            "enum": [
+              "skip",
+              "cancel"
+            ]
+          },
+          "pendingDebounceKeys": {
+            "type": "integer",
+            "minimum": 0
           },
           "tailSeq": {
             "type": "integer",
@@ -9474,6 +9772,11 @@
           "body": {},
           "bodyBase64": {
             "type": "string"
+          },
+          "eventTimestampMs": {
+            "description": "Optional producer event timestamp (Unix ms) for monotonic out-of-order debounce protection.",
+            "type": "integer",
+            "minimum": 0
           }
         }
       },

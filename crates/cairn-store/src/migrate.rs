@@ -258,6 +258,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: QUEUES_DLQ_NAME,
         run: Run::Gate,
     },
+    Migration {
+        to: QUEUES_COALESCE,
+        name: QUEUES_COALESCE_NAME,
+        run: Run::Gate,
+    },
 ];
 
 /// The gate step of quiet renewal: `knows ≥` this number ⇔ the binary knows `mode=solo`
@@ -442,6 +447,19 @@ pub const QUEUES_DLQ: u32 = 14;
 /// The name of step [`QUEUES_DLQ`] in the registry.
 pub const QUEUES_DLQ_NAME: &str = "queues/dlq";
 
+/// The gate step of opt-in keyed debounce and singleton coalescing for durable queues (RFC 0004):
+/// `knows ≥` this number ⇔ the binary reads `QueueRow` v3 (`debounce_ms`, `debounce_max_wait_ms`,
+/// `singleton_mode`), `QueueHeadRow` v2 (`chunk_backlog`, `active_debounce_keys`), and tables
+/// `Table::QueueDebounce` (`0x26`), `Table::QueueDebounceDue` (`0x27`), and
+/// `Table::QueueKeyInFlight` (`0x28`), and understands the `queues_coalesce=` line of
+/// `cluster-version`.
+///
+/// The gate is on ⇔ [`ClusterVersion::queues_coalesce_on`].
+pub const QUEUES_COALESCE: u32 = 15;
+
+/// The name of step [`QUEUES_COALESCE`] in the registry.
+pub const QUEUES_COALESCE_NAME: &str = "queues/coalesce";
+
 /// Step 1: the rule book to `/2` — see [`crate::RuleStore::rewrite_as_v2`].
 /// Idempotent: no rule book, or already at `/2`, writes nothing.
 fn rules_v2(_: u32, ctx: ClusterCtx) -> BoxFuture<'static, Result<()>> {
@@ -594,6 +612,9 @@ pub struct ClusterVersion {
     pub queues: bool,
     /// The `queues_dlq=on` line (step [`QUEUES_DLQ`]). Read it through [`Self::queues_dlq_on`].
     pub queues_dlq: bool,
+    /// The `queues_coalesce=on` line (step [`QUEUES_COALESCE`]). Read it through
+    /// [`Self::queues_coalesce_on`].
+    pub queues_coalesce: bool,
     /// Unknown lines (added by a newer binary) — written back verbatim, like
     /// `cluster.conf`.
     pub extra: Vec<String>,
@@ -640,6 +661,9 @@ impl ClusterVersion {
         }
         if self.queues_dlq {
             out.push_str("queues_dlq=on\n");
+        }
+        if self.queues_coalesce {
+            out.push_str("queues_coalesce=on\n");
         }
         for l in &self.extra {
             out.push_str(l);
@@ -759,6 +783,13 @@ impl ClusterVersion {
                         _ => return Err(bad(format!("bad queues_dlq: {v:?}"))),
                     }
                 }
+                Some(("queues_coalesce", v)) => {
+                    out.queues_coalesce = match v {
+                        "on" => true,
+                        "off" => false,
+                        _ => return Err(bad(format!("bad queues_coalesce: {v:?}"))),
+                    }
+                }
                 _ => out.extra.push(line.to_string()),
             }
         }
@@ -849,6 +880,13 @@ impl ClusterVersion {
     /// decode `QueueRow` v2 or `OutboxEntry::QueueDlq` (v10).
     pub fn queues_dlq_on(&self) -> bool {
         self.queues_dlq && self.min_binary >= QUEUES_DLQ
+    }
+
+    /// The `queues/coalesce` gate is on: the `queues_coalesce=on` line **and** `min_binary`
+    /// already blocks every binary that does not know step [`QUEUES_COALESCE`] — such a binary
+    /// cannot decode `QueueRow` v3, `QueueHeadRow` v2, or tables `0x26..0x28`.
+    pub fn queues_coalesce_on(&self) -> bool {
+        self.queues_coalesce && self.min_binary >= QUEUES_COALESCE
     }
 }
 
@@ -1221,6 +1259,10 @@ pub async fn run_cluster_with(
                 locked.queues_dlq = true;
                 locked.min_binary = locked.min_binary.max(QUEUES_DLQ);
             }
+            if knows_gate(migrations, QUEUES_COALESCE, QUEUES_COALESCE_NAME) {
+                locked.queues_coalesce = true;
+                locked.min_binary = locked.min_binary.max(QUEUES_COALESCE);
+            }
         }
         if write_cluster_version(store, prefix, &locked, tag)
             .await?
@@ -1559,6 +1601,7 @@ mod tests {
             values: true,
             queues: true,
             queues_dlq: true,
+            queues_coalesce: true,
             extra: vec!["future=1".into()],
         };
         let text = String::from_utf8(cv.encode()).unwrap();
@@ -1571,6 +1614,7 @@ mod tests {
         assert!(text.contains("values=on\n"), "{text}");
         assert!(text.contains("queues=on\n"), "{text}");
         assert!(text.contains("queues_dlq=on\n"), "{text}");
+        assert!(text.contains("queues_coalesce=on\n"), "{text}");
         assert!(text.contains("upgrading=3->5@host/1/42\n"), "{text}");
         assert!(text.contains("call_prefix=on\n"), "{text}");
         assert!(text.contains("call_placement=on\n"), "{text}");

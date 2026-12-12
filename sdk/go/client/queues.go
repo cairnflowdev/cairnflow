@@ -38,21 +38,31 @@ type QueueDefinition struct {
 	// OnFailure is an optional failure callback target invoked durably when a spawned
 	// invocation fails terminally.
 	OnFailure *QueueTarget
+	// Debounce is an optional keyed trailing-edge debounce window (0 = off).
+	Debounce time.Duration
+	// DebounceMaxWait is an optional anti-starvation ceiling for debounced keys (0 = auto).
+	DebounceMaxWait time.Duration
+	// SingletonMode is an optional per-key singleton execution policy (scoped queues only):
+	// "skip" or "cancel".
+	SingletonMode string
 }
 
 type queueSpec struct {
-	Target          QueueTarget  `json:"target"`
-	LimitKey        string       `json:"limitKey,omitempty"`
-	RatePerSec      uint32       `json:"ratePerSec,omitempty"`
-	Burst           uint32       `json:"burst,omitempty"`
-	RateUnit        string       `json:"rateUnit,omitempty"`
-	BatchSize       uint32       `json:"batchSize,omitempty"`
-	BatchWindowMs   int64        `json:"batchWindowMs,omitempty"`
-	MaxInFlight     uint32       `json:"maxInFlight,omitempty"`
-	MaxBacklogBytes uint64       `json:"maxBacklogBytes,omitempty"`
-	Paused          bool         `json:"paused,omitempty"`
-	DeadLetterQueue string       `json:"deadLetterQueue,omitempty"`
-	OnFailure       *QueueTarget `json:"onFailure,omitempty"`
+	Target            QueueTarget  `json:"target"`
+	LimitKey          string       `json:"limitKey,omitempty"`
+	RatePerSec        uint32       `json:"ratePerSec,omitempty"`
+	Burst             uint32       `json:"burst,omitempty"`
+	RateUnit          string       `json:"rateUnit,omitempty"`
+	BatchSize         uint32       `json:"batchSize,omitempty"`
+	BatchWindowMs     int64        `json:"batchWindowMs,omitempty"`
+	MaxInFlight       uint32       `json:"maxInFlight,omitempty"`
+	MaxBacklogBytes   uint64       `json:"maxBacklogBytes,omitempty"`
+	Paused            bool         `json:"paused,omitempty"`
+	DeadLetterQueue   string       `json:"deadLetterQueue,omitempty"`
+	OnFailure         *QueueTarget `json:"onFailure,omitempty"`
+	DebounceMs        int64        `json:"debounceMs,omitempty"`
+	DebounceMaxWaitMs int64        `json:"debounceMaxWaitMs,omitempty"`
+	SingletonMode     string       `json:"singletonMode,omitempty"`
 }
 
 // Queue is a durable ingestion queue as returned by the server.
@@ -78,9 +88,13 @@ type Queue struct {
 	BacklogBytes    uint64       `json:"backlogBytes"`
 	ChunkCount      uint64       `json:"chunkCount"`
 	LastError       string       `json:"lastError,omitempty"`
-	DeadLetterQueue string       `json:"deadLetterQueue,omitempty"`
-	OnFailure       *QueueTarget `json:"onFailure,omitempty"`
-	CreatedAt       int64        `json:"createdAt"`
+	DeadLetterQueue     string       `json:"deadLetterQueue,omitempty"`
+	OnFailure           *QueueTarget `json:"onFailure,omitempty"`
+	DebounceMs          uint64       `json:"debounceMs,omitempty"`
+	DebounceMaxWaitMs   uint64       `json:"debounceMaxWaitMs,omitempty"`
+	SingletonMode       string       `json:"singletonMode,omitempty"`
+	PendingDebounceKeys uint64       `json:"pendingDebounceKeys,omitempty"`
+	CreatedAt           int64        `json:"createdAt"`
 	UpdatedAt       int64        `json:"updatedAt"`
 	Created         bool         `json:"created,omitempty"`
 	Changed         bool         `json:"changed,omitempty"`
@@ -97,10 +111,11 @@ type QueueList struct {
 
 // QueueMessage is one item in POST [/scope/{scope}]/queues/{name}/messages.
 type QueueMessage struct {
-	Key        string            `json:"key,omitempty"`
-	Headers    map[string]string `json:"headers,omitempty"`
-	Body       any               `json:"body,omitempty"`
-	BodyBase64 string            `json:"bodyBase64,omitempty"`
+	Key              string            `json:"key,omitempty"`
+	Headers          map[string]string `json:"headers,omitempty"`
+	Body             any               `json:"body,omitempty"`
+	BodyBase64       string            `json:"bodyBase64,omitempty"`
+	EventTimestampMs uint64            `json:"eventTimestampMs,omitempty"`
 }
 
 // EnqueueOption configures Queues.Enqueue or QueueHandle.Enqueue.
@@ -182,8 +197,11 @@ func (q Queues) Put(ctx context.Context, name string, def QueueDefinition, opts 
 		MaxInFlight:     def.MaxInFlight,
 		MaxBacklogBytes: def.MaxBacklogBytes,
 		Paused:          def.Paused,
-		DeadLetterQueue: def.DeadLetterQueue,
-		OnFailure:       def.OnFailure,
+		DeadLetterQueue:   def.DeadLetterQueue,
+		OnFailure:         def.OnFailure,
+		DebounceMs:        roundMs(def.Debounce),
+		DebounceMaxWaitMs: roundMs(def.DebounceMaxWait),
+		SingletonMode:     def.SingletonMode,
 	}
 	var v Queue
 	if err := q.c.doJSON(ctx, http.MethodPut, queueOne(name, targetConfigOf(opts).scope), spec, &v); err != nil {

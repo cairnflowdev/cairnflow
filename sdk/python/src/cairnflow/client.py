@@ -390,6 +390,10 @@ class QueueView(TypedDict):
     lastError: NotRequired[str]
     deadLetterQueue: NotRequired[str]
     onFailure: NotRequired[QueueTargetView]
+    debounceMs: NotRequired[int]
+    debounceMaxWaitMs: NotRequired[int]
+    singletonMode: NotRequired[Literal["skip", "cancel"]]
+    pendingDebounceKeys: NotRequired[int]
     createdAt: int
     updatedAt: int
     created: NotRequired[bool]
@@ -409,6 +413,7 @@ class QueueMessage(TypedDict, total=False):
     headers: Mapping[str, str]
     body: Any
     bodyBase64: str
+    eventTimestampMs: int
 
 
 class EnqueueAck(TypedDict):
@@ -962,6 +967,9 @@ class QueuesClient:
         paused: bool | None = None,
         dead_letter_queue: str | None = None,
         on_failure: QueueTarget | Mapping[str, str] | None = None,
+        debounce_ms: int | None = None,
+        debounce_max_wait_ms: int | None = None,
+        singleton_mode: Literal["skip", "cancel"] | None = None,
         scope: str | None = None,
     ) -> QueueView:
         """Creates or updates a durable ingestion queue (idempotent).
@@ -1004,6 +1012,12 @@ class QueuesClient:
             else:
                 cb = dict(on_failure)
             spec["onFailure"] = cb
+        if debounce_ms is not None:
+            spec["debounceMs"] = debounce_ms
+        if debounce_max_wait_ms is not None:
+            spec["debounceMaxWaitMs"] = debounce_max_wait_ms
+        if singleton_mode is not None:
+            spec["singletonMode"] = singleton_mode
         v: QueueView = _json((await self._core.send(self._one(name, scope), "PUT", spec)).res)
         return v
 
