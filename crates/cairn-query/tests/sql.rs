@@ -4161,7 +4161,6 @@ async fn worker_ctx_reads_like_the_coordinator() -> Result<()> {
 /// When that returns 0 rows but the object actually lives under a non-empty scope
 /// (visible in `ObjectKeys`), the query returns a warning naming that scope.
 #[tokio::test]
-#[ignore = "red until scoped-object SQL warning"]
 async fn sys_state_warns_when_scope_omitted_but_scoped_object_exists() -> Result<()> {
     let mut fx = fixture(1, mixed).await?;
     let tenant = TenantId::new("acme").unwrap();
