@@ -90,7 +90,7 @@ from .errors import (
 from .serve import serve, start
 from .service import HandlerOptions, RetryPolicy, Service, VirtualObject, Workflow
 
-__version__ = "0.1.0b0"
+__version__ = "0.1.0b1"
 
 __all__ = [
     "AlreadyInvoked",
