@@ -255,11 +255,14 @@ export async function main(): Promise<void> {
 
 /** Only the \`./client\` subpath, no \`@types/node\`: compiles for browsers. */
 const BROWSER_TS = `
-import { connect, readStream } from "@cairnflow/sdk/client";
+import { cairnChatTransport, connect, readStream, STALE_HISTORY, STALE_HISTORY_CODE } from "@cairnflow/sdk/client";
 export async function main(): Promise<void> {
-  const c = connect({ url: "https://cairn.example.com", apiKey: "cf_x" });
+  const c = connect({ urls: ["https://cairn-a.example.com", "https://cairn-b.example.com"], apiKey: "cf_x" });
   const h = await c.service("Any").send.go!(1);
-  for await (const e of readStream("https://cairn.example.com", h.id, "ui")) void e;
+  for await (const e of readStream("https://cairn.example.com", h.id, "ui", { followLeader: false })) void e;
+  const chat = cairnChatTransport({ baseUrl: "/api/chat-proxy", service: "Chat" });
+  await chat.cancel("chat-1");
+  void [STALE_HISTORY, STALE_HISTORY_CODE];
 }
 `;
 

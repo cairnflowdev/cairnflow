@@ -804,7 +804,7 @@ for (const tag of ["Bidi", "Rr"]) {
     }
   });
 
-  test(`${tag}: stop() stops a chat turn — no tool runs, the model is not called a second time; BIDI interrupts the model call`, async () => {
+  test(`${tag}: transport.cancel() stops a chat turn — no tool runs, the model is not called a second time; BIDI interrupts the model call`, async () => {
     const a = await adapter();
     Object.assign(slow, { calls: 0, aborted: 0, tool: 0 });
     const chatId = `stop-${tag}`;
@@ -819,12 +819,13 @@ for (const tag of ["Bidi", "Rr"]) {
     await new Promise((r) => setTimeout(r, 300));
     const t0 = Date.now();
     await chat.stop();
+    await transport.cancel(chatId);
     await sent.catch(() => {});
     const st = await settled(id);
     const took = Date.now() - t0;
     assert.notEqual(st.status, "paused", JSON.stringify(st));
-    assert.equal(slow.tool, 0, "the tool ran after stop()");
-    assert.equal(slow.calls, 1, "the model was called again after stop()");
+    assert.equal(slow.tool, 0, "the tool ran after cancel()");
+    assert.equal(slow.calls, 1, "the model was called again after cancel()");
     // streamText swallows the step's abort error (like every tool/model error): the turn
     // ends normally, and the history keeps the part already generated.
     assert.equal(st.status, "completed", JSON.stringify(st));
@@ -833,8 +834,29 @@ for (const tag of ["Bidi", "Rr"]) {
     assert.match(textOf(saved[1]!), /^chunk 1 /);
     if (tag === "Bidi") {
       assert.equal(slow.aborted, 1, "the model call did not see abortSignal");
-      assert.ok(took < 1200, `stop() took ${took} ms — the model ran to the end`);
+      assert.ok(took < 1200, `cancel() took ${took} ms — the model ran to the end`);
       assert.ok(!textOf(saved[1]!).includes("chunk 12"), "the history has the full answer");
     }
+  });
+
+  test(`${tag}: chat.stop() alone (e.g. React unmount) detaches the SSE stream without cancelling the durable run`, async () => {
+    const a = await adapter();
+    Object.assign(slow, { calls: 0, aborted: 0, tool: 0 });
+    const chatId = `unmount-${tag}`;
+    const transport = a.cairnChatTransport({ baseUrl: url, service: `Slow${tag}` });
+    const chat = new TestChat(chatId, transport);
+    const sent = chat.sendMessage({ text: "Tell a long story" });
+    await waitFor("the model starts generating", () => (slow.calls > 0 ? true : undefined));
+    const id = await waitFor("id invocation", () => {
+      const m = chat.lastMessage;
+      return m?.role === "assistant" ? ((m.metadata as any)?.cairnInvocationId ?? m.id) : undefined;
+    });
+    await new Promise((r) => setTimeout(r, 200));
+    await chat.stop();
+    await sent.catch(() => {});
+    const st = await settled(id);
+    assert.equal(st.status, "completed", JSON.stringify(st));
+    assert.equal(slow.aborted, 0, "unmount must not abort the model call");
+    assert.equal(slow.tool, 1, "the durable run must finish its tool step in the background");
   });
 }

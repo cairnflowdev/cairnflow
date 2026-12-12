@@ -1180,3 +1180,14 @@ export function connect(opts: ConnectOptions): Client {
     },
   };
 }
+
+export {
+  type Approval,
+  cairnChatTransport,
+  type CairnChatTransportOptions,
+  type ChatRequest,
+  STALE_HISTORY,
+  STALE_HISTORY_CODE,
+  type StreamPart,
+} from "./chat-transport.ts";
+export type { TransportSeed } from "./transport.ts";

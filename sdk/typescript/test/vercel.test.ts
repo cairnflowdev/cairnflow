@@ -54,7 +54,7 @@ interface Vercel {
   cairnMiddleware(ctx: unknown, opts?: { stream?: string }): Middleware;
   cairnTools<T extends Record<string, { execute?: (...a: never[]) => unknown }>>(ctx: unknown, tools: T): T;
   uiChunks(p: Part): Part[];
-  cairnChatTransport(o: { baseUrl: string; service: string; handler: string }): Transport;
+  cairnChatTransport(o: { baseUrl: string; service: string; handler: string; cancelOnAbort?: boolean }): Transport;
 }
 async function vercel(): Promise<Vercel> {
   return (await import("../src/index.ts")) as unknown as Vercel;
@@ -358,12 +358,13 @@ test(
     const resumed = await fresh.reconnectToStream({ chatId: "c1" });
     assert.ok(resumed !== null, "active returns an id ⇒ read that id's stream");
     assert.equal((await drain(resumed!)).filter((c) => c.type === "text-delta").length, 2);
+    const abortCancel = v.cairnChatTransport({ baseUrl, service: "Chat", handler: "send", cancelOnAbort: true });
     const ac = new AbortController();
-    const live = await t.sendMessages({ chatId: "c2", messages: [], abortSignal: ac.signal });
+    const live = await abortCancel.sendMessages({ chatId: "c2", messages: [], abortSignal: ac.signal });
     ac.abort();
     await drain(live).catch(() => []);
     await new Promise((r) => setTimeout(r, 50));
-    // Cooperative cancel: the running step gets the signal, the history keeps what was generated.
+    // With cancelOnAbort: true, aborting sends cooperative cancel.
     assert.ok(calls.includes(`POST /invocations/${ID}/cancel?mode=signal`), `${calls}`);
   },
 );
@@ -721,7 +722,6 @@ test("cancelling the chunk stream (reader.cancel) closes the SSE connection", as
 
 test(
   "client subpath exports cairnChatTransport and STALE_HISTORY with zero node:* imports in its module graph",
-  { skip: "red until browser-safe chat-transport extraction" },
   async () => {
     const fs = await import("node:fs");
     const path = await import("node:path");
@@ -755,7 +755,6 @@ test(
 
 test(
   "cairnChatTransport defaults cancelOnAbort to false (unmount detaches SSE without server cancel) and exposes explicit cancel(chatId)",
-  { skip: "red until browser-safe chat-transport extraction" },
   async () => {
     const ID = "78".repeat(24);
     const calls: string[] = [];
@@ -809,7 +808,6 @@ test(
 
 test(
   "cairnChatTransport preserves relative baseUrl (/api/chat-proxy) and ignores internal leader on SSE moved",
-  { skip: "red until browser-safe chat-transport extraction" },
   async () => {
     const ID = "9a".repeat(24);
     const urls: string[] = [];
