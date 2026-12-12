@@ -337,7 +337,7 @@ pub async fn fire_one_queue(
     let now_ms = clock.wall_ms();
     let plan = engine.queue_plan_feed(&id, now_ms).await?;
 
-    let (planned_row, planned_old_due, planned_head, planned_chunks, next_debounce_due_ms) =
+    let (planned_row, planned_old_due, planned_head, planned_chunks, mut next_debounce_due_ms) =
         match plan {
             FeedPlan::Disabled | FeedPlan::Absent => return Ok(QueueFireOutcome::DeferredDb),
             FeedPlan::Deleting { .. } => {
@@ -610,6 +610,10 @@ pub async fn fire_one_queue(
                 .await?;
             return Ok(QueueFireOutcome::DeferredDb);
         }
+        // Re-read the earliest pending debounce deadline under the engine lock so a debounced
+        // enqueue that committed during the S3 segment fetch can never be stranded by a stale
+        // `next_debounce_due_ms == u64::MAX`.
+        next_debounce_due_ms = engine.queue_earliest_debounce_due(&id, &fresh.2).await?;
         fresh
     } else {
         (planned_row, planned_old_due, planned_head)

@@ -4205,7 +4205,7 @@
             "schema": {
               "type": "integer",
               "minimum": 1,
-              "maximum": 500
+              "maximum": 100
             }
           },
           {
@@ -4585,7 +4585,7 @@
             "schema": {
               "type": "integer",
               "minimum": 1,
-              "maximum": 500
+              "maximum": 100
             }
           },
           {
@@ -8472,7 +8472,8 @@
         "required": [
           "version",
           "queues",
-          "queuesDlq"
+          "queuesDlq",
+          "queuesCoalesce"
         ],
         "additionalProperties": true,
         "properties": {
@@ -8580,6 +8581,10 @@
           },
           "queuesDlq": {
             "description": "An enabled migration gate: the `queues/dlq` gate (opt-in physical DLQ queues and failure callbacks)",
+            "type": "boolean"
+          },
+          "queuesCoalesce": {
+            "description": "An enabled migration gate: the `queues/coalesce` gate (opt-in keyed debounce and singleton execution)",
             "type": "boolean"
           }
         }

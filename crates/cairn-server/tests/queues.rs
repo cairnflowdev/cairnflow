@@ -2124,9 +2124,27 @@ async fn queue_debounce_burst_coalescing_event_ts_ops_and_live_toggle() -> Resul
             let (_, j) = call_json(http.get(format!("{url}/invocations/{iid}/journal"))).await?;
             let text = decode_journal_payload(&j[0]);
             if text.contains(r#"{"ver":3}"#) {
+                let hex = j[0]["payload"].as_str().unwrap_or_default();
+                let raw: Vec<u8> = (0..hex.len())
+                    .step_by(2)
+                    .filter_map(|i| hex.get(i..i + 2).and_then(|s| u8::from_str_radix(s, 16).ok()))
+                    .collect();
+                let frame = cairn_protocol::Frame::new(
+                    cairn_protocol::MessageType::INPUT,
+                    cairn_protocol::Flags::NONE,
+                    bytes::Bytes::from(raw),
+                );
+                let cairn_protocol::Message::Input(inp) = cairn_protocol::decode(&frame)? else {
+                    anyhow::bail!("expected INPUT entry 0");
+                };
+                let coalesced = inp
+                    .headers
+                    .iter()
+                    .find(|h| h.key == "cairnflow-queue-coalesced")
+                    .map(|h| h.value.as_str());
                 ensure!(
-                    text.contains("cairnflow-queue-coalesced") && text.contains('5'),
-                    "expected coalesced=5 header in doc-1 journal: {text}"
+                    coalesced == Some("5"),
+                    "expected cairnflow-queue-coalesced=5 header, got {coalesced:?}"
                 );
                 saw_doc1 = true;
             } else if text.contains(r#"{"ver":10}"#) {
@@ -2440,6 +2458,74 @@ async fn queue_singleton_skip_independent_cleanup_and_inspection() -> Result<()>
                     .as_str()
                     .is_some_and(|id| id != inv1_id)
                     && invs.as_array().map(Vec::len) == Some(3))
+            },
+        )
+        .await?;
+
+        // Also verify singletonMode: "skip" with maxInFlight > 0: skipped duplicates must NOT
+        // consume inFlight slots, and finishing releases both inFlight and the singleton slot.
+        let (st, qm) = call_json(
+            http.put(format!("{url}/scope/s1/queues/single-skip-mif"))
+                .json(&json!({
+                    "target": { "service": "SlowSvc", "handler": "run" },
+                    "singletonMode": "skip",
+                    "maxInFlight": 2,
+                })),
+        )
+        .await?;
+        ensure!(
+            st == StatusCode::OK && qm["maxInFlight"] == 2 && qm["singletonMode"] == "skip",
+            "put single-skip-mif: {st} {qm}"
+        );
+        let (st, _) = call_json(
+            http.post(format!("{url}/scope/s1/queues/single-skip-mif/messages"))
+                .json(&json!({
+                    "messages": [
+                        { "key": "m1", "body": { "n": 1 } },
+                        { "key": "m1", "body": { "n": 2 } }
+                    ]
+                })),
+        )
+        .await?;
+        ensure!(st == StatusCode::OK);
+        wait_until(
+            "single-skip-mif ran 1 and skipped dup without inflating inFlight",
+            Duration::from_secs(10),
+            || async {
+                let (_, qv) =
+                    call_json(http.get(format!("{url}/scope/s1/queues/single-skip-mif"))).await?;
+                let (_, sg) = call_json(http.get(format!(
+                    "{url}/scope/s1/queues/single-skip-mif/singleton/m1"
+                )))
+                .await?;
+                Ok(qv["backlog"] == 0
+                    && qv["inFlight"] == 1
+                    && sg["activeInvocationId"].is_string())
+            },
+        )
+        .await?;
+        let (_, sg_m1) = call_json(http.get(format!(
+            "{url}/scope/s1/queues/single-skip-mif/singleton/m1"
+        )))
+        .await?;
+        let inv_m1 = sg_m1["activeInvocationId"].as_str().unwrap().to_string();
+        let (st, _) = call_json(
+            http.post(format!("{url}/invocations/{inv_m1}/signal"))
+                .json(&json!({ "signal": HOLD_SIGNAL, "value": "go" })),
+        )
+        .await?;
+        ensure!(st.is_success());
+        wait_until(
+            "single-skip-mif released both inFlight and singleton slot",
+            Duration::from_secs(10),
+            || async {
+                let (_, qv) =
+                    call_json(http.get(format!("{url}/scope/s1/queues/single-skip-mif"))).await?;
+                let (_, sg) = call_json(http.get(format!(
+                    "{url}/scope/s1/queues/single-skip-mif/singleton/m1"
+                )))
+                .await?;
+                Ok(qv["inFlight"] == 0 && sg["activeInvocationId"].is_null())
             },
         )
         .await?;
