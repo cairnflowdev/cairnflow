@@ -252,6 +252,9 @@ pub struct QueueFeedCommit {
     pub in_flight_inv: Option<InvocationId>,
     /// When `Some((key_hash, inv_id))`, writes `Table::QueueKeyInFlight(queue_id, epoch, key_hash)`.
     pub key_in_flight: Option<([u8; 16], InvocationId)>,
+    /// When `Some(old_inv)` (Path A `SingletonMode::Cancel`), stages `OutboxEntry::Cancel`
+    /// targeting `old_inv` in the same atomic commit as `Engine::create` (RFC 0004 §4.2).
+    pub cancel_inv: Option<InvocationId>,
 }
 
 /// Result of [`Engine::queue_delete_step`].
@@ -1158,6 +1161,7 @@ impl<S: RangeStore> Engine<S> {
     pub async fn queue_commit_attached(&mut self, mut commit: QueueFeedCommit) -> Result<()> {
         commit.in_flight_inv = None;
         commit.key_in_flight = None;
+        commit.cancel_inv = None;
         let new_due = commit.new_due;
         let mut muts = Mutations::new();
         self.stage_queue_feed(&mut muts, &commit);
@@ -1177,6 +1181,7 @@ impl<S: RangeStore> Engine<S> {
     ) -> Result<()> {
         commit.in_flight_inv = None;
         commit.key_in_flight = None;
+        commit.cancel_inv = None;
         let new_due = commit.new_due;
         let key = (fire.queue, fire.fire_seq);
         let owner_pk = partition_key_of(&fire.queue);

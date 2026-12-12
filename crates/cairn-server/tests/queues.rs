@@ -2327,17 +2327,18 @@ async fn queue_singleton_skip_independent_cleanup_and_inspection() -> Result<()>
             "expected singleton_requires_scope, got {st} {v}"
         );
 
-        // Milestone A guard on singletonMode: "cancel".
+        // singletonMode: "cancel" + maxInFlight > 0 -> 400 invalid_queue_config (RFC 0004 §4.2).
         let (st, v) = call_json(http.put(format!("{url}/scope/s1/queues/bad-cancel")).json(
             &json!({
                 "target": { "service": "SlowSvc", "handler": "run" },
                 "singletonMode": "cancel",
+                "maxInFlight": 2,
             }),
         ))
         .await?;
         ensure!(
             st == StatusCode::BAD_REQUEST && v["code"] == "invalid_queue_config",
-            "expected 400 invalid_queue_config for cancel, got {st} {v}"
+            "expected 400 invalid_queue_config for cancel + maxInFlight > 0, got {st} {v}"
         );
 
         // Create scoped singleton skip queue with maxInFlight = 0.
@@ -2835,6 +2836,482 @@ async fn queue_debounce_and_singleton_survive_range_split() -> Result<()> {
     ensure!(
         rep.findings.is_empty(),
         "cairn-ctl verify found unexpected issues after split: {:?}",
+        rep.findings
+    );
+    Ok(())
+}
+
+/// RFC 0004 Milestone B: `singletonMode: "cancel"` on a plain service (both suspended and
+/// actively mid-turn):
+/// - Rejects `WorkflowRun` targets with `400 invalid_queue_config`.
+/// - When an earlier invocation is live (suspended on a signal), firing a new message for the
+///   same key atomically admits the replacement, updates `QueueKeyInFlight`, stages
+///   `OutboxEntry::Cancel` (hard cancel `572`), increments
+///   `cairnflow_queue_singleton_replaced_total`, and does NOT trigger `deadLetterQueue` or
+///   `onFailure` (RFC 0003 §5.2).
+/// - When an earlier invocation is actively mid-turn (holding `InvGuard` behind a gate),
+///   `OutboxEntry::Cancel` retries cleanly once the turn yields, and the superseded run ending
+///   never clears the replacement's `QueueKeyInFlight` slot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queue_singleton_cancel_replaces_live_plain_and_skips_dlq() -> Result<()> {
+    let sdk = FakeSdk::builder()
+        .service("WaitSvc", "run", vec![Step::Suspend, Step::output("done")])
+        .gated_service(
+            "MidTurnSvc",
+            "run",
+            vec![Step::Suspend, Step::output("done")],
+        )
+        .workflow("WfSvc", "run", vec![Step::output("wf")])
+        .service("DlqSink", "handle", vec![Step::output("dlq")])
+        .service("Alerts", "onFailed", vec![Step::output("alerted")])
+        .spawn()
+        .await?;
+    let gate = sdk.gate();
+    let bucket = common::bucket();
+    let node = common::start_led(single_cfg(&bucket)).await?;
+    let url = node.url();
+    let http = Client::new();
+
+    let r = common::within(DEADLINE, "queue singleton cancel plain + mid-turn", async {
+        common::register(&url, &sdk.url).await?;
+
+        // WorkflowRun target cannot use singletonMode: "cancel".
+        let (st, v) = call_json(
+            http.put(format!("{url}/scope/sc/queues/bad-wf"))
+                .json(&json!({
+                    "target": { "service": "WfSvc", "handler": "run" },
+                    "singletonMode": "cancel",
+                })),
+        )
+        .await?;
+        ensure!(
+            st == StatusCode::BAD_REQUEST && v["code"] == "invalid_queue_config",
+            "expected 400 invalid_queue_config for WorkflowRun, got {st} {v}"
+        );
+
+        // Create DLQ target + scoped singleton cancel queue with DLQ & onFailure configured.
+        let (st, v) = call_json(http.put(format!("{url}/queues/cancel-dlq")).json(&json!({
+            "target": { "service": "DlqSink", "handler": "handle" },
+        })))
+        .await?;
+        ensure!(st == StatusCode::OK, "put cancel-dlq: {st} {v}");
+
+        let (st, q) = call_json(
+            http.put(format!("{url}/scope/sc/queues/single-cancel"))
+                .json(&json!({
+                    "target": { "service": "WaitSvc", "handler": "run" },
+                    "singletonMode": "cancel",
+                    "deadLetterQueue": "cancel-dlq",
+                    "onFailure": { "service": "Alerts", "handler": "onFailed" },
+                })),
+        )
+        .await?;
+        ensure!(
+            st == StatusCode::OK && q["singletonMode"] == "cancel",
+            "put single-cancel: {st} {q}"
+        );
+
+        // 1. Enqueue k1 msg 1 -> inv1 starts and suspends on HOLD_SIGNAL.
+        let (st, _) = call_json(
+            http.post(format!("{url}/scope/sc/queues/single-cancel/messages"))
+                .json(&json!({ "messages": [{ "key": "k1", "body": { "v": 1 } }] })),
+        )
+        .await?;
+        ensure!(st == StatusCode::OK);
+
+        wait_until("inv1 suspended on k1", Duration::from_secs(10), || async {
+            let (_, sg) =
+                call_json(http.get(format!("{url}/scope/sc/queues/single-cancel/singleton/k1")))
+                    .await?;
+            let Some(id) = sg["activeInvocationId"].as_str() else {
+                return Ok(false);
+            };
+            let (_, iv) = call_json(http.get(format!("{url}/invocations/{id}"))).await?;
+            Ok(iv["status"] == "suspended")
+        })
+        .await?;
+        let (_, sg1) =
+            call_json(http.get(format!("{url}/scope/sc/queues/single-cancel/singleton/k1")))
+                .await?;
+        let inv1 = sg1["activeInvocationId"].as_str().unwrap().to_string();
+
+        // 2. Enqueue k1 msg 2 -> inv2 replaces inv1; inv1 is hard-cancelled (572) without DLQ/onFailure.
+        let (st, _) = call_json(
+            http.post(format!("{url}/scope/sc/queues/single-cancel/messages"))
+                .json(&json!({ "messages": [{ "key": "k1", "body": { "v": 2 } }] })),
+        )
+        .await?;
+        ensure!(st == StatusCode::OK);
+
+        wait_until(
+            "inv1 cancelled and inv2 holds singleton slot",
+            Duration::from_secs(15),
+            || async {
+                let (_, iv1) = call_json(http.get(format!("{url}/invocations/{inv1}"))).await?;
+                let (_, sg) = call_json(
+                    http.get(format!("{url}/scope/sc/queues/single-cancel/singleton/k1")),
+                )
+                .await?;
+                let Some(cur) = sg["activeInvocationId"].as_str() else {
+                    return Ok(false);
+                };
+                if cur == inv1 {
+                    return Ok(false);
+                }
+                let (_, iv2) = call_json(http.get(format!("{url}/invocations/{cur}"))).await?;
+                Ok(iv1["status"] == "failed" && iv2["status"] == "suspended")
+            },
+        )
+        .await?;
+        let (_, sg2) =
+            call_json(http.get(format!("{url}/scope/sc/queues/single-cancel/singleton/k1")))
+                .await?;
+        let inv2 = sg2["activeInvocationId"].as_str().unwrap().to_string();
+        ensure!(inv2 != inv1, "slot must point to replacement invocation");
+
+        // Wait briefly and verify 572 did NOT route to DLQ or onFailure, and metric incremented.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        ensure!(
+            sdk.starts_count_of("DlqSink", "handle") == 0
+                && sdk.starts_count_of("Alerts", "onFailed") == 0,
+            "superseded 572 invocation must not trigger DLQ or onFailure"
+        );
+        let metrics = http
+            .get(format!("{url}/metrics"))
+            .send()
+            .await?
+            .text()
+            .await?;
+        ensure!(
+            metrics.contains("cairnflow_queue_singleton_replaced_total 1\n"),
+            "expected singleton_replaced_total == 1, metrics excerpt: {}",
+            metrics
+                .lines()
+                .filter(|l| l.contains("singleton"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+
+        // Release inv2 and verify slot clears.
+        let (st, _) = call_json(
+            http.post(format!("{url}/invocations/{inv2}/signal"))
+                .json(&json!({ "signal": HOLD_SIGNAL, "value": "ok" })),
+        )
+        .await?;
+        ensure!(st.is_success());
+        wait_until(
+            "inv2 done and k1 slot cleared",
+            Duration::from_secs(10),
+            || async {
+                let (_, iv2) = call_json(http.get(format!("{url}/invocations/{inv2}"))).await?;
+                let (_, sg) = call_json(
+                    http.get(format!("{url}/scope/sc/queues/single-cancel/singleton/k1")),
+                )
+                .await?;
+                Ok(iv2["status"] == "completed" && sg["activeInvocationId"].is_null())
+            },
+        )
+        .await?;
+
+        // 3. Mid-turn replacement: inv_a holds InvGuard behind the SDK gate when inv_b replaces it.
+        let (st, q) = call_json(
+            http.put(format!("{url}/scope/sc/queues/midturn-cancel"))
+                .json(&json!({
+                    "target": { "service": "MidTurnSvc", "handler": "run" },
+                    "singletonMode": "cancel",
+                })),
+        )
+        .await?;
+        ensure!(st == StatusCode::OK, "put midturn-cancel: {st} {q}");
+
+        let (st, _) = call_json(
+            http.post(format!("{url}/scope/sc/queues/midturn-cancel/messages"))
+                .json(&json!({ "messages": [{ "key": "k2", "body": { "v": 1 } }] })),
+        )
+        .await?;
+        ensure!(st == StatusCode::OK);
+
+        wait_until(
+            "inv_a entered gated mid-turn",
+            Duration::from_secs(10),
+            || async { Ok(sdk.starts_count_of("MidTurnSvc", "run") == 1) },
+        )
+        .await?;
+        let (_, sga) =
+            call_json(http.get(format!("{url}/scope/sc/queues/midturn-cancel/singleton/k2")))
+                .await?;
+        let inv_a = sga["activeInvocationId"].as_str().unwrap().to_string();
+
+        // While inv_a is STILL blocked mid-turn, enqueue k2 msg 2.
+        let (st, _) = call_json(
+            http.post(format!("{url}/scope/sc/queues/midturn-cancel/messages"))
+                .json(&json!({ "messages": [{ "key": "k2", "body": { "v": 2 } }] })),
+        )
+        .await?;
+        ensure!(st == StatusCode::OK);
+
+        wait_until(
+            "inv_b admitted while inv_a mid-turn",
+            Duration::from_secs(10),
+            || async {
+                let (_, sg) = call_json(
+                    http.get(format!("{url}/scope/sc/queues/midturn-cancel/singleton/k2")),
+                )
+                .await?;
+                Ok(sg["activeInvocationId"]
+                    .as_str()
+                    .is_some_and(|cur| cur != inv_a))
+            },
+        )
+        .await?;
+        let (_, sgb) =
+            call_json(http.get(format!("{url}/scope/sc/queues/midturn-cancel/singleton/k2")))
+                .await?;
+        let inv_b = sgb["activeInvocationId"].as_str().unwrap().to_string();
+
+        // Open gate so both turns reach AwaitSignal; outbox drainer must cancel inv_a without
+        // disturbing inv_b's singleton slot.
+        gate.open();
+        wait_until(
+            "inv_a cancelled after yielding turn; inv_b still holds k2",
+            Duration::from_secs(15),
+            || async {
+                let (_, iva) = call_json(http.get(format!("{url}/invocations/{inv_a}"))).await?;
+                let (_, ivb) = call_json(http.get(format!("{url}/invocations/{inv_b}"))).await?;
+                let (_, sg) = call_json(
+                    http.get(format!("{url}/scope/sc/queues/midturn-cancel/singleton/k2")),
+                )
+                .await?;
+                Ok(iva["status"] == "failed"
+                    && ivb["status"] == "suspended"
+                    && sg["activeInvocationId"].as_str() == Some(inv_b.as_str()))
+            },
+        )
+        .await?;
+
+        // Finish inv_b and confirm clean slot release.
+        let (st, _) = call_json(
+            http.post(format!("{url}/invocations/{inv_b}/signal"))
+                .json(&json!({ "signal": HOLD_SIGNAL, "value": "ok" })),
+        )
+        .await?;
+        ensure!(st.is_success());
+        wait_until(
+            "inv_b completed and k2 cleared",
+            Duration::from_secs(10),
+            || async {
+                let (_, ivb) = call_json(http.get(format!("{url}/invocations/{inv_b}"))).await?;
+                let (_, sg) = call_json(
+                    http.get(format!("{url}/scope/sc/queues/midturn-cancel/singleton/k2")),
+                )
+                .await?;
+                Ok(ivb["status"] == "completed" && sg["activeInvocationId"].is_null())
+            },
+        )
+        .await?;
+
+        Ok(())
+    })
+    .await;
+
+    node.shutdown().await;
+    r?;
+
+    let ctl = Ctl::new(bucket_stores(&bucket));
+    let rep = ctl.verify(VerifyOptions::default()).await?;
+    ensure!(
+        rep.findings.is_empty(),
+        "cairn-ctl verify found unexpected issues after singleton cancel: {:?}",
+        rep.findings
+    );
+    Ok(())
+}
+
+/// RFC 0004 Milestone B: composing `debounceMs` + `singletonMode: "cancel"` on a Virtual Object
+/// `EXCLUSIVE` handler:
+/// - Burst 1 acquires the VO `EXCLUSIVE` lock on key `acct-1` and suspends (still holding the lock).
+/// - Burst 2 (3 messages) coalesces via debounce, admits `inv2` into `Stage::Inbox`, and stages
+///   `OutboxEntry::Cancel(inv1)` in the same atomic commit.
+/// - `life::cancel(inv1)` cancels `inv1` and releases the VO `EXCLUSIVE` lock via `life::free_lock`,
+///   unblocking `inv2` cleanly with `cairnflow-queue-coalesced: 3` and the 3rd payload.
+/// - `cairn-ctl verify` reports zero findings.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queue_singleton_cancel_vo_exclusive_and_debounced_composition() -> Result<()> {
+    let sdk = FakeSdk::builder()
+        .object(
+            "Account",
+            "reconcile",
+            vec![Step::Suspend, Step::output("reconciled")],
+        )
+        .spawn()
+        .await?;
+    let bucket = common::bucket();
+    let node = common::start_led(single_cfg(&bucket)).await?;
+    let url = node.url();
+    let http = Client::new();
+
+    let r = common::within(
+        DEADLINE,
+        "debounced singleton cancel on VO EXCLUSIVE",
+        async {
+            common::register(&url, &sdk.url).await?;
+
+            let (st, q) = call_json(
+                http.put(format!("{url}/scope/vo/queues/acct-reconcile"))
+                    .json(&json!({
+                        "target": { "service": "Account", "handler": "reconcile" },
+                        "debounceMs": 150,
+                        "singletonMode": "cancel",
+                    })),
+            )
+            .await?;
+            ensure!(
+                st == StatusCode::OK && q["debounceMs"] == 150 && q["singletonMode"] == "cancel",
+                "put acct-reconcile: {st} {q}"
+            );
+
+            // Burst 1: inv1 acquires VO EXCLUSIVE lock on acct-1 and suspends.
+            let (st, _) = call_json(
+                http.post(format!("{url}/scope/vo/queues/acct-reconcile/messages"))
+                    .json(&json!({ "messages": [{ "key": "acct-1", "body": { "rev": 1 } }] })),
+            )
+            .await?;
+            ensure!(st == StatusCode::OK);
+
+            wait_until(
+                "inv1 holds VO lock and is suspended",
+                Duration::from_secs(10),
+                || async {
+                    let (_, sg) = call_json(http.get(format!(
+                        "{url}/scope/vo/queues/acct-reconcile/singleton/acct-1"
+                    )))
+                    .await?;
+                    let Some(id) = sg["activeInvocationId"].as_str() else {
+                        return Ok(false);
+                    };
+                    let (_, iv) = call_json(http.get(format!("{url}/invocations/{id}"))).await?;
+                    Ok(iv["status"] == "suspended")
+                },
+            )
+            .await?;
+            let (_, sg1) = call_json(http.get(format!(
+                "{url}/scope/vo/queues/acct-reconcile/singleton/acct-1"
+            )))
+            .await?;
+            let inv1 = sg1["activeInvocationId"].as_str().unwrap().to_string();
+
+            // Burst 2: 3 rapid updates coalesce into 1 debounced fire that cancels inv1 and takes
+            // over the VO EXCLUSIVE lock without deadlock!
+            let (st, _) = call_json(
+                http.post(format!("{url}/scope/vo/queues/acct-reconcile/messages"))
+                    .json(&json!({
+                        "messages": [
+                            { "key": "acct-1", "body": { "rev": 2 } },
+                            { "key": "acct-1", "body": { "rev": 3 } },
+                            { "key": "acct-1", "body": { "rev": 4 } }
+                        ]
+                    })),
+            )
+            .await?;
+            ensure!(st == StatusCode::OK);
+
+            wait_until(
+                "inv1 cancelled, VO lock released, inv2 running and suspended",
+                Duration::from_secs(15),
+                || async {
+                    let (_, iv1) = call_json(http.get(format!("{url}/invocations/{inv1}"))).await?;
+                    let (_, sg) = call_json(http.get(format!(
+                        "{url}/scope/vo/queues/acct-reconcile/singleton/acct-1"
+                    )))
+                    .await?;
+                    let Some(cur) = sg["activeInvocationId"].as_str() else {
+                        return Ok(false);
+                    };
+                    if cur == inv1 {
+                        return Ok(false);
+                    }
+                    let (_, iv2) = call_json(http.get(format!("{url}/invocations/{cur}"))).await?;
+                    Ok(iv1["status"] == "failed" && iv2["status"] == "suspended")
+                },
+            )
+            .await?;
+            let (_, sg2) = call_json(http.get(format!(
+                "{url}/scope/vo/queues/acct-reconcile/singleton/acct-1"
+            )))
+            .await?;
+            let inv2 = sg2["activeInvocationId"].as_str().unwrap().to_string();
+
+            // Verify inv2 received rev=4 and cairnflow-queue-coalesced == "3".
+            let starts = sdk.starts_of("Account", "reconcile");
+            ensure!(starts.len() == 2, "expected 2 starts, got {}", starts.len());
+            let (_, j2) = call_json(http.get(format!("{url}/invocations/{inv2}/journal"))).await?;
+            let hex = j2[0]["payload"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("missing payload hex in journal entry 0: {j2}"))?;
+            let raw: Vec<u8> = (0..hex.len())
+                .step_by(2)
+                .filter_map(|i| {
+                    hex.get(i..i + 2)
+                        .and_then(|s| u8::from_str_radix(s, 16).ok())
+                })
+                .collect();
+            let frame = cairn_protocol::Frame::new(
+                cairn_protocol::MessageType::INPUT,
+                cairn_protocol::Flags::NONE,
+                bytes::Bytes::from(raw),
+            );
+            let cairn_protocol::Message::Input(inp) = cairn_protocol::decode(&frame)? else {
+                anyhow::bail!("entry 0 is not Input");
+            };
+            let text = decode_journal_payload(&j2[0]);
+            ensure!(
+                text.contains(r#"{"rev":4}"#),
+                "expected rev 4 in entry 0, got {text}"
+            );
+            let coalesced = inp
+                .headers
+                .iter()
+                .find(|h| h.key == cairn_engine::queue::HDR_QUEUE_COALESCED)
+                .map(|h| h.value.as_str());
+            ensure!(
+                coalesced == Some("3"),
+                "expected cairnflow-queue-coalesced == 3, got {coalesced:?}"
+            );
+
+            // Release inv2 and verify completion + clean slot release.
+            let (st, _) = call_json(
+                http.post(format!("{url}/invocations/{inv2}/signal"))
+                    .json(&json!({ "signal": HOLD_SIGNAL, "value": "ok" })),
+            )
+            .await?;
+            ensure!(st.is_success());
+            wait_until(
+                "inv2 completed and VO slot cleared",
+                Duration::from_secs(10),
+                || async {
+                    let (_, iv2) = call_json(http.get(format!("{url}/invocations/{inv2}"))).await?;
+                    let (_, sg) = call_json(http.get(format!(
+                        "{url}/scope/vo/queues/acct-reconcile/singleton/acct-1"
+                    )))
+                    .await?;
+                    Ok(iv2["status"] == "completed" && sg["activeInvocationId"].is_null())
+                },
+            )
+            .await?;
+
+            Ok(())
+        },
+    )
+    .await;
+
+    node.shutdown().await;
+    r?;
+
+    let ctl = Ctl::new(bucket_stores(&bucket));
+    let rep = ctl.verify(VerifyOptions::default()).await?;
+    ensure!(
+        rep.findings.is_empty(),
+        "cairn-ctl verify found unexpected issues after VO singleton cancel: {:?}",
         rep.findings
     );
     Ok(())

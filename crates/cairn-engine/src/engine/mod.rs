@@ -790,6 +790,15 @@ impl<S: RangeStore> Engine<S> {
         let mut queue_next_due = u64::MAX;
         if let Some(c) = opts.queue_fire.as_ref().and_then(|q| q.commit.as_ref()) {
             self.stage_queue_feed(&mut muts, c);
+            if let Some(target) = c.cancel_inv.filter(|t| *t != id) {
+                let entry = OutboxEntry::Cancel(OutboundCancel {
+                    caller: id,
+                    id_completion: 0,
+                    target,
+                });
+                self.stage_outbox(&mut muts, partition_key_of(&id), (id, 0), &entry.encode())
+                    .await?;
+            }
             queue_next_due = c.new_due;
         }
         let queue_origin = opts.queue_fire.as_ref().and_then(|q| q.origin);

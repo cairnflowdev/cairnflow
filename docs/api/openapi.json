@@ -4218,7 +4218,14 @@
         ],
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueDebounceList"
+                }
+              }
+            }
           },
           "default": {
             "$ref": "#/components/responses/Error"
@@ -4244,7 +4251,14 @@
         ],
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueDebounceEntry"
+                }
+              }
+            }
           },
           "default": {
             "$ref": "#/components/responses/Error"
@@ -4294,7 +4308,14 @@
         ],
         "responses": {
           "202": {
-            "description": "Accepted"
+            "description": "Accepted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueDebounceFlushResponse"
+                }
+              }
+            }
           },
           "default": {
             "$ref": "#/components/responses/Error"
@@ -4598,7 +4619,14 @@
         ],
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueDebounceList"
+                }
+              }
+            }
           },
           "default": {
             "$ref": "#/components/responses/Error"
@@ -4627,7 +4655,14 @@
         ],
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueDebounceEntry"
+                }
+              }
+            }
           },
           "default": {
             "$ref": "#/components/responses/Error"
@@ -4683,7 +4718,14 @@
         ],
         "responses": {
           "202": {
-            "description": "Accepted"
+            "description": "Accepted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueDebounceFlushResponse"
+                }
+              }
+            }
           },
           "default": {
             "$ref": "#/components/responses/Error"
@@ -4712,7 +4754,14 @@
         ],
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueSingletonResponse"
+                }
+              }
+            }
           },
           "default": {
             "$ref": "#/components/responses/Error"
@@ -9878,6 +9927,92 @@
               "null"
             ],
             "minimum": 0
+          }
+        }
+      },
+      "QueueDebounceEntry": {
+        "type": "object",
+        "required": [
+          "key",
+          "firstSeenMs",
+          "dueMs",
+          "coalescedCount",
+          "encodedBytes"
+        ],
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "firstSeenMs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "dueMs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "coalescedCount": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "encodedBytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "eventTimestampMs": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "QueueDebounceList": {
+        "type": "object",
+        "required": [
+          "entries"
+        ],
+        "properties": {
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/QueueDebounceEntry"
+            }
+          },
+          "nextCursor": {
+            "type": "string"
+          }
+        }
+      },
+      "QueueDebounceFlushResponse": {
+        "type": "object",
+        "required": [
+          "key",
+          "dueMs"
+        ],
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "dueMs": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "QueueSingletonResponse": {
+        "type": "object",
+        "required": [
+          "key",
+          "activeInvocationId"
+        ],
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "activeInvocationId": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       }
