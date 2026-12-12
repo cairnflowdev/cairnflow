@@ -31,9 +31,11 @@ use {
     base64::Engine as _,
     cairn_engine::{
         queue::{
-            fire_idempotency_key, format_seq_header, next_refill_due_ms, refill_tokens,
-            ChunkStorage, QueueChunkRow, QueueHeadRow, QueueRow, RateUnit, DEFAULT_MAX_FIRE_BYTES,
-            DELETE_CHUNK_LIMIT, MAX_SEGMENT_CHUNKS_PER_FIRE,
+            coalesce_key_hash, fire_idempotency_key, format_key_hash, format_seq_header,
+            next_refill_due_ms, refill_tokens, ChunkStorage, DebounceRow, QueueChunkRow,
+            QueueHeadRow, QueueRow, RateUnit, SingletonMode, DEFAULT_MAX_FIRE_BYTES,
+            DELETE_CHUNK_LIMIT, HDR_QUEUE_COALESCED, HDR_QUEUE_KEY_HASH,
+            MAX_SEGMENT_CHUNKS_PER_FIRE,
         },
         DeleteStepOutcome, FeedPlan, OutboundQueueFire, QueueFeedCommit, QueueStamp,
     },
@@ -269,24 +271,41 @@ async fn fetch_segment_with_grace(
     Err(last_err)
 }
 
-fn compute_due_after_fire(row: &QueueRow, head: &QueueHeadRow, now_ms: u64) -> u64 {
-    if row.paused || row.deleting || head.cursor_seq >= head.tail_seq {
+fn compute_due_after_fire(
+    row: &QueueRow,
+    head: &QueueHeadRow,
+    next_debounce_due_ms: u64,
+    now_ms: u64,
+) -> u64 {
+    if row.paused || row.deleting || head.is_empty() {
         return u64::MAX;
     }
     if row.max_in_flight > 0 && head.in_flight >= row.max_in_flight {
         return u64::MAX;
     }
-    if row.rate_per_sec > 0 {
-        return next_refill_due_ms(
+    let refill = if row.rate_per_sec > 0 {
+        next_refill_due_ms(
             head.tokens_milli,
             head.last_refill_ms,
             now_ms,
             row.rate_per_sec,
             row.burst,
             1_000,
-        );
-    }
-    now_ms
+        )
+    } else {
+        now_ms
+    };
+    let chunk_due = if head.chunk_backlog > 0 {
+        refill
+    } else {
+        u64::MAX
+    };
+    let deb_due = if head.active_debounce_keys > 0 && next_debounce_due_ms != u64::MAX {
+        next_debounce_due_ms.max(refill)
+    } else {
+        u64::MAX
+    };
+    chunk_due.min(deb_due)
 }
 
 async fn fail_closed(
@@ -318,39 +337,70 @@ pub async fn fire_one_queue(
     let now_ms = clock.wall_ms();
     let plan = engine.queue_plan_feed(&id, now_ms).await?;
 
-    let (planned_row, planned_old_due, planned_head, planned_chunks) = match plan {
-        FeedPlan::Disabled | FeedPlan::Absent => return Ok(QueueFireOutcome::DeferredDb),
-        FeedPlan::Deleting { .. } => {
-            let step = engine.queue_delete_step(&id, DELETE_CHUNK_LIMIT).await?;
-            let finished = matches!(
-                step,
-                DeleteStepOutcome::Finished { .. } | DeleteStepOutcome::NotFound
-            );
-            return Ok(QueueFireOutcome::DeletedStep { finished });
-        }
-        FeedPlan::Paused { old_due, head }
-        | FeedPlan::Empty { old_due, head }
-        | FeedPlan::SaturatedInFlight { old_due, head, .. } => {
-            engine.queue_set_due(&id, old_due, u64::MAX, &head).await?;
-            return Ok(QueueFireOutcome::DeferredDb);
-        }
-        FeedPlan::NeedRefill {
-            old_due,
-            head,
-            next_due_ms,
-        } => {
-            engine
-                .queue_set_due(&id, old_due, next_due_ms, &head)
-                .await?;
-            return Ok(QueueFireOutcome::DeferredDb);
-        }
-        FeedPlan::Ready {
-            row,
-            old_due,
-            head,
-            chunks,
-        } => (row, old_due, head, chunks),
-    };
+    let (planned_row, planned_old_due, planned_head, planned_chunks, next_debounce_due_ms) =
+        match plan {
+            FeedPlan::Disabled | FeedPlan::Absent => return Ok(QueueFireOutcome::DeferredDb),
+            FeedPlan::Deleting { .. } => {
+                let step = engine.queue_delete_step(&id, DELETE_CHUNK_LIMIT).await?;
+                let finished = matches!(
+                    step,
+                    DeleteStepOutcome::Finished { .. } | DeleteStepOutcome::NotFound
+                );
+                return Ok(QueueFireOutcome::DeletedStep { finished });
+            }
+            FeedPlan::Paused { old_due, head }
+            | FeedPlan::Empty { old_due, head }
+            | FeedPlan::SaturatedInFlight { old_due, head, .. } => {
+                engine.queue_set_due(&id, old_due, u64::MAX, &head).await?;
+                return Ok(QueueFireOutcome::DeferredDb);
+            }
+            FeedPlan::NeedRefill {
+                old_due,
+                head,
+                next_due_ms,
+            }
+            | FeedPlan::DebounceWait {
+                old_due,
+                head,
+                next_due_ms,
+            } => {
+                engine
+                    .queue_set_due(&id, old_due, next_due_ms, &head)
+                    .await?;
+                return Ok(QueueFireOutcome::DeferredDb);
+            }
+            FeedPlan::DebounceReady {
+                row,
+                old_due,
+                head,
+                due_ms,
+                key_hash,
+                entry,
+                next_debounce_due_ms,
+            } => {
+                return fire_debounced_entry(
+                    engine,
+                    ctx,
+                    clock,
+                    id,
+                    row,
+                    old_due,
+                    head,
+                    due_ms,
+                    key_hash,
+                    entry,
+                    next_debounce_due_ms,
+                )
+                .await;
+            }
+            FeedPlan::Ready {
+                row,
+                old_due,
+                head,
+                chunks,
+                next_debounce_due_ms,
+            } => (row, old_due, head, chunks, next_debounce_due_ms),
+        };
 
     // ── Pre-fetch checks (zero S3 GETs, zero WAL writes when held) ──────────
     let Some(tenant) = tenant_of_wire(planned_row.tenant.as_deref(), &id) else {
@@ -536,11 +586,14 @@ pub async fn fire_one_queue(
         if fresh.0.deleting {
             return Ok(QueueFireOutcome::RetryNow);
         }
-        if fresh.0.paused || fresh.2.cursor_seq >= fresh.2.tail_seq {
+        if fresh.0.paused || fresh.2.is_empty() {
             engine
                 .queue_set_due(&id, fresh.1, u64::MAX, &fresh.2)
                 .await?;
             return Ok(QueueFireOutcome::DeferredDb);
+        }
+        if fresh.2.chunk_backlog == 0 {
+            return Ok(QueueFireOutcome::RetryNow);
         }
         if fresh.2.queue_epoch != planned_epoch || fresh.2.cursor_seq != planned_cursor_seq {
             return Ok(QueueFireOutcome::RetryNow);
@@ -650,7 +703,7 @@ pub async fn fire_one_queue(
     let to_seq = from_seq.saturating_add(taken as u64);
     let capped_by_tokens =
         row.rate_per_sec > 0 && row.rate_unit == RateUnit::Messages && taken >= token_item_cap;
-    let capped_by_chunks = (taken as u32) < row.batch_size && to_seq < head.tail_seq;
+    let capped_by_chunks = (taken as u32) < row.batch_size && head.chunk_backlog > (taken as u64);
 
     // Batch window check: wait only when we have a genuinely partial batch (not capped by
     // bytes, chunks, message tokens, or DLQ-origin boundary) and the oldest item is still inside the window.
@@ -665,7 +718,7 @@ pub async fn fire_one_queue(
         let window_due = oldest_ms.saturating_add(row.batch_window_ms);
         if window_due > now_ms {
             engine
-                .queue_set_due(&id, old_due, window_due, &head)
+                .queue_set_due(&id, old_due, window_due.min(next_debounce_due_ms), &head)
                 .await?;
             return Ok(QueueFireOutcome::DeferredDb);
         }
@@ -723,6 +776,19 @@ pub async fn fire_one_queue(
         )
         .await;
     }
+    if kind == InvocationKind::WorkflowRun && row.singleton_mode.is_some() {
+        return fail_closed(
+            engine,
+            &id,
+            format!(
+                "WorkflowRun target {}/{} cannot use singletonMode",
+                target.service, target.handler
+            ),
+            false,
+            now_ms,
+        )
+        .await;
+    }
 
     // Compute updated QueueHeadRow and retired chunks.
     let mut retired_chunks: Vec<(u64, Option<u64>)> = Vec::new();
@@ -745,17 +811,77 @@ pub async fn fire_one_queue(
         }
     }
     head.cursor_seq = to_seq;
-    if head.cursor_seq >= head.tail_seq {
+    head.chunk_backlog = head.chunk_backlog.saturating_sub(taken as u64);
+    if head.chunk_backlog == 0 {
         head.cursor_chunk_start = None;
-        head.backlog_bytes = 0;
         head.chunk_count = 0;
-    } else if next_cursor_chunk.is_some() {
-        head.cursor_chunk_start = next_cursor_chunk;
+        head.cursor_seq = head.tail_seq;
+        if head.is_empty() {
+            head.backlog_bytes = 0;
+        }
+    } else if let Some(next_start) = next_cursor_chunk {
+        head.cursor_chunk_start = Some(next_start);
+        head.cursor_seq = head.cursor_seq.max(next_start);
     } else if let Some(&(last_retired, _)) = retired_chunks.last() {
         head.cursor_chunk_start = engine
             .next_queue_chunk_start(&id, head.queue_epoch, last_retired)
             .await?;
+        if let Some(next_start) = head.cursor_chunk_start {
+            head.cursor_seq = head.cursor_seq.max(next_start);
+        }
     }
+
+    // Keyed singleton collision check (RFC 0004 §4.2, scoped queues only).
+    let singleton_kh = if row.scope.is_some() && row.singleton_mode.is_some() {
+        if target.object_key.is_empty() {
+            return fail_closed(
+                engine,
+                &id,
+                "singletonMode requires a non-empty message or default key".into(),
+                false,
+                now_ms,
+            )
+            .await;
+        }
+        Some(coalesce_key_hash(&target.object_key))
+    } else {
+        None
+    };
+    if let (Some(SingletonMode::Skip), Some(kh)) = (row.singleton_mode, singleton_kh) {
+        if let Some(existing_inv) = engine
+            .queue_singleton_live(&id, head.queue_epoch, &kh)
+            .await?
+        {
+            // Charge 0 rate-limit tokens and advance past the duplicate item (RFC 0004 §4.2).
+            let skip_due = compute_due_after_fire(&row, &head, next_debounce_due_ms, now_ms);
+            engine
+                .queue_commit_attached(QueueFeedCommit {
+                    queue_id: id,
+                    old_due,
+                    new_due: skip_due,
+                    head,
+                    retired_chunks,
+                    fired_debounce: None,
+                    in_flight_inv: None,
+                    key_in_flight: None,
+                })
+                .await?;
+            crate::metrics::queues::singleton_skipped();
+            tracing::debug!(
+                queue = %row.name,
+                key = %target.object_key,
+                existing_invocation_id = %hex(&existing_inv),
+                "skipped queue fire because singleton invocation is live"
+            );
+            return Ok(QueueFireOutcome::Fired {
+                tenant,
+                items: 0,
+                retired_bytes,
+                more_due_now: skip_due <= now_ms,
+            });
+        }
+    }
+
     if row.rate_per_sec > 0 {
         let cost_milli = match row.rate_unit {
             RateUnit::Invocations => 1_000u64,
@@ -795,6 +921,9 @@ pub async fn fire_one_queue(
                 cairn_engine::queue::format_failure_target(ft),
             ));
         }
+    }
+    if let Some(kh) = singleton_kh {
+        user_headers.push((HDR_QUEUE_KEY_HASH.to_string(), format_key_hash(&kh)));
     }
     let seq_hdr = format_seq_header(from_seq, to_seq);
     let limit_key = row
@@ -845,16 +974,19 @@ pub async fn fire_one_queue(
         } else {
             None
         };
-        let create_due = compute_due_after_fire(&row, &create_head, now_ms);
+        let create_due = compute_due_after_fire(&row, &create_head, next_debounce_due_ms, now_ms);
         let create_commit = QueueFeedCommit {
             queue_id: id,
             old_due,
             new_due: create_due,
             head: create_head,
             retired_chunks: retired_chunks.clone(),
+            fired_debounce: None,
             in_flight_inv,
+            key_in_flight: singleton_kh.map(|kh| (kh, run_id)),
         };
-        let origin = (row.max_in_flight > 0).then_some((id, head.queue_epoch));
+        let origin =
+            (row.max_in_flight > 0 || singleton_kh.is_some()).then_some((id, head.queue_epoch));
 
         let admitted = admit::admit(
             engine,
@@ -899,7 +1031,8 @@ pub async fn fire_one_queue(
             }
             Ok(A::Attached { guard, .. }) => {
                 drop(guard);
-                let attached_due = compute_due_after_fire(&row, &head, now_ms);
+                let attached_due =
+                    compute_due_after_fire(&row, &head, next_debounce_due_ms, now_ms);
                 engine
                     .queue_commit_attached(QueueFeedCommit {
                         queue_id: id,
@@ -907,7 +1040,9 @@ pub async fn fire_one_queue(
                         new_due: attached_due,
                         head,
                         retired_chunks,
+                        fired_debounce: None,
                         in_flight_inv: None,
+                        key_in_flight: None,
                     })
                     .await?;
                 cairn_store::failpoint!("turn::queue::after_fire", err);
@@ -931,7 +1066,7 @@ pub async fn fire_one_queue(
 
     // ── Path B (cross range): OutboxEntry::QueueFire (v9) + head advance ────
     head.fire_seq = head.fire_seq.wrapping_add(1);
-    let new_due = compute_due_after_fire(&row, &head, now_ms);
+    let new_due = compute_due_after_fire(&row, &head, next_debounce_due_ms, now_ms);
     let idem_key = if kind == InvocationKind::WorkflowRun {
         None
     } else {
@@ -965,7 +1100,9 @@ pub async fn fire_one_queue(
                 new_due,
                 head,
                 retired_chunks,
+                fired_debounce: None,
                 in_flight_inv: None,
+                key_in_flight: None,
             },
             fire,
         )
@@ -975,6 +1112,396 @@ pub async fn fire_one_queue(
     Ok(QueueFireOutcome::Fired {
         tenant,
         items: taken,
+        retired_bytes,
+        more_due_now: new_due <= now_ms,
+    })
+}
+
+/// Fires one due debounced entry from `Table::QueueDebounce` / `Table::QueueDebounceDue`
+/// (RFC 0004 §4.1 & §4.2) in a single atomic commit.
+#[allow(clippy::too_many_arguments)]
+async fn fire_debounced_entry(
+    engine: &mut Lease,
+    ctx: &Ctx<'_>,
+    clock: &dyn cairn_store::clock::Clock,
+    id: InvocationId,
+    row: QueueRow,
+    old_due: u64,
+    mut head: QueueHeadRow,
+    due_ms: u64,
+    key_hash: [u8; 16],
+    entry: DebounceRow,
+    next_debounce_due_ms: u64,
+) -> Result<QueueFireOutcome> {
+    let now_ms = clock.wall_ms();
+    let Some(tenant) = tenant_of_wire(row.tenant.as_deref(), &id) else {
+        return fail_closed(engine, &id, "corrupt queue tenant".into(), false, now_ms).await;
+    };
+    if engine.tenant_refusal(&tenant).is_some() {
+        return Ok(QueueFireOutcome::HoldInRam);
+    }
+    if ctx.l0.defer_dispatch() {
+        return Ok(QueueFireOutcome::HoldInRam);
+    }
+    let scope = match row.scope.as_deref() {
+        None => None,
+        Some(s) => match Scope::new(s) {
+            Ok(sc) => Some(sc),
+            Err(_) => {
+                return fail_closed(engine, &id, "corrupt queue scope".into(), false, now_ms).await;
+            }
+        },
+    };
+    let target_key = if !entry.item.object_key.is_empty() {
+        entry.item.object_key.clone()
+    } else {
+        row.default_key.clone()
+    };
+    let target = Target {
+        tenant: tenant.clone(),
+        scope: scope.clone(),
+        service: row.service.clone(),
+        handler: row.handler.clone(),
+        object_key: target_key,
+    };
+    let Some(dep) = deployment_for(ctx.deployments, &target) else {
+        return Ok(QueueFireOutcome::HoldInRam);
+    };
+    if dep.handler(&target.service, &target.handler).is_none() {
+        return Ok(QueueFireOutcome::HoldInRam);
+    }
+    let kind = kind_of(ctx.deployments, &target);
+    let needs_key = dep.service(&target.service).is_some_and(|s| {
+        matches!(
+            s.ty,
+            crate::discovery::ServiceType::VirtualObject | crate::discovery::ServiceType::Workflow
+        )
+    });
+    if needs_key && target.object_key.is_empty() {
+        return fail_closed(
+            engine,
+            &id,
+            format!(
+                "target {}/{} requires a non-empty object key",
+                target.service, target.handler
+            ),
+            false,
+            now_ms,
+        )
+        .await;
+    }
+    if kind == InvocationKind::WorkflowRun && row.singleton_mode.is_some() {
+        return fail_closed(
+            engine,
+            &id,
+            format!(
+                "WorkflowRun target {}/{} cannot use singletonMode",
+                target.service, target.handler
+            ),
+            false,
+            now_ms,
+        )
+        .await;
+    }
+
+    let (avail_tokens, new_refill_ms) = if row.rate_per_sec > 0 {
+        let r = refill_tokens(
+            head.tokens_milli,
+            head.last_refill_ms,
+            now_ms,
+            row.rate_per_sec,
+            row.burst,
+        );
+        if r.0 < 1_000 {
+            let next_due = next_refill_due_ms(
+                head.tokens_milli,
+                head.last_refill_ms,
+                now_ms,
+                row.rate_per_sec,
+                row.burst,
+                1_000,
+            );
+            engine.queue_set_due(&id, old_due, next_due, &head).await?;
+            return Ok(QueueFireOutcome::DeferredDb);
+        }
+        r
+    } else {
+        (u64::MAX, now_ms)
+    };
+
+    let from_seq = entry.last_seq;
+    let to_seq = from_seq.saturating_add(1);
+    let retired_bytes = entry.encoded_bytes;
+    head.active_debounce_keys = head.active_debounce_keys.saturating_sub(1);
+    head.backlog_bytes = head.backlog_bytes.saturating_sub(entry.encoded_bytes);
+    if head.is_empty() {
+        head.backlog_bytes = 0;
+    }
+
+    let singleton_kh = if row.scope.is_some() && row.singleton_mode.is_some() {
+        Some(key_hash)
+    } else {
+        None
+    };
+    if let (Some(SingletonMode::Skip), Some(kh)) = (row.singleton_mode, singleton_kh) {
+        if let Some(existing_inv) = engine
+            .queue_singleton_live(&id, head.queue_epoch, &kh)
+            .await?
+        {
+            let skip_due = compute_due_after_fire(&row, &head, next_debounce_due_ms, now_ms);
+            engine
+                .queue_commit_attached(QueueFeedCommit {
+                    queue_id: id,
+                    old_due,
+                    new_due: skip_due,
+                    head,
+                    retired_chunks: vec![],
+                    fired_debounce: Some((due_ms, key_hash)),
+                    in_flight_inv: None,
+                    key_in_flight: None,
+                })
+                .await?;
+            crate::metrics::queues::singleton_skipped();
+            tracing::debug!(
+                queue = %row.name,
+                key = %target.object_key,
+                existing_invocation_id = %hex(&existing_inv),
+                "skipped debounced queue fire because singleton invocation is live"
+            );
+            return Ok(QueueFireOutcome::Fired {
+                tenant,
+                items: 0,
+                retired_bytes,
+                more_due_now: skip_due <= now_ms,
+            });
+        }
+    }
+
+    // A debounced fire always consumes 1 token regardless of `rateUnit` (RFC 0004 §4.1 step 5).
+    if row.rate_per_sec > 0 {
+        head.tokens_milli = avail_tokens.saturating_sub(1_000);
+        head.last_refill_ms = new_refill_ms;
+    }
+
+    let dlq_origin = entry
+        .item
+        .headers
+        .iter()
+        .find(|(k, _)| k == cairn_engine::queue::HDR_DLQ_ORIGIN)
+        .map(|(_, v)| v.clone());
+    let mut user_headers: Vec<(String, String)> = entry
+        .item
+        .headers
+        .iter()
+        .filter(|(k, _)| !k.to_ascii_lowercase().starts_with("cairnflow-"))
+        .cloned()
+        .collect();
+    user_headers.push((
+        HDR_QUEUE_COALESCED.to_string(),
+        entry.coalesced_count.to_string(),
+    ));
+    if let Some(origin) = dlq_origin {
+        user_headers.push((cairn_engine::queue::HDR_DLQ_ORIGIN.to_string(), origin));
+    } else if engine.queues_dlq() {
+        if let Some(dlq) = &row.dead_letter_queue {
+            user_headers.push((cairn_engine::queue::HDR_QUEUE_DLQ.to_string(), dlq.clone()));
+        }
+        if let Some(ft) = &row.on_failure {
+            user_headers.push((
+                cairn_engine::queue::HDR_QUEUE_ON_FAILURE.to_string(),
+                cairn_engine::queue::format_failure_target(ft),
+            ));
+        }
+    }
+    if let Some(kh) = singleton_kh {
+        user_headers.push((HDR_QUEUE_KEY_HASH.to_string(), format_key_hash(&kh)));
+    }
+    let seq_hdr = format_seq_header(from_seq, to_seq);
+    let limit_key = row
+        .limit_key
+        .as_deref()
+        .and_then(|k| LimitKey::parse(k).ok());
+    let pk = cairn_store::partition_key_of(&id);
+    let payload = entry.item.payload;
+
+    cairn_store::failpoint!("turn::queue::before_fire", err);
+    let is_path_a = row.scope.is_some() || target.object_key.is_empty();
+    if is_path_a {
+        let (run_id, idem_key) = if row.scope.is_some() {
+            if kind == InvocationKind::WorkflowRun {
+                let id = cairn_store::workflow_invocation_id(
+                    pk,
+                    &tenant,
+                    scope.as_ref(),
+                    &target.service,
+                    &target.object_key,
+                );
+                (id, None)
+            } else {
+                let idem = fire_idempotency_key(&id, head.queue_epoch, from_seq, to_seq);
+                let id = cairn_store::idempotent_invocation_id(
+                    pk,
+                    &tenant,
+                    scope.as_ref(),
+                    &target.service,
+                    &target.handler,
+                    &target.object_key,
+                    &idem,
+                );
+                (id, Some(idem))
+            }
+        } else {
+            (
+                cairn_store::queue_run_id(&id, head.queue_epoch, from_seq),
+                None,
+            )
+        };
+
+        let mut create_head = head.clone();
+        let in_flight_inv = if row.max_in_flight > 0 {
+            create_head.in_flight = create_head.in_flight.saturating_add(1);
+            Some(run_id)
+        } else {
+            None
+        };
+        let create_due = compute_due_after_fire(&row, &create_head, next_debounce_due_ms, now_ms);
+        let create_commit = QueueFeedCommit {
+            queue_id: id,
+            old_due,
+            new_due: create_due,
+            head: create_head,
+            retired_chunks: vec![],
+            fired_debounce: Some((due_ms, key_hash)),
+            in_flight_inv,
+            key_in_flight: singleton_kh.map(|kh| (kh, run_id)),
+        };
+        let origin =
+            (row.max_in_flight > 0 || singleton_kh.is_some()).then_some((id, head.queue_epoch));
+
+        let admitted = admit::admit(
+            engine,
+            ctx,
+            admit::Source::Queue,
+            admit::Request {
+                id: run_id,
+                target: &target,
+                limit_key: limit_key.as_ref(),
+                idempotency_key: idem_key.as_deref(),
+                input: payload,
+                log_level: None,
+                schedule: None,
+                queue_fire: Some(QueueStamp {
+                    name: &row.name,
+                    seq: &seq_hdr,
+                    origin,
+                    user_headers: &user_headers,
+                    commit: Some(create_commit),
+                }),
+                tags: &[],
+                sender: None,
+                root_id: None,
+            },
+        )
+        .await;
+
+        use admit::Admission as A;
+        return match admitted {
+            Ok(A::Created { guard, held }) => {
+                drop(guard);
+                if held.is_none() {
+                    ctx.runner.queue(run_id);
+                }
+                cairn_store::failpoint!("turn::queue::after_fire", err);
+                Ok(QueueFireOutcome::Fired {
+                    tenant,
+                    items: 1,
+                    retired_bytes,
+                    more_due_now: create_due <= now_ms,
+                })
+            }
+            Ok(A::Attached { guard, .. }) => {
+                drop(guard);
+                let attached_due =
+                    compute_due_after_fire(&row, &head, next_debounce_due_ms, now_ms);
+                engine
+                    .queue_commit_attached(QueueFeedCommit {
+                        queue_id: id,
+                        old_due,
+                        new_due: attached_due,
+                        head,
+                        retired_chunks: vec![],
+                        fired_debounce: Some((due_ms, key_hash)),
+                        in_flight_inv: None,
+                        key_in_flight: None,
+                    })
+                    .await?;
+                cairn_store::failpoint!("turn::queue::after_fire", err);
+                Ok(QueueFireOutcome::Fired {
+                    tenant,
+                    items: 1,
+                    retired_bytes,
+                    more_due_now: attached_due <= now_ms,
+                })
+            }
+            Ok(A::Shed | A::NotYet | A::Refused(_)) => Ok(QueueFireOutcome::HoldInRam),
+            Ok(A::Rejected(msg)) | Err(ActorError::Rejected(msg)) => {
+                fail_closed(engine, &id, msg, false, now_ms).await
+            }
+            Err(e) => Err(e),
+            Ok(A::Answered(_) | A::Admitted) => {
+                unreachable!("Source::Queue never receives Answered/Admitted")
+            }
+        };
+    }
+
+    // ── Path B (cross range): OutboxEntry::QueueFire (v9) + debounce delete ─
+    head.fire_seq = head.fire_seq.wrapping_add(1);
+    let new_due = compute_due_after_fire(&row, &head, next_debounce_due_ms, now_ms);
+    let idem_key = if kind == InvocationKind::WorkflowRun {
+        None
+    } else {
+        Some(fire_idempotency_key(
+            &id,
+            head.queue_epoch,
+            from_seq,
+            to_seq,
+        ))
+    };
+    let fire = OutboundQueueFire {
+        queue: id,
+        fire_seq: head.fire_seq,
+        name: row.name.clone(),
+        seq: seq_hdr,
+        tenant: row.tenant.clone(),
+        scope: row.scope.clone(),
+        service: row.service.clone(),
+        handler: row.handler.clone(),
+        object_key: target.object_key,
+        parameter: payload,
+        limit_key: row.limit_key.clone(),
+        idempotency_key: idem_key,
+        user_headers,
+    };
+    engine
+        .queue_commit_remote_fire(
+            QueueFeedCommit {
+                queue_id: id,
+                old_due,
+                new_due,
+                head,
+                retired_chunks: vec![],
+                fired_debounce: Some((due_ms, key_hash)),
+                in_flight_inv: None,
+                key_in_flight: None,
+            },
+            fire,
+        )
+        .await?;
+    ctx.drainer.nudge();
+    cairn_store::failpoint!("turn::queue::after_fire", err);
+    Ok(QueueFireOutcome::Fired {
+        tenant,
+        items: 1,
         retired_bytes,
         more_due_now: new_due <= now_ms,
     })

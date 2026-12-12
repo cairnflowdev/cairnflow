@@ -430,6 +430,12 @@ impl Command {
                     | O::Resume(id)
                     | O::CheckIdempotency { id, .. }
                     | O::AppendChunk { id, .. }
+                    | O::EnqueueDebounced { id, .. }
+                    | O::DebounceList { id, .. }
+                    | O::DebounceGet { id, .. }
+                    | O::DebounceFlush { id, .. }
+                    | O::DebounceDelete { id, .. }
+                    | O::SingletonGet { id, .. }
                     | O::Advance { id, .. } => of_id(id),
                     O::Page { .. } | O::Counts { .. } => None,
                 }

@@ -191,6 +191,110 @@ pub enum ChunkError {
     LengthOverflow(&'static str),
 }
 
+/// Encodes one [`ChunkItem`] into `out` using the `cairnflow-qchunk/1` item layout.
+pub fn encode_item(item: &ChunkItem, out: &mut BytesMut) -> std::result::Result<(), ChunkError> {
+    out.put_u64(item.enqueued_ms);
+    out.put_u8(if item.is_json { ITEM_FLAG_JSON } else { 0 });
+
+    let key_len = u16::try_from(item.object_key.len())
+        .map_err(|_| ChunkError::LengthOverflow("object_key"))?;
+    out.put_u16(key_len);
+    out.put_slice(item.object_key.as_bytes());
+
+    let hdr_count = u16::try_from(item.headers.len())
+        .map_err(|_| ChunkError::LengthOverflow("header_count"))?;
+    out.put_u16(hdr_count);
+    for (k, v) in &item.headers {
+        let k_len = u16::try_from(k.len()).map_err(|_| ChunkError::LengthOverflow("header_key"))?;
+        let v_len =
+            u16::try_from(v.len()).map_err(|_| ChunkError::LengthOverflow("header_value"))?;
+        out.put_u16(k_len);
+        out.put_slice(k.as_bytes());
+        out.put_u16(v_len);
+        out.put_slice(v.as_bytes());
+    }
+
+    let payload_len =
+        u32::try_from(item.payload.len()).map_err(|_| ChunkError::LengthOverflow("payload"))?;
+    out.put_u32(payload_len);
+    out.put_slice(&item.payload);
+    Ok(())
+}
+
+/// Decodes one [`ChunkItem`] from `cur` using the `cairnflow-qchunk/1` item layout.
+pub fn decode_item(cur: &mut &[u8]) -> std::result::Result<ChunkItem, ChunkError> {
+    if cur.remaining() < 8 + 1 + 2 {
+        return Err(ChunkError::Truncated);
+    }
+    let enqueued_ms = cur.get_u64();
+    let item_flags = cur.get_u8();
+    if (item_flags & !ITEM_FLAG_JSON) != 0 {
+        return Err(ChunkError::UnknownItemFlags(item_flags));
+    }
+    let is_json = (item_flags & ITEM_FLAG_JSON) != 0;
+
+    let key_len = cur.get_u16() as usize;
+    if cur.remaining() < key_len {
+        return Err(ChunkError::Truncated);
+    }
+    let key_bytes = &cur[..key_len];
+    cur.advance(key_len);
+    let object_key = std::str::from_utf8(key_bytes)
+        .map_err(|_| ChunkError::InvalidUtf8)?
+        .to_string();
+
+    if cur.remaining() < 2 {
+        return Err(ChunkError::Truncated);
+    }
+    let hdr_count = cur.get_u16() as usize;
+    // Avoid unbounded allocation on corrupt header counts: each header takes >= 4 bytes.
+    if cur.remaining() < hdr_count.saturating_mul(4) {
+        return Err(ChunkError::Truncated);
+    }
+    let mut headers = Vec::with_capacity(hdr_count);
+    for _ in 0..hdr_count {
+        if cur.remaining() < 2 {
+            return Err(ChunkError::Truncated);
+        }
+        let k_len = cur.get_u16() as usize;
+        if cur.remaining() < k_len + 2 {
+            return Err(ChunkError::Truncated);
+        }
+        let k = std::str::from_utf8(&cur[..k_len])
+            .map_err(|_| ChunkError::InvalidUtf8)?
+            .to_string();
+        cur.advance(k_len);
+
+        let v_len = cur.get_u16() as usize;
+        if cur.remaining() < v_len {
+            return Err(ChunkError::Truncated);
+        }
+        let v = std::str::from_utf8(&cur[..v_len])
+            .map_err(|_| ChunkError::InvalidUtf8)?
+            .to_string();
+        cur.advance(v_len);
+        headers.push((k, v));
+    }
+
+    if cur.remaining() < 4 {
+        return Err(ChunkError::Truncated);
+    }
+    let payload_len = cur.get_u32() as usize;
+    if cur.remaining() < payload_len {
+        return Err(ChunkError::Truncated);
+    }
+    let item_payload = Bytes::copy_from_slice(&cur[..payload_len]);
+    cur.advance(payload_len);
+
+    Ok(ChunkItem {
+        enqueued_ms,
+        is_json,
+        object_key,
+        headers,
+        payload: item_payload,
+    })
+}
+
 /// Encodes `items` into the frozen `cairnflow-qchunk/1` binary envelope.
 ///
 /// When `compress` is `true`, compresses the body with zstd level 3 and sets `FLAG_ZSTD`.
@@ -209,32 +313,7 @@ pub fn encode_chunk(items: &[ChunkItem], compress: bool) -> std::result::Result<
     let mut body = BytesMut::with_capacity(body_cap);
     body.put_u32(count);
     for item in items {
-        body.put_u64(item.enqueued_ms);
-        body.put_u8(if item.is_json { ITEM_FLAG_JSON } else { 0 });
-
-        let key_len = u16::try_from(item.object_key.len())
-            .map_err(|_| ChunkError::LengthOverflow("object_key"))?;
-        body.put_u16(key_len);
-        body.put_slice(item.object_key.as_bytes());
-
-        let hdr_count = u16::try_from(item.headers.len())
-            .map_err(|_| ChunkError::LengthOverflow("header_count"))?;
-        body.put_u16(hdr_count);
-        for (k, v) in &item.headers {
-            let k_len =
-                u16::try_from(k.len()).map_err(|_| ChunkError::LengthOverflow("header_key"))?;
-            let v_len =
-                u16::try_from(v.len()).map_err(|_| ChunkError::LengthOverflow("header_value"))?;
-            body.put_u16(k_len);
-            body.put_slice(k.as_bytes());
-            body.put_u16(v_len);
-            body.put_slice(v.as_bytes());
-        }
-
-        let payload_len =
-            u32::try_from(item.payload.len()).map_err(|_| ChunkError::LengthOverflow("payload"))?;
-        body.put_u32(payload_len);
-        body.put_slice(&item.payload);
+        encode_item(item, &mut body)?;
     }
 
     let (flags, encoded_body) = if compress {
@@ -298,76 +377,7 @@ pub fn decode_chunk(raw: &[u8]) -> std::result::Result<Vec<ChunkItem>, ChunkErro
 
     let mut items = Vec::with_capacity(count as usize);
     for _ in 0..count {
-        if cur.remaining() < 8 + 1 + 2 {
-            return Err(ChunkError::Truncated);
-        }
-        let enqueued_ms = cur.get_u64();
-        let item_flags = cur.get_u8();
-        if (item_flags & !ITEM_FLAG_JSON) != 0 {
-            return Err(ChunkError::UnknownItemFlags(item_flags));
-        }
-        let is_json = (item_flags & ITEM_FLAG_JSON) != 0;
-
-        let key_len = cur.get_u16() as usize;
-        if cur.remaining() < key_len {
-            return Err(ChunkError::Truncated);
-        }
-        let key_bytes = &cur[..key_len];
-        cur.advance(key_len);
-        let object_key = std::str::from_utf8(key_bytes)
-            .map_err(|_| ChunkError::InvalidUtf8)?
-            .to_string();
-
-        if cur.remaining() < 2 {
-            return Err(ChunkError::Truncated);
-        }
-        let hdr_count = cur.get_u16() as usize;
-        // Avoid unbounded allocation on corrupt header counts: each header takes >= 4 bytes.
-        if cur.remaining() < hdr_count.saturating_mul(4) {
-            return Err(ChunkError::Truncated);
-        }
-        let mut headers = Vec::with_capacity(hdr_count);
-        for _ in 0..hdr_count {
-            if cur.remaining() < 2 {
-                return Err(ChunkError::Truncated);
-            }
-            let k_len = cur.get_u16() as usize;
-            if cur.remaining() < k_len + 2 {
-                return Err(ChunkError::Truncated);
-            }
-            let k = std::str::from_utf8(&cur[..k_len])
-                .map_err(|_| ChunkError::InvalidUtf8)?
-                .to_string();
-            cur.advance(k_len);
-
-            let v_len = cur.get_u16() as usize;
-            if cur.remaining() < v_len {
-                return Err(ChunkError::Truncated);
-            }
-            let v = std::str::from_utf8(&cur[..v_len])
-                .map_err(|_| ChunkError::InvalidUtf8)?
-                .to_string();
-            cur.advance(v_len);
-            headers.push((k, v));
-        }
-
-        if cur.remaining() < 4 {
-            return Err(ChunkError::Truncated);
-        }
-        let payload_len = cur.get_u32() as usize;
-        if cur.remaining() < payload_len {
-            return Err(ChunkError::Truncated);
-        }
-        let item_payload = Bytes::copy_from_slice(&cur[..payload_len]);
-        cur.advance(payload_len);
-
-        items.push(ChunkItem {
-            enqueued_ms,
-            is_json,
-            object_key,
-            headers,
-            payload: item_payload,
-        });
+        items.push(decode_item(&mut cur)?);
     }
 
     if cur.has_remaining() {

@@ -70,6 +70,10 @@ const SAMPLE_VIEW = {
   chunkCount: 0,
   deadLetterQueue: "ingest-dlq",
   onFailure: { service: "Alerts", handler: "onFailed", key: "ops" },
+  debounceMs: 5000,
+  debounceMaxWaitMs: 20000,
+  singletonMode: "skip",
+  pendingDebounceKeys: 0,
   createdAt: 1,
   updatedAt: 1,
 };
@@ -110,13 +114,22 @@ test("queues client CRUD, handle, scoped paths, and advance", async () => {
     batchSize: 10,
     deadLetterQueue: "ingest-dlq",
     onFailure: { service: "Alerts", handler: "onFailed", key: "ops" },
+    debounceMs: 5000,
+    debounceMaxWaitMs: 20000,
+    singletonMode: "skip",
   });
   assert.equal(created.name, "ingest");
   assert.equal(created.deadLetterQueue, "ingest-dlq");
   assert.deepEqual(created.onFailure, { service: "Alerts", handler: "onFailed", key: "ops" });
+  assert.equal(created.debounceMs, 5000);
+  assert.equal(created.debounceMaxWaitMs, 20000);
+  assert.equal(created.singletonMode, "skip");
   assert.equal(seen[0]?.method, "PUT");
   assert.equal(seen[0]?.url, "http://n1:8080/queues/ingest");
   assert.equal((seen[0]?.body as { deadLetterQueue?: string }).deadLetterQueue, "ingest-dlq");
+  assert.equal((seen[0]?.body as { debounceMs?: number }).debounceMs, 5000);
+  assert.equal((seen[0]?.body as { debounceMaxWaitMs?: number }).debounceMaxWaitMs, 20000);
+  assert.equal((seen[0]?.body as { singletonMode?: string }).singletonMode, "skip");
   assert.deepEqual((seen[0]?.body as { onFailure?: unknown }).onFailure, {
     service: "Alerts",
     handler: "onFailed",
@@ -127,13 +140,22 @@ test("queues client CRUD, handle, scoped paths, and advance", async () => {
   assert.equal(await c.queues.delete("missing"), undefined);
 
   const q = c.queue("ingest", { scope: "s1" });
-  const ack = await q.enqueue([{ body: { a: 1 } }, { body: { a: 2 } }], { matchSeq: 0 });
+  const ack = await q.enqueue(
+    [
+      { key: "doc-1", body: { a: 1 }, eventTimestampMs: 1_700_000_000_000 },
+      { body: { a: 2 } },
+    ],
+    { matchSeq: 0 },
+  );
   assert.equal(ack.endSeq, 2);
   const enqReq = seen.at(-1)!;
   assert.equal(enqReq.url, "http://n1:8080/scope/s1/queues/ingest/messages");
   assert.ok(enqReq.headers["idempotency-key"] && enqReq.headers["idempotency-key"].length >= 16);
   assert.deepEqual(enqReq.body, {
-    messages: [{ body: { a: 1 } }, { body: { a: 2 } }],
+    messages: [
+      { key: "doc-1", body: { a: 1 }, eventTimestampMs: 1_700_000_000_000 },
+      { body: { a: 2 } },
+    ],
     matchSeq: 0,
   });
 

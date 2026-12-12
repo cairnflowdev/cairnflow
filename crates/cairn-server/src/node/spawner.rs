@@ -315,6 +315,7 @@ impl RangeSpawner {
                 // the `queues/table` gate was on at open.
                 let queues = cv.queues_on();
                 let queues_dlq = cv.queues_dlq_on();
+                let queues_coalesce = cv.queues_coalesce_on();
                 let data = keeper.data();
                 cairn_store::migrate::check_range_data(partition.0, data, knows)?;
                 // Missing range-Db-level steps: they touch the manifest and the owner record,
@@ -467,6 +468,7 @@ impl RangeSpawner {
                     .with_values(values)
                     .with_queues(queues)
                     .with_queues_dlq(queues_dlq)
+                    .with_queues_coalesce(queues_coalesce)
                     .with_audit_store(Some(cairn_store::audit::AuditStore::new(
                         Arc::clone(me.stores.main().store()),
                         me.stores.main().prefix(),

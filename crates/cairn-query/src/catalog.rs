@@ -84,6 +84,22 @@ pub const TABLE_COVERAGE: &[(Table, Covered)] = &[
         Table::QueueIdempExpiry,
         Covered::Excluded("internal expiry-ordered enqueue idempotency scrub index"),
     ),
+    (
+        Table::QueueDebounce,
+        Covered::Excluded(
+            "pending keyed debounce entries; inspected via sys_queue.pending_debounce_keys and GET /queues/{name}/debounce",
+        ),
+    ),
+    (
+        Table::QueueDebounceDue,
+        Covered::Excluded("internal deadline-ordered debounce schedule index"),
+    ),
+    (
+        Table::QueueKeyInFlight,
+        Covered::Excluded(
+            "internal per-key singleton invocation pointers; inspected via GET /scope/{scope}/queues/{name}/singleton/{key}",
+        ),
+    ),
 ];
 
 /// Column docs of `sys_invocation`, in schema order.

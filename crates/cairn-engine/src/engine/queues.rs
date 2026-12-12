@@ -10,8 +10,9 @@ use {
     crate::{
         outbox::{OutboundQueueDlq, OutboundQueueFire},
         queue::{
-            next_refill_due_ms, refill_tokens, ChunkStorage, QueueChunkRow, QueueHeadRow,
-            QueueIdempRow, QueueRow, QueueRowError, RateUnit, DEFAULT_IDEMP_TTL_MS,
+            coalesce_key_hash, next_refill_due_ms, refill_tokens, ChunkStorage, DebounceRow,
+            QueueChunkRow, QueueHeadRow, QueueIdempRow, QueueRow, QueueRowError, RateUnit,
+            SingletonMode, DEFAULT_IDEMP_TTL_MS, MAX_DEBOUNCE_KEYS_PER_QUEUE,
             MAX_INLINE_CHUNKS_PER_FIRE, MAX_SEGMENT_CHUNKS_PER_FIRE, UPLOAD_FRESHNESS_MS,
         },
     },
@@ -42,6 +43,12 @@ pub struct QueueUpsert {
     pub dead_letter_queue: Option<String>,
     /// Opt-in failure callback target (RFC 0003).
     pub on_failure: Option<crate::queue::FailureTarget>,
+    /// Opt-in keyed trailing-edge debounce window in ms (`0` = off, RFC 0004).
+    pub debounce_ms: u64,
+    /// Optional anti-starvation ceiling in ms (`0` = auto, RFC 0004).
+    pub debounce_max_wait_ms: u64,
+    /// Opt-in keyed singleton execution policy (scoped queues only, RFC 0004).
+    pub singleton_mode: Option<SingletonMode>,
 }
 
 /// Outcome of [`Engine::queue_upsert`].
@@ -53,6 +60,7 @@ pub enum QueueUpsertOutcome {
     Deleting,
     Disabled,
     DlqDisabled,
+    CoalesceDisabled,
     TenantRefused(crate::TenantState),
 }
 
@@ -100,6 +108,74 @@ pub enum AppendChunkOutcome {
     },
 }
 
+/// One validated message submitted to [`Engine::queue_enqueue_debounced`].
+#[derive(Clone, Debug)]
+pub struct DebouncedItem {
+    pub key: String,
+    pub event_ts_ms: Option<u64>,
+    pub item: cairn_store::queue_chunk::ChunkItem,
+}
+
+/// Request to commit a batch of debounced messages to a queue with `debounce_ms > 0`.
+#[derive(Clone, Debug)]
+pub struct EnqueueDebouncedRequest {
+    pub expected_epoch: u64,
+    pub items: Vec<DebouncedItem>,
+    pub idempotency_hash: Option<[u8; 16]>,
+    pub idempotency_ttl_ms: Option<u64>,
+    pub match_seq: Option<u64>,
+}
+
+/// Outcome of [`Engine::queue_enqueue_debounced`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EnqueueDebouncedOutcome {
+    Committed {
+        start_seq: u64,
+        end_seq: u64,
+        tail_seq: u64,
+        /// Exact signed delta applied to `head.backlog_bytes` for ingress usage tracking.
+        net_bytes_delta: i64,
+        /// Number of incoming messages coalesced into an existing or intra-batch key.
+        coalesced_delta: u64,
+    },
+    Duplicate {
+        start_seq: u64,
+        end_seq: u64,
+        tail_seq: u64,
+    },
+    Disabled,
+    CoalesceDisabled,
+    NotFound,
+    Deleting,
+    NotDebounced,
+    EpochMismatch {
+        actual_epoch: u64,
+    },
+    TenantRefused(crate::TenantState),
+    SeqMismatch {
+        expected: u64,
+        actual: u64,
+    },
+    BacklogBytesLimit {
+        limit: u64,
+    },
+    MaxKeysLimit {
+        limit: u64,
+    },
+}
+
+/// Outcome of operational debounce mutations (`queue_debounce_flush` / `queue_debounce_delete`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DebounceOpOutcome {
+    Disabled,
+    QueueNotFound,
+    Deleting,
+    TenantRefused(crate::TenantState),
+    KeyNotFound,
+    Flushed { due_ms: u64 },
+    Deleted { encoded_bytes: u64 },
+}
+
 /// Result of [`Engine::queue_plan_feed`].
 #[derive(Clone, Debug)]
 pub enum FeedPlan {
@@ -128,20 +204,39 @@ pub enum FeedPlan {
         head: QueueHeadRow,
         next_due_ms: u64,
     },
+    DebounceWait {
+        old_due: u64,
+        head: QueueHeadRow,
+        next_due_ms: u64,
+    },
+    DebounceReady {
+        row: QueueRow,
+        old_due: u64,
+        head: QueueHeadRow,
+        due_ms: u64,
+        key_hash: [u8; 16],
+        entry: DebounceRow,
+        /// Deadline of the next pending debounce key (`u64::MAX` if none).
+        next_debounce_due_ms: u64,
+    },
     Ready {
         row: QueueRow,
         old_due: u64,
         head: QueueHeadRow,
         /// `(start_seq, row)` in ascending `start_seq` order starting at `cursor_chunk_start`.
         chunks: Vec<(u64, QueueChunkRow)>,
+        /// Earliest pending debounce deadline (`u64::MAX` if none).
+        next_debounce_due_ms: u64,
     },
 }
 
-/// Atomic state transition of a queue's head, retired chunks, and optional `QueueInFlight` row.
+/// Atomic state transition of a queue's head, retired chunks, fired debounce key, and optional
+/// `QueueInFlight` / `QueueKeyInFlight` rows.
 ///
 /// Staged either inside `Engine::create` (Path A, 1 commit), inside
 /// [`Engine::queue_commit_remote_fire`] (Path B, 1 commit with `OutboxEntry::QueueFire`), or
-/// inside [`Engine::queue_commit_attached`] (Path A when `admit` returns `Admission::Attached`).
+/// inside [`Engine::queue_commit_attached`] (Path A when `admit` returns `Admission::Attached`
+/// or `SingletonMode::Skip` drops a duplicate fire).
 #[derive(Clone, Debug)]
 pub struct QueueFeedCommit {
     pub queue_id: InvocationId,
@@ -150,8 +245,13 @@ pub struct QueueFeedCommit {
     pub head: QueueHeadRow,
     /// `(start_seq, Option<chunk_gen>)` for every chunk completely drained (`end_seq <= cursor_seq`).
     pub retired_chunks: Vec<(u64, Option<u64>)>,
+    /// When `Some((due_ms, key_hash))`, deletes the fired key from `Table::QueueDebounce` and
+    /// `Table::QueueDebounceDue` in the same commit.
+    pub fired_debounce: Option<(u64, [u8; 16])>,
     /// When `Some(inv_id)`, writes `Table::QueueInFlight(queue_id, head.queue_epoch, inv_id)`.
     pub in_flight_inv: Option<InvocationId>,
+    /// When `Some((key_hash, inv_id))`, writes `Table::QueueKeyInFlight(queue_id, epoch, key_hash)`.
+    pub key_in_flight: Option<([u8; 16], InvocationId)>,
 }
 
 /// Result of [`Engine::queue_delete_step`].
@@ -316,6 +416,13 @@ impl<S: RangeStore> Engine<S> {
         if !self.queues_dlq && (spec.dead_letter_queue.is_some() || spec.on_failure.is_some()) {
             return Ok(QueueUpsertOutcome::DlqDisabled);
         }
+        if !self.queues_coalesce
+            && (spec.debounce_ms > 0
+                || spec.debounce_max_wait_ms > 0
+                || spec.singleton_mode.is_some())
+        {
+            return Ok(QueueUpsertOutcome::CoalesceDisabled);
+        }
         let tenant = spec
             .tenant
             .as_deref()
@@ -360,6 +467,9 @@ impl<S: RangeStore> Engine<S> {
                     updated_ms: now_ms,
                     dead_letter_queue: spec.dead_letter_queue,
                     on_failure: spec.on_failure,
+                    debounce_ms: spec.debounce_ms,
+                    debounce_max_wait_ms: spec.debounce_max_wait_ms,
+                    singleton_mode: spec.singleton_mode,
                 };
                 next.hash = next.config_hash();
                 if next.hash == row.hash && next.last_error == row.last_error {
@@ -370,7 +480,8 @@ impl<S: RangeStore> Engine<S> {
                 if row.rate_per_sec > 0 {
                     head.tokens_milli = head.tokens_milli.min(cap_milli);
                 }
-                let new_due = compute_due_after_config(&row, &head, old_due, now_ms);
+                let earliest_deb = self.earliest_debounce_due(&id, &head).await?;
+                let new_due = compute_due_after_config(&row, &head, old_due, earliest_deb, now_ms);
                 let mut muts = Mutations::new();
                 self.take_audit_for(&id, &mut muts);
                 muts.put_queue(&id, &row.encode()).put_queue_head(
@@ -415,6 +526,9 @@ impl<S: RangeStore> Engine<S> {
                     updated_ms: now_ms,
                     dead_letter_queue: spec.dead_letter_queue,
                     on_failure: spec.on_failure,
+                    debounce_ms: spec.debounce_ms,
+                    debounce_max_wait_ms: spec.debounce_max_wait_ms,
+                    singleton_mode: spec.singleton_mode,
                 };
                 row.hash = row.config_hash();
                 let head = QueueHeadRow {
@@ -430,6 +544,8 @@ impl<S: RangeStore> Engine<S> {
                     in_flight: 0,
                     backlog_bytes: 0,
                     chunk_count: 0,
+                    chunk_backlog: 0,
+                    active_debounce_keys: 0,
                 };
                 let mut muts = Mutations::new();
                 self.take_audit_for(&id, &mut muts);
@@ -524,8 +640,10 @@ impl<S: RangeStore> Engine<S> {
         head.tail_seq = end_seq;
         head.backlog_bytes = head.backlog_bytes.saturating_add(req.raw_bytes);
         head.chunk_count = head.chunk_count.saturating_add(1);
+        head.chunk_backlog = head.chunk_backlog.saturating_add(req.count as u64);
         if head.cursor_chunk_start.is_none() {
             head.cursor_chunk_start = Some(start_seq);
+            head.cursor_seq = start_seq;
         }
 
         // Arm Index::QueueDue without stalling full batches or waking paused/saturated queues.
@@ -533,7 +651,7 @@ impl<S: RangeStore> Engine<S> {
             && !row.deleting
             && (row.max_in_flight == 0 || head.in_flight < row.max_in_flight)
         {
-            if head.backlog() >= row.batch_size as u64 {
+            if head.chunk_backlog >= row.batch_size as u64 {
                 let earliest = next_refill_due_ms(
                     head.tokens_milli,
                     head.last_refill_ms,
@@ -586,8 +704,251 @@ impl<S: RangeStore> Engine<S> {
         })
     }
 
-    /// Reads the queue's state and bounded active chunk metadata under the engine lock to
-    /// plan one feed turn (chunk S3 GETs happen outside the engine lock via `&Released`).
+    /// Commits a batch of keyed debounced messages into `Table::QueueDebounce` /
+    /// `Table::QueueDebounceDue` in one atomic commit (RFC 0004 §4.1).
+    pub async fn queue_enqueue_debounced(
+        &mut self,
+        id: InvocationId,
+        req: EnqueueDebouncedRequest,
+        now_ms: u64,
+    ) -> Result<EnqueueDebouncedOutcome> {
+        if !self.queues {
+            return Ok(EnqueueDebouncedOutcome::Disabled);
+        }
+        if !self.queues_coalesce {
+            return Ok(EnqueueDebouncedOutcome::CoalesceDisabled);
+        }
+        let Some((row, old_due, mut head)) = self.queue_with_head(&id).await? else {
+            return Ok(EnqueueDebouncedOutcome::NotFound);
+        };
+        if row.deleting {
+            return Ok(EnqueueDebouncedOutcome::Deleting);
+        }
+        if head.queue_epoch != req.expected_epoch {
+            return Ok(EnqueueDebouncedOutcome::EpochMismatch {
+                actual_epoch: head.queue_epoch,
+            });
+        }
+        if row.debounce_ms == 0 {
+            return Ok(EnqueueDebouncedOutcome::NotDebounced);
+        }
+        let tenant = row.tenant_id();
+        let state = self.tenant_state(&tenant);
+        if state.refuses_new_work() {
+            return Ok(EnqueueDebouncedOutcome::TenantRefused(state));
+        }
+
+        // Authoritative request-level idempotency check inside the engine lock.
+        let mut expired_idem_ts: Option<u64> = None;
+        if let Some(hash) = &req.idempotency_hash {
+            if let Some(existing) = self.queue_idempotency(&id, head.queue_epoch, hash).await? {
+                if existing.expires_at_ms > now_ms {
+                    return Ok(EnqueueDebouncedOutcome::Duplicate {
+                        start_seq: existing.start_seq,
+                        end_seq: existing.end_seq,
+                        tail_seq: head.tail_seq,
+                    });
+                }
+                expired_idem_ts = Some(existing.expires_at_ms);
+            }
+        }
+
+        if let Some(expected) = req.match_seq {
+            if expected != head.tail_seq {
+                return Ok(EnqueueDebouncedOutcome::SeqMismatch {
+                    expected,
+                    actual: head.tail_seq,
+                });
+            }
+        }
+
+        let start_seq = head.tail_seq;
+        let end_seq = start_seq.saturating_add(req.items.len() as u64);
+
+        // Pre-collapse duplicate keys within the same HTTP batch before touching SlateDB.
+        struct Collapsed {
+            item: cairn_store::queue_chunk::ChunkItem,
+            encoded_bytes: u64,
+            event_ts_ms: Option<u64>,
+            last_seq: u64,
+            batch_count: u64,
+        }
+        let mut collapsed: BTreeMap<[u8; 16], Collapsed> = BTreeMap::new();
+        let mut total_incoming_bytes: u64 = 0;
+        let mut intra_batch_coalesced: u64 = 0;
+        for (idx, d) in req.items.into_iter().enumerate() {
+            let item_seq = start_seq.saturating_add(idx as u64);
+            let encoded_bytes = cairn_store::queue_chunk::item_encoded_bytes(&d.item);
+            total_incoming_bytes = total_incoming_bytes.saturating_add(encoded_bytes);
+            let kh = coalesce_key_hash(&d.key);
+            match collapsed.get_mut(&kh) {
+                Some(entry) => {
+                    entry.batch_count = entry.batch_count.saturating_add(1);
+                    intra_batch_coalesced = intra_batch_coalesced.saturating_add(1);
+                    let stale = matches!(
+                        (entry.event_ts_ms, d.event_ts_ms),
+                        (Some(prev_ts), Some(in_ts)) if in_ts < prev_ts
+                    );
+                    if !stale {
+                        entry.item = d.item;
+                        entry.encoded_bytes = encoded_bytes;
+                        entry.event_ts_ms = d.event_ts_ms;
+                        entry.last_seq = item_seq;
+                    }
+                }
+                None => {
+                    collapsed.insert(
+                        kh,
+                        Collapsed {
+                            item: d.item,
+                            encoded_bytes,
+                            event_ts_ms: d.event_ts_ms,
+                            last_seq: item_seq,
+                            batch_count: 1,
+                        },
+                    );
+                }
+            }
+        }
+
+        let epoch = head.queue_epoch;
+        let effective_max_wait = row.effective_debounce_max_wait_ms();
+        let mut next_backlog_bytes = head.backlog_bytes;
+        let mut next_active_keys = head.active_debounce_keys;
+        let mut net_bytes_delta: i64 = 0;
+        let mut coalesced_delta: u64 = intra_batch_coalesced;
+        let mut min_new_due: u64 = u64::MAX;
+        let mut muts = Mutations::new();
+
+        for (kh, entry) in collapsed {
+            if let Some(raw) = self.writer.queue_debounce_get(&id, epoch, &kh).await? {
+                let old = decode_debounce_row(&raw)?;
+                coalesced_delta = coalesced_delta.saturating_add(1);
+                let stale = matches!(
+                    (old.event_ts_ms, entry.event_ts_ms),
+                    (Some(old_ts), Some(in_ts)) if in_ts < old_ts
+                );
+                let updated = if stale {
+                    DebounceRow {
+                        coalesced_count: old.coalesced_count.saturating_add(entry.batch_count),
+                        ..old
+                    }
+                } else {
+                    let max_due = old.first_seen_ms.saturating_add(effective_max_wait);
+                    let new_due_ms = now_ms
+                        .saturating_add(row.debounce_ms)
+                        .min(max_due)
+                        .max(now_ms);
+                    let delta = (entry.encoded_bytes as i64) - (old.encoded_bytes as i64);
+                    let candidate = if delta >= 0 {
+                        let c = next_backlog_bytes.saturating_add(delta as u64);
+                        if row.max_backlog_bytes > 0 && c > row.max_backlog_bytes {
+                            return Ok(EnqueueDebouncedOutcome::BacklogBytesLimit {
+                                limit: row.max_backlog_bytes,
+                            });
+                        }
+                        c
+                    } else {
+                        next_backlog_bytes.saturating_sub((-delta) as u64)
+                    };
+                    next_backlog_bytes = candidate;
+                    net_bytes_delta = net_bytes_delta.saturating_add(delta);
+                    if new_due_ms != old.due_ms {
+                        muts.delete_queue_debounce_due(&id, epoch, old.due_ms, &kh)
+                            .put_queue_debounce_due(&id, epoch, new_due_ms, &kh);
+                    }
+                    min_new_due = min_new_due.min(new_due_ms);
+                    DebounceRow {
+                        first_seen_ms: old.first_seen_ms,
+                        due_ms: new_due_ms,
+                        coalesced_count: old.coalesced_count.saturating_add(entry.batch_count),
+                        last_seq: entry.last_seq,
+                        encoded_bytes: entry.encoded_bytes,
+                        event_ts_ms: entry.event_ts_ms,
+                        item: entry.item,
+                    }
+                };
+                let encoded = encode_debounce_row(&updated)?;
+                muts.put_queue_debounce(&id, epoch, &kh, &encoded);
+            } else {
+                if next_active_keys >= MAX_DEBOUNCE_KEYS_PER_QUEUE {
+                    return Ok(EnqueueDebouncedOutcome::MaxKeysLimit {
+                        limit: MAX_DEBOUNCE_KEYS_PER_QUEUE,
+                    });
+                }
+                let candidate = next_backlog_bytes.saturating_add(entry.encoded_bytes);
+                if row.max_backlog_bytes > 0 && candidate > row.max_backlog_bytes {
+                    return Ok(EnqueueDebouncedOutcome::BacklogBytesLimit {
+                        limit: row.max_backlog_bytes,
+                    });
+                }
+                next_active_keys = next_active_keys.saturating_add(1);
+                next_backlog_bytes = candidate;
+                net_bytes_delta = net_bytes_delta.saturating_add(entry.encoded_bytes as i64);
+                let new_due_ms = now_ms.saturating_add(row.debounce_ms);
+                min_new_due = min_new_due.min(new_due_ms);
+                let deb = DebounceRow {
+                    first_seen_ms: now_ms,
+                    due_ms: new_due_ms,
+                    coalesced_count: entry.batch_count,
+                    last_seq: entry.last_seq,
+                    encoded_bytes: entry.encoded_bytes,
+                    event_ts_ms: entry.event_ts_ms,
+                    item: entry.item,
+                };
+                let encoded = encode_debounce_row(&deb)?;
+                muts.put_queue_debounce(&id, epoch, &kh, &encoded)
+                    .put_queue_debounce_due(&id, epoch, new_due_ms, &kh);
+            }
+        }
+
+        head.tail_seq = end_seq;
+        head.backlog_bytes = next_backlog_bytes;
+        head.active_debounce_keys = next_active_keys;
+
+        // O(1) due-time update on enqueue (RFC 0004 §4.1 step 8).
+        let new_due = if !row.paused
+            && !row.deleting
+            && (row.max_in_flight == 0 || head.in_flight < row.max_in_flight)
+            && min_new_due != u64::MAX
+        {
+            old_due.min(min_new_due)
+        } else {
+            old_due
+        };
+
+        if let Some(hash) = &req.idempotency_hash {
+            if let Some(old_exp) = expired_idem_ts {
+                muts.delete_queue_idemp_expiry(&id, epoch, old_exp, hash);
+            }
+            let ttl = req.idempotency_ttl_ms.unwrap_or(DEFAULT_IDEMP_TTL_MS);
+            let idem = QueueIdempRow {
+                start_seq,
+                end_seq,
+                expires_at_ms: now_ms.saturating_add(ttl),
+            };
+            muts.put_queue_idempotency(&id, epoch, hash, &idem.encode())
+                .put_queue_idemp_expiry(&id, epoch, idem.expires_at_ms, hash);
+        }
+        muts.put_queue_head(&id, Some(old_due), new_due, &head.encode());
+        let units = cairn_store::units::of_payload(total_incoming_bytes as usize);
+        muts.meter_units(tenant.as_str(), units);
+
+        self.writer.commit(muts).await?;
+        if new_due != u64::MAX {
+            self.queue_wake.offer(new_due);
+        }
+        Ok(EnqueueDebouncedOutcome::Committed {
+            start_seq,
+            end_seq,
+            tail_seq: head.tail_seq,
+            net_bytes_delta,
+            coalesced_delta,
+        })
+    }
+
+    /// Reads the queue's state and bounded active chunk / debounce metadata under the engine lock
+    /// to plan one feed turn (chunk S3 GETs happen outside the engine lock via `&Released`).
     pub async fn queue_plan_feed(&self, id: &InvocationId, now_ms: u64) -> Result<FeedPlan> {
         if !self.queues {
             return Ok(FeedPlan::Disabled);
@@ -601,12 +962,46 @@ impl<S: RangeStore> Engine<S> {
         if row.paused {
             return Ok(FeedPlan::Paused { old_due, head });
         }
-        if head.cursor_seq >= head.tail_seq {
+        if head.is_empty() {
             return Ok(FeedPlan::Empty { old_due, head });
         }
         if row.max_in_flight > 0 && head.in_flight >= row.max_in_flight {
             return Ok(FeedPlan::SaturatedInFlight { old_due, row, head });
         }
+
+        // Check pending debounce keys (`limit = 2` so we learn `next_debounce_due_ms` without
+        // reading back an uncommitted delete).
+        let mut next_debounce_due_ms = u64::MAX;
+        let mut due_debounce: Option<(u64, [u8; 16], u64)> = None;
+        if head.active_debounce_keys > 0 {
+            let due_rows = self
+                .writer
+                .queue_debounce_due_under(id, head.queue_epoch, 2)
+                .await?;
+            if let Some(&(due0, kh0)) = due_rows.first() {
+                if due0 <= now_ms {
+                    let next1 = due_rows.get(1).map_or(u64::MAX, |&(d, _)| d);
+                    due_debounce = Some((due0, kh0, next1));
+                } else {
+                    next_debounce_due_ms = due0;
+                }
+            }
+        }
+
+        // If only future debounce keys exist and no chunks are queued, sleep straight to due0.
+        if due_debounce.is_none() && (head.chunk_backlog == 0 || head.cursor_chunk_start.is_none())
+        {
+            return if next_debounce_due_ms != u64::MAX {
+                Ok(FeedPlan::DebounceWait {
+                    old_due,
+                    head,
+                    next_due_ms: next_debounce_due_ms,
+                })
+            } else {
+                Ok(FeedPlan::Empty { old_due, head })
+            };
+        }
+
         if row.rate_per_sec > 0 {
             let (avail, _) = refill_tokens(
                 head.tokens_milli,
@@ -631,6 +1026,31 @@ impl<S: RangeStore> Engine<S> {
                 });
             }
         }
+
+        // Fire a due debounce entry first (bounded 1-fire-per-call).
+        if let Some((due_ms, key_hash, next_deb_after)) = due_debounce {
+            let Some(raw) = self
+                .writer
+                .queue_debounce_get(id, head.queue_epoch, &key_hash)
+                .await?
+            else {
+                return Err(EngineError::Store(StoreError::Corrupt(format!(
+                    "queue {} missing debounce row for due key",
+                    cairn_store::id_hex(id)
+                ))));
+            };
+            let entry = decode_debounce_row(&raw)?;
+            return Ok(FeedPlan::DebounceReady {
+                row,
+                old_due,
+                head,
+                due_ms,
+                key_hash,
+                entry,
+                next_debounce_due_ms: next_deb_after,
+            });
+        }
+
         let Some(chunk_start) = head.cursor_chunk_start else {
             return Ok(FeedPlan::Empty { old_due, head });
         };
@@ -648,6 +1068,7 @@ impl<S: RangeStore> Engine<S> {
         };
         let first = decode_chunk_row(&first_raw)?;
         let first_end = chunk_start.saturating_add(first.count as u64);
+        let mut prev_end = first_end;
         let mut avail_items = first_end.saturating_sub(head.cursor_seq);
         let mut inline_seen = usize::from(matches!(first.storage, ChunkStorage::Inline(_)));
         let mut segment_seen = usize::from(matches!(first.storage, ChunkStorage::Segment { .. }));
@@ -661,6 +1082,11 @@ impl<S: RangeStore> Engine<S> {
                     .queue_chunks_from(id, head.queue_epoch, next_from, scan_cap)
                     .await?;
                 for (s, raw) in more {
+                    // Stop a multi-chunk batch at any sequence gap left by interleaved debounced
+                    // enqueues (live `debounceMs` toggle); the next fire advances across the gap.
+                    if s != prev_end {
+                        break;
+                    }
                     let c = decode_chunk_row(&raw)?;
                     match c.storage {
                         ChunkStorage::Inline(_) => {
@@ -676,6 +1102,7 @@ impl<S: RangeStore> Engine<S> {
                             segment_seen += 1;
                         }
                     }
+                    prev_end = s.saturating_add(c.count as u64);
                     avail_items = avail_items.saturating_add(c.count as u64);
                     chunks.push((s, c));
                     if avail_items >= row.batch_size as u64 {
@@ -690,11 +1117,12 @@ impl<S: RangeStore> Engine<S> {
             old_due,
             head,
             chunks,
+            next_debounce_due_ms,
         })
     }
 
     /// Stages a [`QueueFeedCommit`] onto `muts` (shared by Path A `Engine::create`, Path A
-    /// `Admission::Attached`, and Path B `OutboxEntry::QueueFire`).
+    /// `Admission::Attached`, `SingletonMode::Skip`, and Path B `OutboxEntry::QueueFire`).
     pub(super) fn stage_queue_feed(&self, muts: &mut Mutations, commit: &QueueFeedCommit) {
         for &(start_seq, chunk_gen) in &commit.retired_chunks {
             muts.delete_queue_chunk(&commit.queue_id, commit.head.queue_epoch, start_seq);
@@ -702,8 +1130,20 @@ impl<S: RangeStore> Engine<S> {
                 muts.delete_queue_chunk_ref(&commit.queue_id, commit.head.queue_epoch, gen);
             }
         }
+        if let Some((due_ms, key_hash)) = commit.fired_debounce {
+            muts.delete_queue_debounce(&commit.queue_id, commit.head.queue_epoch, &key_hash)
+                .delete_queue_debounce_due(
+                    &commit.queue_id,
+                    commit.head.queue_epoch,
+                    due_ms,
+                    &key_hash,
+                );
+        }
         if let Some(inv) = &commit.in_flight_inv {
             muts.put_queue_in_flight(&commit.queue_id, commit.head.queue_epoch, inv);
+        }
+        if let Some((key_hash, inv)) = &commit.key_in_flight {
+            muts.put_queue_key_in_flight(&commit.queue_id, commit.head.queue_epoch, key_hash, inv);
         }
         muts.put_queue_head(
             &commit.queue_id,
@@ -713,10 +1153,11 @@ impl<S: RangeStore> Engine<S> {
         );
     }
 
-    /// Commits a Path A `Admission::Attached` advance (invocation already existed; advances
-    /// cursor & retires chunks without writing `Table::QueueInFlight` or incrementing `in_flight`).
+    /// Commits a Path A `Admission::Attached` or `SingletonMode::Skip` advance (advances cursor
+    /// or retires a debounced key without writing `Table::QueueInFlight`/`Table::QueueKeyInFlight`).
     pub async fn queue_commit_attached(&mut self, mut commit: QueueFeedCommit) -> Result<()> {
         commit.in_flight_inv = None;
+        commit.key_in_flight = None;
         let new_due = commit.new_due;
         let mut muts = Mutations::new();
         self.stage_queue_feed(&mut muts, &commit);
@@ -735,6 +1176,7 @@ impl<S: RangeStore> Engine<S> {
         fire: crate::outbox::OutboundQueueFire,
     ) -> Result<()> {
         commit.in_flight_inv = None;
+        commit.key_in_flight = None;
         let new_due = commit.new_due;
         let key = (fire.queue, fire.fire_seq);
         let owner_pk = partition_key_of(&fire.queue);
@@ -857,7 +1299,8 @@ impl<S: RangeStore> Engine<S> {
         row.last_error = None;
         row.updated_ms = now_ms;
         row.hash = row.config_hash();
-        let new_due = compute_due_after_config(&row, &head, old_due, now_ms);
+        let earliest_deb = self.earliest_debounce_due(id, &head).await?;
+        let new_due = compute_due_after_config(&row, &head, old_due, earliest_deb, now_ms);
         let mut muts = Mutations::new();
         self.take_audit_for(id, &mut muts);
         muts.put_queue(id, &row.encode()).put_queue_head(
@@ -1008,6 +1451,39 @@ impl<S: RangeStore> Engine<S> {
                 deleted += 1;
             }
         }
+        // 5. QueueDebounce
+        if deleted < cap {
+            let deb = self
+                .writer
+                .queue_debounce_under(id, epoch, None, cap - deleted)
+                .await?;
+            for (kh, _) in deb {
+                muts.delete_queue_debounce(id, epoch, &kh);
+                deleted += 1;
+            }
+        }
+        // 6. QueueDebounceDue
+        if deleted < cap {
+            let deb_due = self
+                .writer
+                .queue_debounce_due_under(id, epoch, cap - deleted)
+                .await?;
+            for (due_ms, kh) in deb_due {
+                muts.delete_queue_debounce_due(id, epoch, due_ms, &kh);
+                deleted += 1;
+            }
+        }
+        // 7. QueueKeyInFlight
+        if deleted < cap {
+            let key_inflight = self
+                .writer
+                .queue_key_in_flight_under(id, epoch, cap - deleted)
+                .await?;
+            for (kh, _) in key_inflight {
+                muts.delete_queue_key_in_flight(id, epoch, &kh);
+                deleted += 1;
+            }
+        }
 
         if deleted == 0 {
             muts.remove_queue_head(id, old_due).delete_queue(id);
@@ -1069,8 +1545,17 @@ impl<S: RangeStore> Engine<S> {
             });
         }
 
-        head.cursor_seq = head.cursor_seq.max(end_seq).min(head.tail_seq);
+        let skipped = end_seq.saturating_sub(head.cursor_seq.max(past_start_seq));
+        head.chunk_backlog = head.chunk_backlog.saturating_sub(skipped);
         head.cursor_chunk_start = next_chunk_start;
+        head.cursor_seq = match next_chunk_start {
+            Some(next_start) => head
+                .cursor_seq
+                .max(end_seq)
+                .max(next_start)
+                .min(head.tail_seq),
+            None => head.tail_seq,
+        };
         head.backlog_bytes = head.backlog_bytes.saturating_sub(chunk.raw_bytes);
         head.chunk_count = head.chunk_count.saturating_sub(1);
         row.paused = true;
@@ -1179,7 +1664,7 @@ impl<S: RangeStore> Engine<S> {
         let new_due = if old_due == u64::MAX
             && !row.paused
             && !row.deleting
-            && head.cursor_seq < head.tail_seq
+            && !head.is_empty()
             && (row.max_in_flight == 0 || head.in_flight < row.max_in_flight)
         {
             now_ms
@@ -1223,7 +1708,7 @@ impl<S: RangeStore> Engine<S> {
         }
         head.in_flight = head.in_flight.saturating_sub(1);
         let mut new_due = old_due;
-        if old_due == u64::MAX && head.cursor_seq < head.tail_seq {
+        if old_due == u64::MAX && !head.is_empty() {
             if let Some(row) = self.queue(&queue_id).await? {
                 if !row.paused
                     && !row.deleting
@@ -1235,6 +1720,253 @@ impl<S: RangeStore> Engine<S> {
         }
         muts.put_queue_head(&queue_id, Some(old_due), new_due, &head.encode());
         Ok(new_due != u64::MAX)
+    }
+
+    /// Stages atomic compare-and-delete of `Table::QueueKeyInFlight` when a singleton-tracked
+    /// invocation transitions to terminal or is purged (RFC 0004 §4.2).
+    ///
+    /// Runs independently of `Table::QueueInFlight` so scoped queues with `max_in_flight == 0`
+    /// clean up their singleton slot immediately.
+    pub(super) async fn stage_queue_key_inflight_done(
+        &self,
+        muts: &mut Mutations,
+        (queue_id, epoch): (InvocationId, u64),
+        key_hash: [u8; 16],
+        inv_id: &InvocationId,
+    ) -> Result<()> {
+        if self
+            .writer
+            .queue_key_in_flight_get(&queue_id, epoch, &key_hash)
+            .await?
+            == Some(*inv_id)
+        {
+            muts.delete_queue_key_in_flight(&queue_id, epoch, &key_hash);
+        }
+        Ok(())
+    }
+
+    /// Stages atomic compare-and-swap of `Table::QueueKeyInFlight` (`old_inv → new_inv`) during
+    /// live `Engine::restart_in`.
+    pub(super) async fn stage_queue_key_inflight_transfer(
+        &self,
+        muts: &mut Mutations,
+        (queue_id, epoch): (InvocationId, u64),
+        key_hash: [u8; 16],
+        old_inv: &InvocationId,
+        new_inv: &InvocationId,
+    ) -> Result<()> {
+        if self
+            .writer
+            .queue_key_in_flight_get(&queue_id, epoch, &key_hash)
+            .await?
+            == Some(*old_inv)
+        {
+            muts.put_queue_key_in_flight(&queue_id, epoch, &key_hash, new_inv);
+        }
+        Ok(())
+    }
+
+    /// Checks whether a live invocation currently holds the singleton slot for `(id, epoch, key_hash)`.
+    /// Self-heals stale pointers whose referenced invocation is already terminal or purged.
+    pub async fn queue_singleton_live(
+        &self,
+        id: &InvocationId,
+        epoch: u64,
+        key_hash: &[u8; 16],
+    ) -> Result<Option<InvocationId>> {
+        let Some(inv_id) = self
+            .writer
+            .queue_key_in_flight_get(id, epoch, key_hash)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let is_live = self
+            .status(&inv_id)
+            .await?
+            .is_some_and(|s| !s.is_terminal());
+        Ok(is_live.then_some(inv_id))
+    }
+
+    /// O(1) point-GET for `GET /scope/{scope}/queues/{name}/singleton/{key}`:
+    /// `None` if queue is absent/deleting, `Some(None)` if idle, `Some(Some(inv_id))` if live.
+    pub async fn queue_singleton_get(
+        &self,
+        id: &InvocationId,
+        key: &str,
+    ) -> Result<Option<Option<InvocationId>>> {
+        let Some(row) = self.queue(id).await? else {
+            return Ok(None);
+        };
+        if row.deleting {
+            return Ok(None);
+        }
+        let kh = coalesce_key_hash(key);
+        Ok(Some(
+            self.queue_singleton_live(id, row.queue_epoch, &kh).await?,
+        ))
+    }
+
+    /// Bounded keyset listing of pending debounce keys (`GET /queues/{name}/debounce`).
+    #[allow(clippy::type_complexity)]
+    pub async fn queue_debounce_list(
+        &self,
+        id: &InvocationId,
+        after_hash: Option<[u8; 16]>,
+        limit: usize,
+    ) -> Result<Option<(Vec<([u8; 16], DebounceRow)>, Option<[u8; 16]>)>> {
+        let Some(row) = self.queue(id).await? else {
+            return Ok(None);
+        };
+        if row.deleting {
+            return Ok(None);
+        }
+        let cap = limit.clamp(1, crate::queue::MAX_DEBOUNCE_LIST_LIMIT);
+        let raw_rows = self
+            .writer
+            .queue_debounce_under(id, row.queue_epoch, after_hash.as_ref(), cap)
+            .await?;
+        let next = if raw_rows.len() == cap {
+            raw_rows.last().map(|(kh, _)| *kh)
+        } else {
+            None
+        };
+        let mut out = Vec::with_capacity(raw_rows.len());
+        for (kh, raw) in raw_rows {
+            out.push((kh, decode_debounce_row(&raw)?));
+        }
+        Ok(Some((out, next)))
+    }
+
+    /// Point-GET one pending debounce entry (`GET /queues/{name}/debounce/{key}`).
+    pub async fn queue_debounce_get(
+        &self,
+        id: &InvocationId,
+        key: &str,
+    ) -> Result<Option<Option<DebounceRow>>> {
+        let Some(row) = self.queue(id).await? else {
+            return Ok(None);
+        };
+        if row.deleting {
+            return Ok(None);
+        }
+        let kh = coalesce_key_hash(key);
+        let Some(raw) = self
+            .writer
+            .queue_debounce_get(id, row.queue_epoch, &kh)
+            .await?
+        else {
+            return Ok(Some(None));
+        };
+        Ok(Some(Some(decode_debounce_row(&raw)?)))
+    }
+
+    /// Forces a pending debounce key due immediately (`POST /queues/{name}/debounce/{key}/flush`).
+    pub async fn queue_debounce_flush(
+        &mut self,
+        id: &InvocationId,
+        key: &str,
+        now_ms: u64,
+    ) -> Result<DebounceOpOutcome> {
+        if !self.queues || !self.queues_coalesce {
+            return Ok(DebounceOpOutcome::Disabled);
+        }
+        let Some((row, old_due, head)) = self.queue_with_head(id).await? else {
+            return Ok(DebounceOpOutcome::QueueNotFound);
+        };
+        if row.deleting {
+            return Ok(DebounceOpOutcome::Deleting);
+        }
+        let state = self.tenant_state(&row.tenant_id());
+        if state.refuses_turns() {
+            return Ok(DebounceOpOutcome::TenantRefused(state));
+        }
+        let kh = coalesce_key_hash(key);
+        let epoch = head.queue_epoch;
+        let Some(raw) = self.writer.queue_debounce_get(id, epoch, &kh).await? else {
+            return Ok(DebounceOpOutcome::KeyNotFound);
+        };
+        let mut entry = decode_debounce_row(&raw)?;
+        let old_entry_due = entry.due_ms;
+        let target_due = old_entry_due.min(now_ms);
+        let mut muts = Mutations::new();
+        self.take_audit_for(id, &mut muts);
+        if target_due != old_entry_due {
+            entry.due_ms = target_due;
+            let encoded = encode_debounce_row(&entry)?;
+            muts.put_queue_debounce(id, epoch, &kh, &encoded)
+                .delete_queue_debounce_due(id, epoch, old_entry_due, &kh)
+                .put_queue_debounce_due(id, epoch, target_due, &kh);
+        }
+        let new_due = if !row.paused
+            && !row.deleting
+            && (row.max_in_flight == 0 || head.in_flight < row.max_in_flight)
+        {
+            old_due.min(target_due)
+        } else {
+            old_due
+        };
+        if new_due != old_due {
+            muts.put_queue_head(id, Some(old_due), new_due, &head.encode());
+        }
+        self.writer.commit(muts).await?;
+        if new_due != u64::MAX {
+            self.queue_wake.wake_now();
+        }
+        Ok(DebounceOpOutcome::Flushed { due_ms: target_due })
+    }
+
+    /// Discards a pending debounce key atomically (`DELETE /queues/{name}/debounce/{key}`).
+    pub async fn queue_debounce_delete(
+        &mut self,
+        id: &InvocationId,
+        key: &str,
+    ) -> Result<DebounceOpOutcome> {
+        if !self.queues || !self.queues_coalesce {
+            return Ok(DebounceOpOutcome::Disabled);
+        }
+        let Some((row, old_due, mut head)) = self.queue_with_head(id).await? else {
+            return Ok(DebounceOpOutcome::QueueNotFound);
+        };
+        if row.deleting {
+            return Ok(DebounceOpOutcome::Deleting);
+        }
+        let state = self.tenant_state(&row.tenant_id());
+        if state.refuses_turns() {
+            return Ok(DebounceOpOutcome::TenantRefused(state));
+        }
+        let kh = coalesce_key_hash(key);
+        let epoch = head.queue_epoch;
+        let Some(raw) = self.writer.queue_debounce_get(id, epoch, &kh).await? else {
+            return Ok(DebounceOpOutcome::KeyNotFound);
+        };
+        let entry = decode_debounce_row(&raw)?;
+        let encoded_bytes = entry.encoded_bytes;
+        head.active_debounce_keys = head.active_debounce_keys.saturating_sub(1);
+        head.backlog_bytes = head.backlog_bytes.saturating_sub(encoded_bytes);
+        if head.is_empty() {
+            head.backlog_bytes = 0;
+        }
+        let new_due = if head.is_empty() { u64::MAX } else { old_due };
+        let mut muts = Mutations::new();
+        self.take_audit_for(id, &mut muts);
+        muts.delete_queue_debounce(id, epoch, &kh)
+            .delete_queue_debounce_due(id, epoch, entry.due_ms, &kh)
+            .put_queue_head(id, Some(old_due), new_due, &head.encode());
+        self.writer.commit(muts).await?;
+        Ok(DebounceOpOutcome::Deleted { encoded_bytes })
+    }
+
+    /// Bounded 1-key scan returning the earliest pending debounce deadline, or `u64::MAX`.
+    async fn earliest_debounce_due(&self, id: &InvocationId, head: &QueueHeadRow) -> Result<u64> {
+        if head.active_debounce_keys == 0 {
+            return Ok(u64::MAX);
+        }
+        let rows = self
+            .writer
+            .queue_debounce_due_under(id, head.queue_epoch, 1)
+            .await?;
+        Ok(rows.first().map_or(u64::MAX, |&(due, _)| due))
     }
 
     /// Stages atomic `Table::QueueInFlight` transfer (`old_inv → new_inv`) during
@@ -1420,14 +2152,22 @@ impl<S: RangeStore> Engine<S> {
     }
 }
 
-fn compute_due_after_config(row: &QueueRow, head: &QueueHeadRow, old_due: u64, now_ms: u64) -> u64 {
-    if row.paused || row.deleting || head.cursor_seq >= head.tail_seq {
+fn compute_due_after_config(
+    row: &QueueRow,
+    head: &QueueHeadRow,
+    old_due: u64,
+    earliest_debounce_due: u64,
+    now_ms: u64,
+) -> u64 {
+    if row.paused || row.deleting || head.is_empty() {
         return u64::MAX;
     }
     if row.max_in_flight > 0 && head.in_flight >= row.max_in_flight {
         return u64::MAX;
     }
-    if head.backlog() >= row.batch_size as u64 {
+    let chunk_due = if head.chunk_backlog == 0 {
+        u64::MAX
+    } else if head.chunk_backlog >= row.batch_size as u64 {
         let earliest = next_refill_due_ms(
             head.tokens_milli,
             head.last_refill_ms,
@@ -1441,7 +2181,21 @@ fn compute_due_after_config(row: &QueueRow, head: &QueueHeadRow, old_due: u64, n
         now_ms.saturating_add(row.batch_window_ms)
     } else {
         old_due
-    }
+    };
+    let deb_due = if earliest_debounce_due != u64::MAX {
+        let refill = next_refill_due_ms(
+            head.tokens_milli,
+            head.last_refill_ms,
+            now_ms,
+            row.rate_per_sec,
+            row.burst,
+            1_000,
+        );
+        earliest_debounce_due.max(refill)
+    } else {
+        u64::MAX
+    };
+    chunk_due.min(deb_due)
 }
 
 fn fresh_nonzero_epoch() -> u64 {
@@ -1476,5 +2230,17 @@ fn decode_chunk_row(raw: &[u8]) -> Result<QueueChunkRow> {
 fn decode_idemp_row(raw: &[u8]) -> Result<QueueIdempRow> {
     QueueIdempRow::decode(raw).map_err(|e: QueueRowError| {
         EngineError::Store(StoreError::Corrupt(format!("queue idempotency row: {e}")))
+    })
+}
+
+fn decode_debounce_row(raw: &[u8]) -> Result<DebounceRow> {
+    DebounceRow::decode(raw).map_err(|e: QueueRowError| {
+        EngineError::Store(StoreError::Corrupt(format!("queue debounce row: {e}")))
+    })
+}
+
+fn encode_debounce_row(row: &DebounceRow) -> Result<Vec<u8>> {
+    row.encode().map_err(|e: QueueRowError| {
+        EngineError::Store(StoreError::Corrupt(format!("queue debounce row: {e}")))
     })
 }

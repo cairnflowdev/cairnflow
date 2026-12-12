@@ -751,8 +751,8 @@ async fn gate_steps_are_skipped_by_the_cluster_runner() {
     assert_eq!((latest_data(TAIL), latest_data(MIDDLE)), (1, 3));
     assert_eq!(
         (migrate::VERSION, migrate::KNOWS),
-        (migrate::QUIET_LEASE - 1, migrate::QUEUES_DLQ),
-        "real ledger: twelve gate steps lease/quiet, calls/prefix, calls/placement, streams/table, schedules/table, auth/keys-v2, tenants/state, audit/table, tenants/purge, values/segmented, queues/table, queues/dlq at the tail"
+        (migrate::QUIET_LEASE - 1, migrate::QUEUES_COALESCE),
+        "real ledger: thirteen gate steps lease/quiet, calls/prefix, calls/placement, streams/table, schedules/table, auth/keys-v2, tenants/state, audit/table, tenants/purge, values/segmented, queues/table, queues/dlq, queues/coalesce at the tail"
     );
 
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -1338,7 +1338,7 @@ async fn takeover_of_a_dead_bootstrapper_still_writes_the_gate() {
 }
 
 #[tokio::test]
-async fn fresh_bucket_enables_queues_and_dlq_gates_and_min_binary_14() {
+async fn fresh_bucket_enables_queues_dlq_and_coalesce_gates_and_min_binary_15() {
     let root = Path::from("");
     let fresh: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let cv = migrate::run_cluster(&fresh, &root, alone("a"), migrate::MIGRATIONS, POLL)
@@ -1348,9 +1348,11 @@ async fn fresh_bucket_enables_queues_and_dlq_gates_and_min_binary_14() {
     assert!(
         cv.queues_on()
             && cv.queues_dlq_on()
-            && cv.min_binary >= 14
+            && cv.queues_coalesce_on()
+            && cv.min_binary >= migrate::QUEUES_COALESCE
             && encoded.contains("queues=on\n")
-            && encoded.contains("queues_dlq=on\n"),
-        "expected queues=on, queues_dlq=on and min_binary >= 14 on fresh bucket, got:\n{encoded}"
+            && encoded.contains("queues_dlq=on\n")
+            && encoded.contains("queues_coalesce=on\n"),
+        "expected queues=on, queues_dlq=on, queues_coalesce=on and min_binary >= 15 on fresh bucket, got:\n{encoded}"
     );
 }

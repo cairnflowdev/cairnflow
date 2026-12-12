@@ -48,7 +48,8 @@ mod audit;
 pub use audit::AuditGuard;
 mod queues;
 pub use queues::{
-    AdvanceChunkOutcome, AppendChunkOutcome, AppendChunkRequest, DeleteStepOutcome, FeedPlan,
+    AdvanceChunkOutcome, AppendChunkOutcome, AppendChunkRequest, DebounceOpOutcome, DebouncedItem,
+    DeleteStepOutcome, EnqueueDebouncedOutcome, EnqueueDebouncedRequest, FeedPlan,
     MarkDeletingOutcome, QueueFeedCommit, QueueToggleOutcome, QueueUpsert, QueueUpsertOutcome,
 };
 mod schedules;
@@ -194,6 +195,9 @@ pub struct Engine<S: RangeStore = cairn_store::SlateDb> {
     /// The `queues/dlq` gate as it was at range open (RFC 0003).
     /// Off ⇒ `deadLetterQueue`/`onFailure` queue fields are refused and no `QueueDlq` outbox row is written.
     queues_dlq: bool,
+    /// The `queues/coalesce` gate as it was at range open (RFC 0004).
+    /// Off ⇒ `debounceMs`/`debounceMaxWaitMs`/`singletonMode` queue fields are refused.
+    queues_coalesce: bool,
     /// The segments the shell just PUT for the frame currently going through
     /// [`Self::step_sealed`] — `(sha, gen)`; empty outside that.
     sealed_fresh: Vec<([u8; 32], u64)>,
@@ -321,6 +325,7 @@ impl<S: RangeStore> Engine<S> {
             values: false,
             queues: false,
             queues_dlq: false,
+            queues_coalesce: false,
             sealed_fresh: Vec::new(),
             sealed_old_bytes: 0,
             value_store: None,
@@ -585,6 +590,18 @@ impl<S: RangeStore> Engine<S> {
     /// The `queues/dlq` gate this engine was opened with (RFC 0003).
     pub fn queues_dlq(&self) -> bool {
         self.queues_dlq
+    }
+
+    /// The cluster's `queues/coalesce` gate as it was at range open
+    /// ([`cairn_store::migrate::ClusterVersion::queues_coalesce_on`]). Off by default.
+    pub fn with_queues_coalesce(mut self, on: bool) -> Self {
+        self.queues_coalesce = on;
+        self
+    }
+
+    /// The `queues/coalesce` gate this engine was opened with (RFC 0004).
+    pub fn queues_coalesce(&self) -> bool {
+        self.queues_coalesce
     }
 
     /// The `queues/` chunk store for this range (shared with the shell for `&Released` I/O).

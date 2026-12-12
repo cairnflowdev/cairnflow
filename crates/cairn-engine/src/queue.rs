@@ -15,10 +15,12 @@ use {
     sha2::{Digest, Sha256},
 };
 
-/// Current row format version for all four queue tables (v1); `QueueRow` uses v2 only when
-/// `dead_letter_queue` or `on_failure` is set (RFC 0003, gated by `queues/dlq`).
+/// Current row format version for queue tables (v1); `QueueRow` uses v2 for RFC 0003
+/// (`queues/dlq`) and v3 for RFC 0004 (`queues/coalesce`); `QueueHeadRow` uses v2 only when
+/// `active_debounce_keys > 0` or `chunk_backlog != tail_seq - cursor_seq`.
 const ROW_VERSION: u8 = 1;
 const ROW_VERSION_V2: u8 = 2;
+const ROW_VERSION_V3: u8 = 3;
 
 /// Entry-0 header naming the queue that spawned an invocation.
 pub const HDR_QUEUE: &str = "cairnflow-queue";
@@ -40,6 +42,32 @@ pub const HDR_QUEUE_ON_FAILURE: &str = "cairnflow-queue-on-failure";
 /// Loop-prevention header stamped on every DLQ envelope and `onFailure` invocation (RFC 0003).
 /// Any invocation carrying this header never triggers downstream DLQ or `onFailure` routing.
 pub const HDR_DLQ_ORIGIN: &str = "cairnflow-dlq-origin";
+
+/// Entry-0 header reporting how many messages coalesced into a debounced fire (RFC 0004).
+pub const HDR_QUEUE_COALESCED: &str = "cairnflow-queue-coalesced";
+
+/// Entry-0 header carrying the 32-char lowercase hex coalescing key hash for singleton cleanup
+/// (`Table::QueueKeyInFlight`, RFC 0004).
+pub const HDR_QUEUE_KEY_HASH: &str = "cairnflow-queue-key-hash";
+
+/// Minimum non-zero debounce window (100 ms, RFC 0004).
+pub const MIN_DEBOUNCE_MS: u64 = 100;
+
+/// Maximum debounce window and `debounce_max_wait_ms` (24 hours, RFC 0004).
+pub const MAX_DEBOUNCE_MS: u64 = 24 * 60 * 60 * 1_000;
+
+/// Maximum encoded `ChunkItem` size stored inline in `Table::QueueDebounce` (256 KiB, RFC 0004).
+pub const MAX_DEBOUNCE_INLINE_BYTES: usize = 256 * 1024;
+
+/// Maximum concurrent pending debounce keys per queue (RFC 0004).
+pub const MAX_DEBOUNCE_KEYS_PER_QUEUE: u64 = 10_000;
+
+/// Maximum items accepted in a single HTTP enqueue request to a debounced queue (RFC 0004).
+pub const MAX_DEBOUNCE_BATCH_ITEMS: usize = 128;
+
+/// Default / max page size for `GET /queues/{name}/debounce`.
+pub const DEFAULT_DEBOUNCE_LIST_LIMIT: usize = 100;
+pub const MAX_DEBOUNCE_LIST_LIMIT: usize = 500;
 
 /// Maximum original input size embedded verbatim inside a DLQ/onFailure JSON envelope (256 KiB).
 pub const MAX_DLQ_INPUT_BYTES: usize = 256 * 1024;
@@ -121,6 +149,79 @@ pub fn enqueue_idempotency_hash(key: &str) -> [u8; 16] {
     let mut out = [0u8; 16];
     out.copy_from_slice(&d[..16]);
     out
+}
+
+/// 16-byte domain-separated hash key for `Table::QueueDebounce`, `Table::QueueDebounceDue`, and
+/// `Table::QueueKeyInFlight` (RFC 0004).
+pub fn coalesce_key_hash(key: &str) -> [u8; 16] {
+    let mut h = Sha256::new();
+    h.update(b"cairnflow-queue-coalesce-key/1");
+    h.update(key.as_bytes());
+    let d = h.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&d[..16]);
+    out
+}
+
+/// Formats a 16-byte coalescing key hash as 32 lowercase hex characters.
+pub fn format_key_hash(hash: &[u8; 16]) -> String {
+    let mut out = String::with_capacity(32);
+    for b in hash {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+/// Parses a 32-character lowercase/uppercase hex coalescing key hash.
+pub fn parse_key_hash(s: &str) -> Option<[u8; 16]> {
+    if s.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    let bytes = s.as_bytes();
+    for (i, slot) in out.iter_mut().enumerate() {
+        let hi = hex_nibble(bytes[i * 2])?;
+        let lo = hex_nibble(bytes[i * 2 + 1])?;
+        *slot = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Opt-in per-key singleton execution policy for scoped queues (RFC 0004).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SingletonMode {
+    /// Drop a new fire when an invocation for `(queue, key)` is already live.
+    Skip = 1,
+    /// Admit the replacement and stage `OutboxEntry::Cancel` for the older live invocation.
+    Cancel = 2,
+}
+
+impl SingletonMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SingletonMode::Skip => "skip",
+            SingletonMode::Cancel => "cancel",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "skip" => Some(SingletonMode::Skip),
+            "cancel" => Some(SingletonMode::Cancel),
+            _ => None,
+        }
+    }
 }
 
 /// Whether `rate_per_sec` counts fired invocations (default) or drained messages.
@@ -605,9 +706,29 @@ pub struct QueueRow {
     pub dead_letter_queue: Option<String>,
     /// Opt-in failure callback handler fired on terminal failure — RFC 0003.
     pub on_failure: Option<FailureTarget>,
+    /// Opt-in keyed trailing-edge debounce window in ms (`0` = off) — RFC 0004.
+    pub debounce_ms: u64,
+    /// Optional anti-starvation ceiling in ms (`0` = auto `min(debounce_ms * 4, MAX_DEBOUNCE_MS)`).
+    pub debounce_max_wait_ms: u64,
+    /// Opt-in keyed singleton execution policy (scoped queues only) — RFC 0004.
+    pub singleton_mode: Option<SingletonMode>,
 }
 
 impl QueueRow {
+    /// Effective maximum wait ceiling for a debounced key (`debounce_ms > 0`).
+    pub fn effective_debounce_max_wait_ms(&self) -> u64 {
+        if self.debounce_max_wait_ms > 0 {
+            self.debounce_max_wait_ms.max(self.debounce_ms)
+        } else {
+            self.debounce_ms.saturating_mul(4).min(MAX_DEBOUNCE_MS)
+        }
+    }
+
+    /// True if any RFC 0004 coalescing feature is configured on this queue.
+    pub fn uses_coalesce(&self) -> bool {
+        self.debounce_ms > 0 || self.debounce_max_wait_ms > 0 || self.singleton_mode.is_some()
+    }
+
     /// Deterministic 16-byte hash of mutable configuration fields.
     pub fn config_hash(&self) -> [u8; 16] {
         let mut b = BytesMut::new();
@@ -636,6 +757,12 @@ impl QueueRow {
                 None => b.put_u8(0),
             }
         }
+        if self.uses_coalesce() {
+            b.put_slice(b"\x00coalesce/3");
+            b.put_u64(self.debounce_ms);
+            b.put_u64(self.debounce_max_wait_ms);
+            b.put_u8(self.singleton_mode.map_or(0, |m| m as u8));
+        }
         let mut h = Sha256::new();
         h.update(b"cairnflow-queue-def/1");
         h.update(&b);
@@ -653,9 +780,15 @@ impl QueueRow {
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let v2 = self.dead_letter_queue.is_some() || self.on_failure.is_some();
-        let mut b = BytesMut::with_capacity(192);
-        b.put_u8(if v2 { ROW_VERSION_V2 } else { ROW_VERSION });
+        let ver = if self.uses_coalesce() {
+            ROW_VERSION_V3
+        } else if self.dead_letter_queue.is_some() || self.on_failure.is_some() {
+            ROW_VERSION_V2
+        } else {
+            ROW_VERSION
+        };
+        let mut b = BytesMut::with_capacity(208);
+        b.put_u8(ver);
         put_str(&mut b, &self.name);
         put_opt_str(&mut b, self.tenant.as_deref());
         put_opt_str(&mut b, self.scope.as_deref());
@@ -677,7 +810,7 @@ impl QueueRow {
         b.put_slice(&self.hash);
         b.put_u64(self.created_ms);
         b.put_u64(self.updated_ms);
-        if v2 {
+        if ver >= ROW_VERSION_V2 {
             put_opt_str(&mut b, self.dead_letter_queue.as_deref());
             match &self.on_failure {
                 Some(ft) => {
@@ -689,12 +822,17 @@ impl QueueRow {
                 None => b.put_u8(0),
             }
         }
+        if ver >= ROW_VERSION_V3 {
+            b.put_u64(self.debounce_ms);
+            b.put_u64(self.debounce_max_wait_ms);
+            b.put_u8(self.singleton_mode.map_or(0, |m| m as u8));
+        }
         b.to_vec()
     }
 
     pub fn decode(mut b: &[u8]) -> Result<Self, QueueRowError> {
         let ver = get_u8(&mut b)?;
-        if ver != ROW_VERSION && ver != ROW_VERSION_V2 {
+        if ver != ROW_VERSION && ver != ROW_VERSION_V2 && ver != ROW_VERSION_V3 {
             return Err(QueueRowError::UnknownVersion(ver));
         }
         let name = get_str(&mut b)?;
@@ -725,7 +863,7 @@ impl QueueRow {
         let hash = get_fixed::<16>(&mut b)?;
         let created_ms = get_u64(&mut b)?;
         let updated_ms = get_u64(&mut b)?;
-        let (dead_letter_queue, on_failure) = if ver == ROW_VERSION_V2 {
+        let (dead_letter_queue, on_failure) = if ver >= ROW_VERSION_V2 {
             let dlq = get_opt_str(&mut b)?;
             let on_f = match get_u8(&mut b)? {
                 0 => None,
@@ -739,6 +877,19 @@ impl QueueRow {
             (dlq, on_f)
         } else {
             (None, None)
+        };
+        let (debounce_ms, debounce_max_wait_ms, singleton_mode) = if ver >= ROW_VERSION_V3 {
+            let debounce_ms = get_u64(&mut b)?;
+            let debounce_max_wait_ms = get_u64(&mut b)?;
+            let singleton_mode = match get_u8(&mut b)? {
+                0 => None,
+                1 => Some(SingletonMode::Skip),
+                2 => Some(SingletonMode::Cancel),
+                _ => return Err(QueueRowError::Corrupt("bad singleton_mode tag")),
+            };
+            (debounce_ms, debounce_max_wait_ms, singleton_mode)
+        } else {
+            (0, 0, None)
         };
         check_eof(b)?;
         Ok(Self {
@@ -765,6 +916,9 @@ impl QueueRow {
             updated_ms,
             dead_letter_queue,
             on_failure,
+            debounce_ms,
+            debounce_max_wait_ms,
+            singleton_mode,
         })
     }
 }
@@ -782,16 +936,28 @@ pub struct QueueHeadRow {
     pub in_flight: u32,
     pub backlog_bytes: u64,
     pub chunk_count: u64,
+    /// Remaining items in `Table::QueueChunks` (equals `tail_seq - cursor_seq` for v1 queues).
+    pub chunk_backlog: u64,
+    /// Live pending keys in `Table::QueueDebounce` (RFC 0004).
+    pub active_debounce_keys: u64,
 }
 
 impl QueueHeadRow {
+    /// Total pending work across both regular chunks and pending debounce keys.
     pub fn backlog(&self) -> u64 {
-        self.tail_seq.saturating_sub(self.cursor_seq)
+        self.chunk_backlog.saturating_add(self.active_debounce_keys)
+    }
+
+    /// True when no chunk items and no pending debounce keys remain.
+    pub fn is_empty(&self) -> bool {
+        self.chunk_backlog == 0 && self.active_debounce_keys == 0
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let mut b = BytesMut::with_capacity(80);
-        b.put_u8(ROW_VERSION);
+        let v2 = self.active_debounce_keys > 0
+            || self.chunk_backlog != self.tail_seq.saturating_sub(self.cursor_seq);
+        let mut b = BytesMut::with_capacity(if v2 { 96 } else { 80 });
+        b.put_u8(if v2 { ROW_VERSION_V2 } else { ROW_VERSION });
         b.put_u64(self.queue_epoch);
         b.put_u64(self.tail_seq);
         b.put_u64(self.cursor_seq);
@@ -808,11 +974,18 @@ impl QueueHeadRow {
         b.put_u32(self.in_flight);
         b.put_u64(self.backlog_bytes);
         b.put_u64(self.chunk_count);
+        if v2 {
+            b.put_u64(self.chunk_backlog);
+            b.put_u64(self.active_debounce_keys);
+        }
         b.to_vec()
     }
 
     pub fn decode(mut b: &[u8]) -> Result<Self, QueueRowError> {
-        check_version(&mut b)?;
+        let ver = get_u8(&mut b)?;
+        if ver != ROW_VERSION && ver != ROW_VERSION_V2 {
+            return Err(QueueRowError::UnknownVersion(ver));
+        }
         let queue_epoch = get_u64(&mut b)?;
         let tail_seq = get_u64(&mut b)?;
         let cursor_seq = get_u64(&mut b)?;
@@ -827,6 +1000,11 @@ impl QueueHeadRow {
         let in_flight = get_u32(&mut b)?;
         let backlog_bytes = get_u64(&mut b)?;
         let chunk_count = get_u64(&mut b)?;
+        let (chunk_backlog, active_debounce_keys) = if ver >= ROW_VERSION_V2 {
+            (get_u64(&mut b)?, get_u64(&mut b)?)
+        } else {
+            (tail_seq.saturating_sub(cursor_seq), 0)
+        };
         check_eof(b)?;
         Ok(Self {
             queue_epoch,
@@ -839,6 +1017,78 @@ impl QueueHeadRow {
             in_flight,
             backlog_bytes,
             chunk_count,
+            chunk_backlog,
+            active_debounce_keys,
+        })
+    }
+}
+
+/// Pending debounced message stored in `Table::QueueDebounce` (`0x26`, Bulk, RFC 0004).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DebounceRow {
+    /// Leader timestamp (Unix ms) when the first message in this burst arrived.
+    pub first_seen_ms: u64,
+    /// Current scheduled fire deadline (Unix ms), mirrored in `Table::QueueDebounceDue`.
+    pub due_ms: u64,
+    /// Total messages coalesced into this pending entry (`>= 1`).
+    pub coalesced_count: u64,
+    /// Monotonic queue sequence assigned to the latest message that entered this key.
+    pub last_seq: u64,
+    /// Exact `item_encoded_bytes(&item)` counted against `QueueHeadRow::backlog_bytes`.
+    pub encoded_bytes: u64,
+    /// Optional producer event timestamp (Unix ms) for monotonic out-of-order protection.
+    pub event_ts_ms: Option<u64>,
+    /// Winning message payload, key, encoding flag, and validated headers.
+    pub item: cairn_store::queue_chunk::ChunkItem,
+}
+
+impl DebounceRow {
+    pub fn encode(&self) -> Result<Vec<u8>, QueueRowError> {
+        let mut b = BytesMut::with_capacity(64 + self.encoded_bytes as usize);
+        b.put_u8(ROW_VERSION);
+        b.put_u64(self.first_seen_ms);
+        b.put_u64(self.due_ms);
+        b.put_u64(self.coalesced_count);
+        b.put_u64(self.last_seq);
+        b.put_u64(self.encoded_bytes);
+        match self.event_ts_ms {
+            Some(ts) => {
+                b.put_u8(1);
+                b.put_u64(ts);
+            }
+            None => b.put_u8(0),
+        }
+        cairn_store::queue_chunk::encode_item(&self.item, &mut b)
+            .map_err(|_| QueueRowError::Corrupt("debounce item overflow"))?;
+        Ok(b.to_vec())
+    }
+
+    pub fn decode(mut b: &[u8]) -> Result<Self, QueueRowError> {
+        check_version(&mut b)?;
+        let first_seen_ms = get_u64(&mut b)?;
+        let due_ms = get_u64(&mut b)?;
+        let coalesced_count = get_u64(&mut b)?;
+        if coalesced_count == 0 {
+            return Err(QueueRowError::Corrupt("zero coalesced_count"));
+        }
+        let last_seq = get_u64(&mut b)?;
+        let encoded_bytes = get_u64(&mut b)?;
+        let event_ts_ms = match get_u8(&mut b)? {
+            0 => None,
+            1 => Some(get_u64(&mut b)?),
+            _ => return Err(QueueRowError::Corrupt("bad event_ts_ms flag")),
+        };
+        let item = cairn_store::queue_chunk::decode_item(&mut b)
+            .map_err(|_| QueueRowError::Corrupt("invalid debounce item"))?;
+        check_eof(b)?;
+        Ok(Self {
+            first_seen_ms,
+            due_ms,
+            coalesced_count,
+            last_seq,
+            encoded_bytes,
+            event_ts_ms,
+            item,
         })
     }
 }
@@ -1128,6 +1378,9 @@ mod tests {
             updated_ms: 2000,
             dead_letter_queue: None,
             on_failure: None,
+            debounce_ms: 0,
+            debounce_max_wait_ms: 0,
+            singleton_mode: None,
         };
         row.hash = row.config_hash();
         let enc = row.encode();
@@ -1135,10 +1388,10 @@ mod tests {
         assert_eq!(QueueRow::decode(&enc), Ok(row.clone()));
 
         let mut bad_ver = enc.clone();
-        bad_ver[0] = 3;
+        bad_ver[0] = 4;
         assert_eq!(
             QueueRow::decode(&bad_ver),
-            Err(QueueRowError::UnknownVersion(3))
+            Err(QueueRowError::UnknownVersion(4))
         );
 
         let mut row_v2 = row.clone();
@@ -1152,7 +1405,17 @@ mod tests {
         assert_ne!(row_v2.hash, row.hash);
         let enc_v2 = row_v2.encode();
         assert_eq!(enc_v2[0], ROW_VERSION_V2);
-        assert_eq!(QueueRow::decode(&enc_v2), Ok(row_v2));
+        assert_eq!(QueueRow::decode(&enc_v2), Ok(row_v2.clone()));
+
+        let mut row_v3 = row_v2.clone();
+        row_v3.debounce_ms = 5_000;
+        row_v3.debounce_max_wait_ms = 20_000;
+        row_v3.singleton_mode = Some(SingletonMode::Skip);
+        row_v3.hash = row_v3.config_hash();
+        assert_ne!(row_v3.hash, row_v2.hash);
+        let enc_v3 = row_v3.encode();
+        assert_eq!(enc_v3[0], ROW_VERSION_V3);
+        assert_eq!(QueueRow::decode(&enc_v3), Ok(row_v3));
 
         let mut trailing = enc.clone();
         trailing.push(0);
@@ -1176,8 +1439,48 @@ mod tests {
             in_flight: 3,
             backlog_bytes: 65_536,
             chunk_count: 2,
+            chunk_backlog: 60,
+            active_debounce_keys: 0,
         };
-        assert_eq!(QueueHeadRow::decode(&head.encode()), Ok(head));
+        let head_v1 = head.encode();
+        assert_eq!(head_v1[0], ROW_VERSION);
+        assert_eq!(QueueHeadRow::decode(&head_v1), Ok(head.clone()));
+
+        let mut head_deb = head.clone();
+        head_deb.active_debounce_keys = 5;
+        let head_v2 = head_deb.encode();
+        assert_eq!(head_v2[0], ROW_VERSION_V2);
+        assert_eq!(QueueHeadRow::decode(&head_v2), Ok(head_deb.clone()));
+        assert_eq!(head_deb.backlog(), 65);
+        assert!(!head_deb.is_empty());
+
+        let item = cairn_store::queue_chunk::ChunkItem {
+            enqueued_ms: 10_000,
+            is_json: true,
+            object_key: "doc-42".into(),
+            headers: vec![("x-req".into(), "abc".into())],
+            payload: Bytes::from_static(br#"{"v":2}"#),
+        };
+        let deb = DebounceRow {
+            first_seen_ms: 9_000,
+            due_ms: 15_000,
+            coalesced_count: 7,
+            last_seq: 101,
+            encoded_bytes: cairn_store::queue_chunk::item_encoded_bytes(&item),
+            event_ts_ms: Some(9_950),
+            item,
+        };
+        let deb_enc = deb.encode().unwrap();
+        assert_eq!(DebounceRow::decode(&deb_enc), Ok(deb));
+        assert_eq!(
+            DebounceRow::decode(&deb_enc[..deb_enc.len() - 1]),
+            Err(QueueRowError::Corrupt("invalid debounce item"))
+        );
+
+        let kh = coalesce_key_hash("doc-42");
+        assert_ne!(kh, enqueue_idempotency_hash("doc-42"));
+        assert_eq!(parse_key_hash(&format_key_hash(&kh)), Some(kh));
+        assert_eq!(parse_key_hash("short"), None);
 
         for storage in [
             ChunkStorage::Inline(Bytes::from_static(b"inline-bytes")),
@@ -1260,6 +1563,9 @@ mod tests {
             updated_ms: 100,
             dead_letter_queue: None,
             on_failure: None,
+            debounce_ms: 0,
+            debounce_max_wait_ms: 0,
+            singleton_mode: None,
         };
         let v1_bytes = base.encode();
         assert_eq!(

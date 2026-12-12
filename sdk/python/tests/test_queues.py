@@ -40,6 +40,10 @@ SAMPLE_VIEW = {
     "chunkCount": 0,
     "deadLetterQueue": "ingest-dlq",
     "onFailure": {"service": "Alerts", "handler": "onFailed", "key": "ops"},
+    "debounceMs": 5000,
+    "debounceMaxWaitMs": 20000,
+    "singletonMode": "skip",
+    "pendingDebounceKeys": 0,
     "createdAt": 1,
     "updatedAt": 1,
 }
@@ -86,27 +90,48 @@ class QueuesClientTest(unittest.IsolatedAsyncioTestCase):
             batch_window=0.5,
             dead_letter_queue="ingest-dlq",
             on_failure=QueueTarget("Alerts", "onFailed", key="ops"),
+            debounce_ms=5000,
+            debounce_max_wait_ms=20000,
+            singleton_mode="skip",
         )
         self.assertEqual(created["name"], "ingest")
         self.assertEqual(created.get("deadLetterQueue"), "ingest-dlq")
         self.assertEqual(created.get("onFailure"), {"service": "Alerts", "handler": "onFailed", "key": "ops"})
+        self.assertEqual(created.get("debounceMs"), 5000)
+        self.assertEqual(created.get("debounceMaxWaitMs"), 20000)
+        self.assertEqual(created.get("singletonMode"), "skip")
         self.assertEqual(seen[0][0], "PUT")
         self.assertEqual(seen[0][1], "http://n1:8080/queues/ingest")
         self.assertEqual(seen[0][3]["batchWindowMs"], 500)
         self.assertEqual(seen[0][3]["deadLetterQueue"], "ingest-dlq")
         self.assertEqual(seen[0][3]["onFailure"], {"service": "Alerts", "handler": "onFailed", "key": "ops"})
+        self.assertEqual(seen[0][3]["debounceMs"], 5000)
+        self.assertEqual(seen[0][3]["debounceMaxWaitMs"], 20000)
+        self.assertEqual(seen[0][3]["singletonMode"], "skip")
 
         self.assertIsNone(await c.queues.get("missing"))
         self.assertIsNone(await c.queues.delete("missing"))
 
         q = c.queue("ingest", scope="s1")
-        ack = await q.enqueue([{"body": {"a": 1}}, {"body": {"a": 2}}], match_seq=0)
+        ack = await q.enqueue(
+            [{"key": "doc-1", "body": {"a": 1}, "eventTimestampMs": 1_700_000_000_000}, {"body": {"a": 2}}],
+            match_seq=0,
+        )
         self.assertEqual(ack["endSeq"], 2)
         enq_method, enq_url, enq_hdrs, enq_body = seen[-1]
         self.assertEqual(enq_method, "POST")
         self.assertEqual(enq_url, "http://n1:8080/scope/s1/queues/ingest/messages")
         self.assertGreaterEqual(len(enq_hdrs["idempotency-key"]), 16)
-        self.assertEqual(enq_body, {"messages": [{"body": {"a": 1}}, {"body": {"a": 2}}], "matchSeq": 0})
+        self.assertEqual(
+            enq_body,
+            {
+                "messages": [
+                    {"key": "doc-1", "body": {"a": 1}, "eventTimestampMs": 1_700_000_000_000},
+                    {"body": {"a": 2}},
+                ],
+                "matchSeq": 0,
+            },
+        )
 
         dry = await q.advance(0)
         self.assertFalse(dry["applied"])

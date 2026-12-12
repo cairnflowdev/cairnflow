@@ -257,10 +257,23 @@ pub enum Table {
     /// background scrubber deletes strictly in expiry order in O(expired) time without
     /// scanning live rows or inflating `Region::Hot`.
     QueueIdempExpiry = 0x25,
+    /// **Pending debounced queue items** (RFC 0004):
+    /// `queue_id[24] ‖ queue_epoch(u64 BE) ‖ key_hash[16] → DebounceRow`.
+    /// Bulk region: per-key coalesced payloads skipped during derived-index rebuild.
+    QueueDebounce = 0x26,
+    /// **Due-ordered pending debounce keys** (RFC 0004):
+    /// `queue_id[24] ‖ queue_epoch(u64 BE) ‖ due_ms(u64 BE) ‖ key_hash[16] → empty`.
+    /// Bulk region: paired 1:1 with [`Table::QueueDebounce`]; earliest due time is folded
+    /// into [`Table::QueueHead`] so `Index::QueueDue` wakes the feeder without inflating `Region::Hot`.
+    QueueDebounceDue = 0x27,
+    /// **Scoped queue per-key live singleton slot** (RFC 0004):
+    /// `queue_id[24] ‖ queue_epoch(u64 BE) ‖ key_hash[16] → invocation_id[24]`.
+    /// Bulk region: bounded by live keyed runs; never read by `rebuild_derived`.
+    QueueKeyInFlight = 0x28,
 }
 
 impl Table {
-    pub const ALL: [Table; 32] = [
+    pub const ALL: [Table; 35] = [
         Table::InvocationStatus,
         Table::Journal,
         Table::State,
@@ -293,6 +306,9 @@ impl Table {
         Table::QueueChunkRefs,
         Table::QueueInFlight,
         Table::QueueIdempExpiry,
+        Table::QueueDebounce,
+        Table::QueueDebounceDue,
+        Table::QueueKeyInFlight,
     ];
 
     pub fn from_u8(b: u8) -> Option<Self> {
@@ -349,7 +365,10 @@ pub const fn region_of(table: Table) -> Region {
         | Table::QueueChunks
         | Table::QueueIdempotency
         | Table::QueueChunkRefs
-        | Table::QueueIdempExpiry => Region::Bulk,
+        | Table::QueueIdempExpiry
+        | Table::QueueDebounce
+        | Table::QueueDebounceDue
+        | Table::QueueKeyInFlight => Region::Bulk,
         _ => Region::Hot,
     }
 }
@@ -2205,6 +2224,93 @@ pub fn parse_queue_in_flight(key: &[u8]) -> Option<(InvocationId, u64, Invocatio
     c.is_empty().then_some((id, epoch, inv))
 }
 
+/// Pending debounced queue item row: `queue_debounce | queue_id | queue_epoch(u64 BE) | key_hash[16]`.
+pub fn queue_debounce(id: &InvocationId, epoch: u64, key_hash: &[u8; 16]) -> Vec<u8> {
+    let mut r = BytesMut::with_capacity(ID_LEN + 8 + 16);
+    r.put_slice(id);
+    r.put_u64(epoch);
+    r.put_slice(key_hash);
+    entity(own(id), Table::QueueDebounce, &r)
+}
+
+/// Prefix for every pending debounce row of `(queue_id, queue_epoch)`.
+pub fn queue_debounce_prefix(id: &InvocationId, epoch: u64) -> Vec<u8> {
+    let mut r = BytesMut::with_capacity(ID_LEN + 8);
+    r.put_slice(id);
+    r.put_u64(epoch);
+    entity(own(id), Table::QueueDebounce, &r)
+}
+
+/// `(queue_id, queue_epoch, key_hash)` from a [`Table::QueueDebounce`] key.
+pub fn parse_queue_debounce(key: &[u8]) -> Option<(InvocationId, u64, [u8; 16])> {
+    let mut c = Cursor(entity_body(key, Table::QueueDebounce)?);
+    let id = c.id()?;
+    let epoch = c.u64()?;
+    let hash: [u8; 16] = c.take(16)?.try_into().ok()?;
+    c.is_empty().then_some((id, epoch, hash))
+}
+
+/// Due-ordered pending debounce row:
+/// `queue_debounce_due | queue_id | queue_epoch(u64 BE) | due_ms(u64 BE) | key_hash[16]`.
+pub fn queue_debounce_due(
+    id: &InvocationId,
+    epoch: u64,
+    due_ms: u64,
+    key_hash: &[u8; 16],
+) -> Vec<u8> {
+    let mut r = BytesMut::with_capacity(ID_LEN + 8 + 8 + 16);
+    r.put_slice(id);
+    r.put_u64(epoch);
+    r.put_u64(due_ms);
+    r.put_slice(key_hash);
+    entity(own(id), Table::QueueDebounceDue, &r)
+}
+
+/// Prefix for every due-ordered debounce row of `(queue_id, queue_epoch)`.
+pub fn queue_debounce_due_prefix(id: &InvocationId, epoch: u64) -> Vec<u8> {
+    let mut r = BytesMut::with_capacity(ID_LEN + 8);
+    r.put_slice(id);
+    r.put_u64(epoch);
+    entity(own(id), Table::QueueDebounceDue, &r)
+}
+
+/// `(queue_id, queue_epoch, due_ms, key_hash)` from a [`Table::QueueDebounceDue`] key.
+pub fn parse_queue_debounce_due(key: &[u8]) -> Option<(InvocationId, u64, u64, [u8; 16])> {
+    let mut c = Cursor(entity_body(key, Table::QueueDebounceDue)?);
+    let id = c.id()?;
+    let epoch = c.u64()?;
+    let due_ms = c.u64()?;
+    let hash: [u8; 16] = c.take(16)?.try_into().ok()?;
+    c.is_empty().then_some((id, epoch, due_ms, hash))
+}
+
+/// Scoped queue per-key live singleton slot:
+/// `queue_key_in_flight | queue_id | queue_epoch(u64 BE) | key_hash[16]`.
+pub fn queue_key_in_flight(id: &InvocationId, epoch: u64, key_hash: &[u8; 16]) -> Vec<u8> {
+    let mut r = BytesMut::with_capacity(ID_LEN + 8 + 16);
+    r.put_slice(id);
+    r.put_u64(epoch);
+    r.put_slice(key_hash);
+    entity(own(id), Table::QueueKeyInFlight, &r)
+}
+
+/// Prefix for every per-key singleton slot of `(queue_id, queue_epoch)`.
+pub fn queue_key_in_flight_prefix(id: &InvocationId, epoch: u64) -> Vec<u8> {
+    let mut r = BytesMut::with_capacity(ID_LEN + 8);
+    r.put_slice(id);
+    r.put_u64(epoch);
+    entity(own(id), Table::QueueKeyInFlight, &r)
+}
+
+/// `(queue_id, queue_epoch, key_hash)` from a [`Table::QueueKeyInFlight`] key.
+pub fn parse_queue_key_in_flight(key: &[u8]) -> Option<(InvocationId, u64, [u8; 16])> {
+    let mut c = Cursor(entity_body(key, Table::QueueKeyInFlight)?);
+    let id = c.id()?;
+    let epoch = c.u64()?;
+    let hash: [u8; 16] = c.take(16)?.try_into().ok()?;
+    c.is_empty().then_some((id, epoch, hash))
+}
+
 /// Queue due index row: `due_ms(u64 BE) | queue_id[24]`.
 pub fn ix_queue_due(due_ms: u64, id: &InvocationId) -> Vec<u8> {
     index(Index::QueueDue, &due_id(due_ms, id))
@@ -2640,7 +2746,10 @@ pub fn row_owner(key: &[u8]) -> RowOwner<'_> {
             | Table::QueueIdempotency
             | Table::QueueChunkRefs
             | Table::QueueInFlight
-            | Table::QueueIdempExpiry => by_id(Cursor(body).id()),
+            | Table::QueueIdempExpiry
+            | Table::QueueDebounce
+            | Table::QueueDebounceDue
+            | Table::QueueKeyInFlight => by_id(Cursor(body).id()),
         };
     }
     if Region::of_key(key) != Some(Region::Derived) || key.len() < INDEX_HEADER_LEN {
@@ -2884,6 +2993,9 @@ mod tests {
             queue_idemp_expiry(&A, 1, 500, &[2; 16]),
             queue_chunk_ref(&A, 1, 7),
             queue_in_flight(&A, 1, &B),
+            queue_debounce(&A, 1, &[5; 16]),
+            queue_debounce_due(&A, 1, 900, &[5; 16]),
+            queue_key_in_flight(&A, 1, &[6; 16]),
         ]
     }
 
@@ -3094,6 +3206,9 @@ mod tests {
                     | Table::QueueIdempotency
                     | Table::QueueChunkRefs
                     | Table::QueueIdempExpiry
+                    | Table::QueueDebounce
+                    | Table::QueueDebounceDue
+                    | Table::QueueKeyInFlight
             ) {
                 Region::Bulk
             } else {

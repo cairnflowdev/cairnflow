@@ -928,6 +928,91 @@ impl Mutations {
         self.delete("queue_in_flight", keyspace::queue_in_flight(id, epoch, inv))
     }
 
+    /// Writes a [`Table::QueueDebounce`] row at `(id, epoch, key_hash)`.
+    pub fn put_queue_debounce(
+        &mut self,
+        id: &InvocationId,
+        epoch: u64,
+        key_hash: &[u8; 16],
+        val: &[u8],
+    ) -> &mut Self {
+        self.put(
+            "queue_debounce",
+            keyspace::queue_debounce(id, epoch, key_hash),
+            val,
+        )
+    }
+
+    /// Deletes a [`Table::QueueDebounce`] row at `(id, epoch, key_hash)`.
+    pub fn delete_queue_debounce(
+        &mut self,
+        id: &InvocationId,
+        epoch: u64,
+        key_hash: &[u8; 16],
+    ) -> &mut Self {
+        self.delete(
+            "queue_debounce",
+            keyspace::queue_debounce(id, epoch, key_hash),
+        )
+    }
+
+    /// Writes a [`Table::QueueDebounceDue`] row at `(id, epoch, due_ms, key_hash)`.
+    pub fn put_queue_debounce_due(
+        &mut self,
+        id: &InvocationId,
+        epoch: u64,
+        due_ms: u64,
+        key_hash: &[u8; 16],
+    ) -> &mut Self {
+        self.put(
+            "queue_debounce_due",
+            keyspace::queue_debounce_due(id, epoch, due_ms, key_hash),
+            b"",
+        )
+    }
+
+    /// Deletes a [`Table::QueueDebounceDue`] row at `(id, epoch, due_ms, key_hash)`.
+    pub fn delete_queue_debounce_due(
+        &mut self,
+        id: &InvocationId,
+        epoch: u64,
+        due_ms: u64,
+        key_hash: &[u8; 16],
+    ) -> &mut Self {
+        self.delete(
+            "queue_debounce_due",
+            keyspace::queue_debounce_due(id, epoch, due_ms, key_hash),
+        )
+    }
+
+    /// Writes a [`Table::QueueKeyInFlight`] row mapping `(id, epoch, key_hash)` to `inv`.
+    pub fn put_queue_key_in_flight(
+        &mut self,
+        id: &InvocationId,
+        epoch: u64,
+        key_hash: &[u8; 16],
+        inv: &InvocationId,
+    ) -> &mut Self {
+        self.put(
+            "queue_key_in_flight",
+            keyspace::queue_key_in_flight(id, epoch, key_hash),
+            inv,
+        )
+    }
+
+    /// Deletes a [`Table::QueueKeyInFlight`] row at `(id, epoch, key_hash)`.
+    pub fn delete_queue_key_in_flight(
+        &mut self,
+        id: &InvocationId,
+        epoch: u64,
+        key_hash: &[u8; 16],
+    ) -> &mut Self {
+        self.delete(
+            "queue_key_in_flight",
+            keyspace::queue_key_in_flight(id, epoch, key_hash),
+        )
+    }
+
     /// Schedules the cleanup of a completed invocation (retention).
     ///
     /// MUST be in the same commit as the completed status: split apart, a death right

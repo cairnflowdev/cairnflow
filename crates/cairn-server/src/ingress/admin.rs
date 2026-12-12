@@ -389,6 +389,7 @@ pub(super) async fn cluster_version(
         "values": cv.values_on(),
         "queues": cv.queues_on(),
         "queuesDlq": cv.queues_dlq_on(),
+        "queuesCoalesce": cv.queues_coalesce_on(),
         "upgrading": cv.upgrading.as_ref().map(|u| serde_json::json!({
             "from": u.from,
             "to": u.to,

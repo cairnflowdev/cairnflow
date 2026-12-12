@@ -96,6 +96,16 @@ pub(super) enum Code {
     QueuesDisabled,
     /// `409`: the `queues/dlq` gate is not enabled (RFC 0003).
     QueuesDlqDisabled,
+    /// `409`: the `queues/coalesce` gate is not enabled (RFC 0004).
+    QueuesCoalesceDisabled,
+    /// `400`: `singletonMode` requires a scoped queue (RFC 0004).
+    SingletonRequiresScope,
+    /// `400`: invalid queue configuration (RFC 0004).
+    InvalidQueueConfig,
+    /// `400`: debounced queue item lacks a coalescing key (RFC 0004).
+    MissingDebounceKey,
+    /// `400`: singleton queue item lacks a coalescing key (RFC 0004).
+    MissingSingletonKey,
     /// `409`: the queue is currently being deleted.
     QueueDeleting,
     /// `409`: the tenant has reached `max-queues=`.
@@ -162,6 +172,11 @@ impl Code {
             Code::SchedulesDisabled => crate::schedules::SCHEDULES_DISABLED,
             Code::QueuesDisabled => crate::queues::QUEUES_DISABLED,
             Code::QueuesDlqDisabled => crate::queues::QUEUES_DLQ_DISABLED,
+            Code::QueuesCoalesceDisabled => crate::queues::QUEUES_COALESCE_DISABLED,
+            Code::SingletonRequiresScope => crate::queues::SINGLETON_REQUIRES_SCOPE,
+            Code::InvalidQueueConfig => crate::queues::INVALID_QUEUE_CONFIG,
+            Code::MissingDebounceKey => crate::queues::MISSING_DEBOUNCE_KEY,
+            Code::MissingSingletonKey => crate::queues::MISSING_SINGLETON_KEY,
             Code::QueueDeleting => crate::queues::QUEUE_DELETING,
             Code::QueuesLimit => "queues_limit",
             Code::QueueBytesLimit => "queue_bytes_limit",

@@ -69,6 +69,12 @@ impl<S: RangeStore> Engine<S> {
                 {
                     wake_queue = true;
                 }
+                if self.queues_coalesce {
+                    if let Some(key_hash) = queue_key_hash_of(first) {
+                        self.stage_queue_key_inflight_done(&mut muts, origin, key_hash, id)
+                            .await?;
+                    }
+                }
             }
         }
         if let Some(first) = &first {
@@ -446,14 +452,16 @@ impl<S: RangeStore> Engine<S> {
         // copy's ids under either rule; copying the mark keeps the rule from
         // depending on that.
         msg.headers.retain(|h| h.key != HDR_RESTARTED_FROM);
-        // When restarting an already-terminal invocation, drop `cairnflow-queue-origin` and
-        // failure-routing headers so manual replays are neither tracked against `max_in_flight`
-        // nor double-routed to DLQ/`onFailure`.
+        // When restarting an already-terminal invocation, drop `cairnflow-queue-origin`,
+        // coalescing headers, and failure-routing headers so manual replays are neither tracked
+        // against `max_in_flight` / singleton slots nor double-routed to DLQ/`onFailure`.
         if status.is_terminal() {
             msg.headers.retain(|h| {
                 h.key != crate::queue::HDR_QUEUE_ORIGIN
                     && h.key != crate::queue::HDR_QUEUE_DLQ
                     && h.key != crate::queue::HDR_QUEUE_ON_FAILURE
+                    && h.key != crate::queue::HDR_QUEUE_KEY_HASH
+                    && h.key != crate::queue::HDR_QUEUE_COALESCED
             });
         }
         msg.headers.push(pb::Header {
@@ -548,11 +556,19 @@ impl<S: RangeStore> Engine<S> {
             if let Some(d) = &pinned_old {
                 muts.unpin_deployment(old, d);
             }
-            // Transfer scoped queue in-flight ownership atomically from old → new without
-            // decrementing `in_flight`, preserving `max_in_flight` while `new` runs.
+            // Transfer scoped queue in-flight and singleton ownership atomically from old → new
+            // without decrementing `in_flight`, preserving `max_in_flight` and singleton slots.
             if let Some(origin) = queue_origin_of(&first) {
                 self.stage_queue_inflight_transfer(&mut muts, origin, old, new)
                     .await?;
+                if self.queues_coalesce {
+                    if let Some(key_hash) = queue_key_hash_of(&first) {
+                        self.stage_queue_key_inflight_transfer(
+                            &mut muts, origin, key_hash, old, new,
+                        )
+                        .await?;
+                    }
+                }
             }
             if let Some(slot) = self.vqueue_of(old).await? {
                 muts.pop_vqueue(&slot.queue, slot.stage, slot.seq, old);
@@ -739,6 +755,12 @@ impl<S: RangeStore> Engine<S> {
                 .await?
             {
                 wake_queue = true;
+            }
+            if self.queues_coalesce {
+                if let Some(key_hash) = first.as_ref().and_then(queue_key_hash_of) {
+                    self.stage_queue_key_inflight_done(&mut muts, origin, key_hash, id)
+                        .await?;
+                }
             }
         }
         if let Some(first_entry) = &first {

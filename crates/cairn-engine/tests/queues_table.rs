@@ -61,6 +61,9 @@ fn spec(name: &str, tenant: Option<&str>, scope: Option<&str>) -> QueueUpsert {
         paused: None,
         dead_letter_queue: None,
         on_failure: None,
+        debounce_ms: 0,
+        debounce_max_wait_ms: 0,
+        singleton_mode: None,
     }
 }
 
@@ -321,6 +324,7 @@ async fn exercise_queue_lifecycle<S: RangeStore>(mut eng: Engine<S>) {
     // 5. Commit attached retires the segment chunk and deletes its QueueChunkRefs row.
     let (cur_due, mut cur_head) = eng.queue_head(&qid).await.unwrap().unwrap();
     cur_head.cursor_seq = 4;
+    cur_head.chunk_backlog = 0;
     cur_head.cursor_chunk_start = None;
     cur_head.backlog_bytes = 0;
     cur_head.chunk_count = 0;
@@ -330,7 +334,9 @@ async fn exercise_queue_lifecycle<S: RangeStore>(mut eng: Engine<S>) {
         new_due: u64::MAX,
         head: cur_head,
         retired_chunks: vec![(2, Some(42))],
+        fired_debounce: None,
         in_flight_inv: None,
+        key_in_flight: None,
     })
     .await
     .unwrap();
@@ -553,7 +559,9 @@ async fn queue_in_flight_lifecycle_finish_cancel_restart_migrate_purge_and_recon
                         new_due: u64::MAX,
                         head,
                         retired_chunks: vec![],
+                        fired_debounce: None,
                         in_flight_inv: Some(inv_id),
+                        key_in_flight: None,
                     }),
                 }),
                 ..Default::default()
@@ -678,4 +686,163 @@ async fn queue_in_flight_lifecycle_finish_cancel_restart_migrate_purge_and_recon
     let (due_healed, head_healed) = eng.queue_head(&qid).await.unwrap().unwrap();
     assert_eq!(head_healed.in_flight, 0);
     assert_eq!(due_healed, 14_000);
+}
+
+#[tokio::test]
+async fn debounce_and_singleton_engine_paths_work_on_model_and_slatedb() {
+    async fn run<S: RangeStore>(mut eng: Engine<S>) {
+        let acme = TenantId::new("acme").unwrap();
+        let scope = Scope::new("s1").unwrap();
+        let qid = cairn_store::queue_id(&acme, Some(&scope), "deb");
+
+        // Gate off rejects coalesce fields.
+        let mut s = spec("deb", Some("acme"), Some("s1"));
+        s.batch_size = 1;
+        s.batch_window_ms = 0;
+        s.max_in_flight = 0;
+        s.debounce_ms = 500;
+        s.debounce_max_wait_ms = 2_000;
+        s.singleton_mode = Some(cairn_engine::queue::SingletonMode::Skip);
+        assert_eq!(
+            eng.queue_upsert(qid, s.clone(), 1_000).await.unwrap(),
+            QueueUpsertOutcome::CoalesceDisabled
+        );
+
+        eng = eng.with_queues_coalesce(true);
+        let QueueUpsertOutcome::Created(row, _) = eng.queue_upsert(qid, s, 1_000).await.unwrap()
+        else {
+            panic!("expected Created");
+        };
+        let epoch = row.queue_epoch;
+
+        let mk_item = |key: &str, body: &'static [u8], event_ts_ms: Option<u64>| {
+            cairn_engine::DebouncedItem {
+                key: key.into(),
+                event_ts_ms,
+                item: cairn_store::queue_chunk::ChunkItem {
+                    enqueued_ms: 1_000,
+                    is_json: true,
+                    object_key: key.into(),
+                    headers: vec![],
+                    payload: Bytes::from_static(body),
+                },
+            }
+        };
+
+        // Enqueue intra-batch duplicates + distinct key + out-of-order event_ts_ms guard.
+        let out1 = eng
+            .queue_enqueue_debounced(
+                qid,
+                cairn_engine::EnqueueDebouncedRequest {
+                    expected_epoch: epoch,
+                    items: vec![
+                        mk_item("doc-1", br#"{"v":2}"#, Some(200)),
+                        mk_item("doc-1", br#"{"v":1}"#, Some(100)), // stale out-of-order -> ignored
+                        mk_item("doc-2", br#"{"v":10}"#, None),
+                    ],
+                    idempotency_hash: Some(enqueue_idempotency_hash("req-deb-1")),
+                    idempotency_ttl_ms: None,
+                    match_seq: Some(0),
+                },
+                1_000,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            out1,
+            cairn_engine::EnqueueDebouncedOutcome::Committed {
+                start_seq: 0,
+                end_seq: 3,
+                tail_seq: 3,
+                coalesced_delta: 1,
+                ..
+            }
+        ));
+
+        // Out-of-order second enqueue preserves newer payload while incrementing coalesced_count.
+        let out2 = eng
+            .queue_enqueue_debounced(
+                qid,
+                cairn_engine::EnqueueDebouncedRequest {
+                    expected_epoch: epoch,
+                    items: vec![mk_item("doc-1", br#"{"v":0}"#, Some(50))],
+                    idempotency_hash: None,
+                    idempotency_ttl_ms: None,
+                    match_seq: Some(3),
+                },
+                1_100,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            out2,
+            cairn_engine::EnqueueDebouncedOutcome::Committed {
+                start_seq: 3,
+                end_seq: 4,
+                coalesced_delta: 1,
+                ..
+            }
+        ));
+
+        let got = eng
+            .queue_debounce_get(&qid, "doc-1")
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.item.payload.as_ref(), br#"{"v":2}"#);
+        assert_eq!(got.coalesced_count, 3);
+        assert_eq!(got.due_ms, 1_500);
+
+        // Before deadline: DebounceWait.
+        assert!(matches!(
+            eng.queue_plan_feed(&qid, 1_200).await.unwrap(),
+            FeedPlan::DebounceWait {
+                next_due_ms: 1_500,
+                ..
+            }
+        ));
+
+        // Operational flush moves doc-2 due to now (1_250) and wakes immediately.
+        assert_eq!(
+            eng.queue_debounce_flush(&qid, "doc-2", 1_250)
+                .await
+                .unwrap(),
+            cairn_engine::DebounceOpOutcome::Flushed { due_ms: 1_250 }
+        );
+        let plan = eng.queue_plan_feed(&qid, 1_250).await.unwrap();
+        let FeedPlan::DebounceReady {
+            due_ms,
+            key_hash,
+            entry,
+            next_debounce_due_ms,
+            ..
+        } = plan
+        else {
+            panic!("expected DebounceReady, got {plan:?}");
+        };
+        assert_eq!(due_ms, 1_250);
+        assert_eq!(entry.item.object_key, "doc-2");
+        assert_eq!(next_debounce_due_ms, 1_500);
+
+        // Operational delete discards doc-1 and decrements active_debounce_keys.
+        let del = eng.queue_debounce_delete(&qid, "doc-1").await.unwrap();
+        assert!(matches!(
+            del,
+            cairn_engine::DebounceOpOutcome::Deleted { encoded_bytes } if encoded_bytes > 0
+        ));
+        assert_eq!(
+            eng.queue_head(&qid)
+                .await
+                .unwrap()
+                .unwrap()
+                .1
+                .active_debounce_keys,
+            1
+        );
+        let _ = key_hash;
+    }
+
+    run(open_model().await).await;
+    run(open_slate().await).await;
 }

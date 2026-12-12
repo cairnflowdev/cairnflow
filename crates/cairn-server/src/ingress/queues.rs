@@ -10,10 +10,13 @@ use {
     base64::Engine as _,
     cairn_engine::{
         queue::{
-            enqueue_idempotency_hash, ChunkStorage, RateUnit, DEFAULT_MAX_BATCH_BYTES,
-            MAX_BATCH_SIZE,
+            enqueue_idempotency_hash, format_key_hash, parse_key_hash, ChunkStorage, DebounceRow,
+            RateUnit, SingletonMode, DEFAULT_DEBOUNCE_LIST_LIMIT, DEFAULT_MAX_BATCH_BYTES,
+            MAX_BATCH_SIZE, MAX_DEBOUNCE_BATCH_ITEMS, MAX_DEBOUNCE_INLINE_BYTES,
+            MAX_DEBOUNCE_LIST_LIMIT,
         },
-        AdvanceChunkOutcome, AppendChunkOutcome, AppendChunkRequest,
+        AdvanceChunkOutcome, AppendChunkOutcome, AppendChunkRequest, DebounceOpOutcome,
+        DebouncedItem, EnqueueDebouncedOutcome, EnqueueDebouncedRequest,
     },
     cairn_store::queue_chunk::{
         encode_chunk, encode_chunk_async, ChunkItem, QueueChunkRef, INLINE_THRESHOLD_BYTES,
@@ -167,6 +170,12 @@ struct PutQueueBody {
     dead_letter_queue: Option<String>,
     #[serde(default, alias = "on_failure")]
     on_failure: Option<QueueTargetBody>,
+    #[serde(default, alias = "debounce_ms")]
+    debounce_ms: u64,
+    #[serde(default, alias = "debounce_max_wait_ms")]
+    debounce_max_wait_ms: u64,
+    #[serde(default, alias = "singleton_mode")]
+    singleton_mode: Option<String>,
 }
 
 fn parse_put_body(
@@ -253,6 +262,15 @@ fn parse_put_body(
         }
         None => None,
     };
+    let singleton_mode = match b.singleton_mode.as_deref() {
+        None => None,
+        Some(s) if s.trim().is_empty() => None,
+        Some(s) => Some(SingletonMode::parse(s).ok_or_else(|| {
+            bad(format!(
+                "singletonMode {s:?} is invalid; choose \"skip\" or \"cancel\""
+            ))
+        })?),
+    };
     Ok(PutQueue {
         tenant: tenant.clone(),
         scope,
@@ -271,6 +289,9 @@ fn parse_put_body(
         paused: b.paused,
         dead_letter_queue,
         on_failure,
+        debounce_ms: b.debounce_ms,
+        debounce_max_wait_ms: b.debounce_max_wait_ms,
+        singleton_mode,
     })
 }
 
@@ -300,9 +321,15 @@ fn render(v: &QueueView) -> serde_json::Value {
         "inFlight": h.in_flight,
         "backlogBytes": h.backlog_bytes,
         "chunkCount": h.chunk_count,
+        "debounceMs": r.debounce_ms,
+        "debounceMaxWaitMs": r.debounce_max_wait_ms,
+        "pendingDebounceKeys": h.active_debounce_keys,
         "createdAt": r.created_ms,
         "updatedAt": r.updated_ms,
     });
+    if let Some(m) = r.singleton_mode {
+        out["singletonMode"] = m.as_str().into();
+    }
     if let Some(s) = &r.scope {
         out["scope"] = s.clone().into();
     }
@@ -359,6 +386,21 @@ async fn ask(
             }
             Some(crate::queues::QUEUES_DLQ_DISABLED) => {
                 ApiError::coded(status, Code::QueuesDlqDisabled, message)
+            }
+            Some(crate::queues::QUEUES_COALESCE_DISABLED) => {
+                ApiError::coded(status, Code::QueuesCoalesceDisabled, message)
+            }
+            Some(crate::queues::SINGLETON_REQUIRES_SCOPE) => {
+                ApiError::coded(status, Code::SingletonRequiresScope, message)
+            }
+            Some(crate::queues::INVALID_QUEUE_CONFIG) => {
+                ApiError::coded(status, Code::InvalidQueueConfig, message)
+            }
+            Some(crate::queues::MISSING_DEBOUNCE_KEY) => {
+                ApiError::coded(status, Code::MissingDebounceKey, message)
+            }
+            Some(crate::queues::MISSING_SINGLETON_KEY) => {
+                ApiError::coded(status, Code::MissingSingletonKey, message)
             }
             Some(crate::queues::QUEUE_DELETING) => {
                 ApiError::coded(status, Code::QueueDeleting, message)
@@ -767,6 +809,8 @@ struct EnqueueItemBody {
     body: Option<Box<serde_json::value::RawValue>>,
     #[serde(alias = "body_base64")]
     body_base64: Option<String>,
+    #[serde(default, alias = "event_timestamp_ms")]
+    event_timestamp_ms: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -905,6 +949,7 @@ async fn enqueue_inner(
     }
 
     let mut messages = Vec::with_capacity(req.messages.len());
+    let mut event_timestamps = Vec::with_capacity(req.messages.len());
     for (idx, m) in req.messages.into_iter().enumerate() {
         let (is_json, payload) = match (m.body, m.body_base64) {
             (Some(_), Some(_)) => {
@@ -921,6 +966,7 @@ async fn enqueue_inner(
             }
             (None, None) => (true, Bytes::from_static(b"null")),
         };
+        event_timestamps.push(m.event_timestamp_ms);
         messages.push(QueueMessage {
             key: m.key,
             headers: m
@@ -942,6 +988,7 @@ async fn enqueue_inner(
         view,
         &limits,
         messages,
+        &event_timestamps,
         idem_hash,
         header_idem_hash.is_some(),
         req.match_seq,
@@ -975,11 +1022,19 @@ async fn enqueue_tail(
     view: QueueView,
     limits: &cairn_engine::TenantLimit,
     messages: Vec<QueueMessage>,
+    event_timestamps: &[Option<u64>],
     idem_hash: Option<[u8; 16]>,
     idem_checked_in_prepare: bool,
     match_seq: Option<u64>,
     allow_dlq_origin: bool,
 ) -> ApiResult<QueueEnqueueAck> {
+    let is_debounced = view.row.debounce_ms > 0;
+    if is_debounced && messages.len() > MAX_DEBOUNCE_BATCH_ITEMS {
+        return Err(bad(format!(
+            "debounced queue accepts at most {MAX_DEBOUNCE_BATCH_ITEMS} items per request, got {}",
+            messages.len()
+        )));
+    }
     let snap = st.router.registry.snapshot();
     let dep = snap.current(tenant.as_str(), &view.row.service);
     let needs_key = dep.as_ref().is_some_and(|d| {
@@ -992,9 +1047,19 @@ async fn enqueue_tail(
         })
     });
     let max_fire_bytes = crate::turn::queue::max_fire_bytes_for(limits.max_payload);
+    let max_debounce_bytes = limits
+        .max_payload
+        .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
+        .unwrap_or(usize::MAX)
+        .min(MAX_DEBOUNCE_INLINE_BYTES);
     let now_ms = cairn_store::entropy::now_ms();
 
     let mut items: Vec<ChunkItem> = Vec::with_capacity(messages.len());
+    let mut debounced_items: Vec<DebouncedItem> = if is_debounced {
+        Vec::with_capacity(messages.len())
+    } else {
+        Vec::new()
+    };
     let mut raw_bytes: u64 = 0;
 
     for (idx, m) in messages.into_iter().enumerate() {
@@ -1005,7 +1070,26 @@ async fn enqueue_tail(
                 key.len()
             )));
         }
-        if needs_key && key.is_empty() && view.row.default_key.is_empty() {
+        let resolved_key = if !key.is_empty() {
+            key.as_str()
+        } else {
+            view.row.default_key.as_str()
+        };
+        if is_debounced && resolved_key.is_empty() {
+            return Err(ApiError::coded(
+                StatusCode::BAD_REQUEST,
+                Code::MissingDebounceKey,
+                format!("messages[{idx}].key is required for debounced queue (or set target.key)"),
+            ));
+        }
+        if !is_debounced && view.row.singleton_mode.is_some() && resolved_key.is_empty() {
+            return Err(ApiError::coded(
+                StatusCode::BAD_REQUEST,
+                Code::MissingSingletonKey,
+                format!("messages[{idx}].key is required for singleton queue (or set target.key)"),
+            ));
+        }
+        if needs_key && resolved_key.is_empty() {
             return Err(bad(format!(
                 "messages[{idx}].key is required for VirtualObject/Workflow target without defaultKey"
             )));
@@ -1047,13 +1131,28 @@ async fn enqueue_tail(
             }
             hdrs.push((k, v));
         }
+        let item_key_owned = if is_debounced {
+            resolved_key.to_string()
+        } else {
+            key
+        };
         let item = ChunkItem {
             enqueued_ms: now_ms,
             is_json: m.is_json,
-            object_key: key,
+            object_key: item_key_owned.clone(),
             headers: hdrs,
             payload: m.payload,
         };
+        let encoded_len = cairn_store::queue_chunk::item_encoded_bytes(&item);
+        if is_debounced && (encoded_len as usize) > max_debounce_bytes {
+            return Err(ApiError::coded(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Code::PayloadTooLarge,
+                format!(
+                    "messages[{idx}] encoded debounce item ({encoded_len} bytes) exceeds limit ({max_debounce_bytes} bytes)"
+                ),
+            ));
+        }
         let rendered = crate::turn::queue::rendered_single_item_bytes(
             &view.row.name,
             view.row.batch_size,
@@ -1068,8 +1167,146 @@ async fn enqueue_tail(
                 ),
             ));
         }
-        raw_bytes = raw_bytes.saturating_add(cairn_store::queue_chunk::item_encoded_bytes(&item));
-        items.push(item);
+        raw_bytes = raw_bytes.saturating_add(encoded_len);
+        if is_debounced {
+            debounced_items.push(DebouncedItem {
+                key: item_key_owned,
+                event_ts_ms: event_timestamps.get(idx).copied().flatten(),
+                item,
+            });
+        } else {
+            items.push(item);
+        }
+    }
+
+    if is_debounced {
+        let count = debounced_items.len() as u64;
+        let mut expected_epoch = view.row.queue_epoch;
+        for attempt in 0..2 {
+            let req = EnqueueDebouncedRequest {
+                expected_epoch,
+                items: debounced_items.clone(),
+                idempotency_hash: idem_hash,
+                idempotency_ttl_ms: None,
+                match_seq,
+            };
+            match ask(
+                st,
+                tenant,
+                scope,
+                name,
+                QueueOp::EnqueueDebounced {
+                    id,
+                    req: Box::new(req),
+                },
+                None,
+            )
+            .await?
+            {
+                QueueAnswer::EnqueuedDebounced(EnqueueDebouncedOutcome::Committed {
+                    start_seq,
+                    end_seq,
+                    tail_seq,
+                    net_bytes_delta,
+                    coalesced_delta,
+                }) => {
+                    st.note_queue_delta(tenant, 0, net_bytes_delta);
+                    crate::metrics::queues::enqueued(count, raw_bytes);
+                    crate::metrics::queues::debounce_coalesced(coalesced_delta);
+                    return Ok(QueueEnqueueAck {
+                        start_seq,
+                        end_seq,
+                        tail_seq,
+                        deduplicated: false,
+                    });
+                }
+                QueueAnswer::EnqueuedDebounced(EnqueueDebouncedOutcome::Duplicate {
+                    start_seq,
+                    end_seq,
+                    tail_seq,
+                }) => {
+                    return Ok(QueueEnqueueAck {
+                        start_seq,
+                        end_seq,
+                        tail_seq,
+                        deduplicated: true,
+                    });
+                }
+                QueueAnswer::EnqueuedDebounced(EnqueueDebouncedOutcome::Disabled) => {
+                    return Err(ApiError::coded(
+                        StatusCode::CONFLICT,
+                        Code::QueuesDisabled,
+                        "gate queues/table is not enabled — `cairn-ctl cluster enable-queues`"
+                            .into(),
+                    ));
+                }
+                QueueAnswer::EnqueuedDebounced(EnqueueDebouncedOutcome::CoalesceDisabled) => {
+                    return Err(ApiError::coded(
+                        StatusCode::CONFLICT,
+                        Code::QueuesCoalesceDisabled,
+                        "gate queues/coalesce is not enabled — `cairn-ctl cluster enable-queues-coalesce`"
+                            .into(),
+                    ));
+                }
+                QueueAnswer::EnqueuedDebounced(EnqueueDebouncedOutcome::NotFound) => {
+                    return Err(not_found(name));
+                }
+                QueueAnswer::EnqueuedDebounced(EnqueueDebouncedOutcome::Deleting) => {
+                    return Err(ApiError::coded(
+                        StatusCode::CONFLICT,
+                        Code::QueueDeleting,
+                        "queue is currently being deleted".into(),
+                    ));
+                }
+                QueueAnswer::EnqueuedDebounced(EnqueueDebouncedOutcome::TenantRefused(state)) => {
+                    return Err(tenant_refused(cairn_engine::TenantRefusal::State(state)));
+                }
+                QueueAnswer::EnqueuedDebounced(EnqueueDebouncedOutcome::SeqMismatch {
+                    expected,
+                    actual,
+                }) => {
+                    return Err(ApiError::coded(
+                        StatusCode::CONFLICT,
+                        Code::SeqMismatch,
+                        format!("matchSeq mismatch: expected {expected}, actual tailSeq {actual}"),
+                    ));
+                }
+                QueueAnswer::EnqueuedDebounced(EnqueueDebouncedOutcome::BacklogBytesLimit {
+                    limit,
+                }) => {
+                    return Err(ApiError::coded(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        Code::QueueBytesLimit,
+                        format!("queue backlog bytes would exceed maxBacklogBytes ({limit} bytes)"),
+                    ));
+                }
+                QueueAnswer::EnqueuedDebounced(EnqueueDebouncedOutcome::MaxKeysLimit { limit }) => {
+                    return Err(ApiError::coded(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        Code::QueueBytesLimit,
+                        format!("queue pending debounce keys reached limit ({limit})"),
+                    ));
+                }
+                QueueAnswer::EnqueuedDebounced(EnqueueDebouncedOutcome::EpochMismatch {
+                    actual_epoch,
+                }) if attempt == 0 => {
+                    expected_epoch = actual_epoch;
+                    continue;
+                }
+                QueueAnswer::EnqueuedDebounced(
+                    EnqueueDebouncedOutcome::NotDebounced
+                    | EnqueueDebouncedOutcome::EpochMismatch { .. },
+                ) => {
+                    return Err(ApiError::coded(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Code::StoreUnavailable,
+                        "queue configuration changed during enqueue — retry".into(),
+                    ));
+                }
+                other => return Err(unexpected(other)),
+            }
+        }
+        unreachable!("loop returns on attempt 1");
     }
 
     let count = items.len() as u32;
@@ -1311,6 +1548,326 @@ pub(super) async fn scoped_enqueue_messages(
     body: Bytes,
 ) -> ApiResult<Json<serde_json::Value>> {
     enqueue_inner(st, who.tenant, scoped(Some(scope))?, name, headers, body).await
+}
+
+// ─────────────────────────────────────────────────────────── Debounce & Singleton inspection/ops
+
+#[derive(Deserialize)]
+pub(super) struct DebounceListQuery {
+    limit: Option<usize>,
+    cursor: Option<String>,
+}
+
+fn render_debounce_entry(entry: &DebounceRow) -> serde_json::Value {
+    let mut out = serde_json::json!({
+        "key": entry.item.object_key,
+        "firstSeenMs": entry.first_seen_ms,
+        "dueMs": entry.due_ms,
+        "coalescedCount": entry.coalesced_count,
+        "encodedBytes": entry.encoded_bytes,
+    });
+    if let Some(ts) = entry.event_ts_ms {
+        out["eventTimestampMs"] = ts.into();
+    }
+    out
+}
+
+async fn debounce_list_inner(
+    st: AppState,
+    tenant: cairn_store::TenantId,
+    scope: Option<Scope>,
+    name: String,
+    q: DebounceListQuery,
+) -> ApiResult<Json<serde_json::Value>> {
+    check_name(&name)?;
+    let limit = q
+        .limit
+        .unwrap_or(DEFAULT_DEBOUNCE_LIST_LIMIT)
+        .clamp(1, MAX_DEBOUNCE_LIST_LIMIT);
+    let after_hash = match q.cursor.as_deref() {
+        None | Some("") => None,
+        Some(s) => Some(
+            parse_key_hash(s)
+                .ok_or_else(|| bad("invalid cursor; expected 32-character hex key hash"))?,
+        ),
+    };
+    let id = cairn_store::queue_id(&tenant, scope.as_ref(), &name);
+    match ask(
+        &st,
+        &tenant,
+        scope.as_ref(),
+        &name,
+        QueueOp::DebounceList {
+            id,
+            after_hash,
+            limit,
+        },
+        None,
+    )
+    .await?
+    {
+        QueueAnswer::DebounceList { rows, next } => {
+            let entries: Vec<serde_json::Value> = rows
+                .iter()
+                .map(|(_, row)| render_debounce_entry(row))
+                .collect();
+            let mut out = serde_json::json!({ "entries": entries });
+            if let Some(next_kh) = next {
+                out["nextCursor"] = format_key_hash(&next_kh).into();
+            }
+            Ok(Json(out))
+        }
+        QueueAnswer::View(None) => Err(not_found(&name)),
+        other => Err(unexpected(other)),
+    }
+}
+
+pub(super) async fn list_debounce(
+    State(st): State<AppState>,
+    axum::Extension(who): axum::Extension<crate::auth::Identity>,
+    Path(name): Path<String>,
+    Query(q): Query<DebounceListQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    debounce_list_inner(st, who.tenant, None, name, q).await
+}
+
+pub(super) async fn scoped_list_debounce(
+    State(st): State<AppState>,
+    axum::Extension(who): axum::Extension<crate::auth::Identity>,
+    Path((scope, name)): Path<(String, String)>,
+    Query(q): Query<DebounceListQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    debounce_list_inner(st, who.tenant, scoped(Some(scope))?, name, q).await
+}
+
+async fn debounce_get_inner(
+    st: AppState,
+    tenant: cairn_store::TenantId,
+    scope: Option<Scope>,
+    name: String,
+    key: String,
+) -> ApiResult<Json<serde_json::Value>> {
+    check_name(&name)?;
+    let id = cairn_store::queue_id(&tenant, scope.as_ref(), &name);
+    match ask(
+        &st,
+        &tenant,
+        scope.as_ref(),
+        &name,
+        QueueOp::DebounceGet {
+            id,
+            key: key.clone(),
+        },
+        None,
+    )
+    .await?
+    {
+        QueueAnswer::DebounceGet(None) => Err(not_found(&name)),
+        QueueAnswer::DebounceGet(Some(None)) => Err(ApiError(
+            StatusCode::NOT_FOUND,
+            format!("no pending debounce key {key:?} in queue {name:?}"),
+        )),
+        QueueAnswer::DebounceGet(Some(Some(row))) => Ok(Json(render_debounce_entry(&row))),
+        other => Err(unexpected(other)),
+    }
+}
+
+pub(super) async fn get_debounce(
+    State(st): State<AppState>,
+    axum::Extension(who): axum::Extension<crate::auth::Identity>,
+    Path((name, key)): Path<(String, String)>,
+) -> ApiResult<Json<serde_json::Value>> {
+    debounce_get_inner(st, who.tenant, None, name, key).await
+}
+
+pub(super) async fn scoped_get_debounce(
+    State(st): State<AppState>,
+    axum::Extension(who): axum::Extension<crate::auth::Identity>,
+    Path((scope, name, key)): Path<(String, String, String)>,
+) -> ApiResult<Json<serde_json::Value>> {
+    debounce_get_inner(st, who.tenant, scoped(Some(scope))?, name, key).await
+}
+
+async fn debounce_flush_inner(
+    st: AppState,
+    tenant: cairn_store::TenantId,
+    scope: Option<Scope>,
+    name: String,
+    key: String,
+    note: Option<crate::audit::AuditNote>,
+) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
+    check_name(&name)?;
+    let id = cairn_store::queue_id(&tenant, scope.as_ref(), &name);
+    match ask(
+        &st,
+        &tenant,
+        scope.as_ref(),
+        &name,
+        QueueOp::DebounceFlush {
+            id,
+            key: key.clone(),
+        },
+        note,
+    )
+    .await?
+    {
+        QueueAnswer::DebounceOp(DebounceOpOutcome::Disabled) => Err(ApiError::coded(
+            StatusCode::CONFLICT,
+            Code::QueuesCoalesceDisabled,
+            "gate queues/coalesce is not enabled — `cairn-ctl cluster enable-queues-coalesce`"
+                .into(),
+        )),
+        QueueAnswer::DebounceOp(DebounceOpOutcome::QueueNotFound) => Err(not_found(&name)),
+        QueueAnswer::DebounceOp(DebounceOpOutcome::Deleting) => Err(ApiError::coded(
+            StatusCode::CONFLICT,
+            Code::QueueDeleting,
+            "queue is currently being deleted".into(),
+        )),
+        QueueAnswer::DebounceOp(DebounceOpOutcome::TenantRefused(state)) => {
+            Err(tenant_refused(cairn_engine::TenantRefusal::State(state)))
+        }
+        QueueAnswer::DebounceOp(DebounceOpOutcome::KeyNotFound) => Err(ApiError(
+            StatusCode::NOT_FOUND,
+            format!("no pending debounce key {key:?} in queue {name:?}"),
+        )),
+        QueueAnswer::DebounceOp(DebounceOpOutcome::Flushed { due_ms }) => Ok((
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({ "key": key, "dueMs": due_ms })),
+        )),
+        other => Err(unexpected(other)),
+    }
+}
+
+pub(super) async fn flush_debounce(
+    State(st): State<AppState>,
+    axum::Extension(who): axum::Extension<crate::auth::Identity>,
+    audit: Option<axum::Extension<crate::audit::AuditNote>>,
+    Path((name, key)): Path<(String, String)>,
+) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
+    debounce_flush_inner(st, who.tenant, None, name, key, audit.map(|a| a.0)).await
+}
+
+pub(super) async fn scoped_flush_debounce(
+    State(st): State<AppState>,
+    axum::Extension(who): axum::Extension<crate::auth::Identity>,
+    audit: Option<axum::Extension<crate::audit::AuditNote>>,
+    Path((scope, name, key)): Path<(String, String, String)>,
+) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
+    debounce_flush_inner(
+        st,
+        who.tenant,
+        scoped(Some(scope))?,
+        name,
+        key,
+        audit.map(|a| a.0),
+    )
+    .await
+}
+
+async fn debounce_delete_inner(
+    st: AppState,
+    tenant: cairn_store::TenantId,
+    scope: Option<Scope>,
+    name: String,
+    key: String,
+    note: Option<crate::audit::AuditNote>,
+) -> ApiResult<StatusCode> {
+    check_name(&name)?;
+    let id = cairn_store::queue_id(&tenant, scope.as_ref(), &name);
+    match ask(
+        &st,
+        &tenant,
+        scope.as_ref(),
+        &name,
+        QueueOp::DebounceDelete {
+            id,
+            key: key.clone(),
+        },
+        note,
+    )
+    .await?
+    {
+        QueueAnswer::DebounceOp(DebounceOpOutcome::Disabled) => Err(ApiError::coded(
+            StatusCode::CONFLICT,
+            Code::QueuesCoalesceDisabled,
+            "gate queues/coalesce is not enabled — `cairn-ctl cluster enable-queues-coalesce`"
+                .into(),
+        )),
+        QueueAnswer::DebounceOp(DebounceOpOutcome::QueueNotFound) => Err(not_found(&name)),
+        QueueAnswer::DebounceOp(DebounceOpOutcome::Deleting) => Err(ApiError::coded(
+            StatusCode::CONFLICT,
+            Code::QueueDeleting,
+            "queue is currently being deleted".into(),
+        )),
+        QueueAnswer::DebounceOp(DebounceOpOutcome::TenantRefused(state)) => {
+            Err(tenant_refused(cairn_engine::TenantRefusal::State(state)))
+        }
+        QueueAnswer::DebounceOp(DebounceOpOutcome::KeyNotFound) => Err(ApiError(
+            StatusCode::NOT_FOUND,
+            format!("no pending debounce key {key:?} in queue {name:?}"),
+        )),
+        QueueAnswer::DebounceOp(DebounceOpOutcome::Deleted { encoded_bytes }) => {
+            st.note_queue_delta(&tenant, 0, -(encoded_bytes as i64));
+            Ok(StatusCode::NO_CONTENT)
+        }
+        other => Err(unexpected(other)),
+    }
+}
+
+pub(super) async fn delete_debounce(
+    State(st): State<AppState>,
+    axum::Extension(who): axum::Extension<crate::auth::Identity>,
+    audit: Option<axum::Extension<crate::audit::AuditNote>>,
+    Path((name, key)): Path<(String, String)>,
+) -> ApiResult<StatusCode> {
+    debounce_delete_inner(st, who.tenant, None, name, key, audit.map(|a| a.0)).await
+}
+
+pub(super) async fn scoped_delete_debounce(
+    State(st): State<AppState>,
+    axum::Extension(who): axum::Extension<crate::auth::Identity>,
+    audit: Option<axum::Extension<crate::audit::AuditNote>>,
+    Path((scope, name, key)): Path<(String, String, String)>,
+) -> ApiResult<StatusCode> {
+    debounce_delete_inner(
+        st,
+        who.tenant,
+        scoped(Some(scope))?,
+        name,
+        key,
+        audit.map(|a| a.0),
+    )
+    .await
+}
+
+pub(super) async fn scoped_get_singleton(
+    State(st): State<AppState>,
+    axum::Extension(who): axum::Extension<crate::auth::Identity>,
+    Path((scope, name, key)): Path<(String, String, String)>,
+) -> ApiResult<Json<serde_json::Value>> {
+    check_name(&name)?;
+    let sc = scoped(Some(scope))?;
+    let id = cairn_store::queue_id(&who.tenant, sc.as_ref(), &name);
+    match ask(
+        &st,
+        &who.tenant,
+        sc.as_ref(),
+        &name,
+        QueueOp::SingletonGet {
+            id,
+            key: key.clone(),
+        },
+        None,
+    )
+    .await?
+    {
+        QueueAnswer::SingletonGet(None) => Err(not_found(&name)),
+        QueueAnswer::SingletonGet(Some(active)) => Ok(Json(serde_json::json!({
+            "key": key,
+            "activeInvocationId": active.map(|inv| hex(&inv)),
+        }))),
+        other => Err(unexpected(other)),
+    }
 }
 
 // ─────────────────────────────────────────────────────────── GET /queues + internal fan-out
@@ -1949,6 +2506,7 @@ impl QueueIngress {
             view,
             &limits,
             req.messages,
+            &[],
             idem_hash,
             true,
             req.match_seq,

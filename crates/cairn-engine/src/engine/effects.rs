@@ -807,14 +807,25 @@ impl<S: RangeStore> Engine<S> {
             if let Some(d) = &inv.deployment {
                 b.muts.unpin_deployment(&inv.id, d);
             }
-            // Scoped queue job finished: remove `Table::QueueInFlight`, decrement
-            // `QueueHeadRow.in_flight`, and re-arm `Index::QueueDue` in this same commit.
+            // Scoped queue job finished: remove `Table::QueueInFlight` / `Table::QueueKeyInFlight`,
+            // decrement `QueueHeadRow.in_flight`, and re-arm `Index::QueueDue` in this same commit.
             if let Some(origin) = inv.queue_origin {
                 if self
                     .stage_queue_inflight_done(&mut b.muts, origin, &inv.id, self.clock.wall_ms())
                     .await?
                 {
                     b.wake_queue = true;
+                }
+                if self.queues_coalesce {
+                    if let Some(key_hash) = inv
+                        .machine
+                        .journal()
+                        .get(0)
+                        .and_then(super::entry::queue_key_hash_of)
+                    {
+                        self.stage_queue_key_inflight_done(&mut b.muts, origin, key_hash, &inv.id)
+                            .await?;
+                    }
                 }
             }
             if let InvocationStatus::Failed { code, message } = &status {
