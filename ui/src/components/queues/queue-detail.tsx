@@ -6,9 +6,10 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { AlertTriangle } from "lucide-react";
 import { useState } from "react";
-import { actionError } from "@/components/cairn/confirm";
-import { QueryState } from "@/components/cairn/query-state";
+import { actionError, ConfirmDialog } from "@/components/cairn/confirm";
+import { QueryError, QueryState } from "@/components/cairn/query-state";
 import { RoleGate } from "@/components/cairn/role-gate";
+import { Skeleton } from "@/components/cairn/skeleton";
 import { StatusBadge } from "@/components/cairn/status-badge";
 import { Table, TBody, TD, TH, THead, TRow } from "@/components/cairn/table";
 import { TabPanel, Tabs } from "@/components/cairn/tabs";
@@ -29,8 +30,10 @@ import { describePacing, formatQueueBytes, type IngestionQueue } from "@/lib/ing
 import { m } from "@/paraglide/messages";
 import { getLocale } from "@/paraglide/runtime";
 
-type DetailTab = "overview" | "dlq";
+type DetailTab = "overview" | "debounce" | "dlq";
 type AdvanceResult = components["schemas"]["QueueAdvanceResponse"];
+type DebounceEntry = components["schemas"]["QueueDebounceEntry"];
+type SingletonLookup = components["schemas"]["QueueSingletonResponse"];
 
 interface DlqRow {
   id: string;
@@ -58,6 +61,15 @@ export function QueueDetailDialog({
   const [pastChunk, setPastChunk] = useState(String(queue.cursorSeq));
   const [preview, setPreview] = useState<AdvanceResult | null>(null);
   const [bulkOp, setBulkOp] = useState<{ op: BulkOp; ids: string[] } | null>(null);
+  const [debounceCursor, setDebounceCursor] = useState<string | undefined>(undefined);
+  const [discardKey, setDiscardKey] = useState<string | null>(null);
+  const [singletonInput, setSingletonInput] = useState(queue.target.key ?? "");
+  const [singletonResult, setSingletonResult] = useState<SingletonLookup | null>(null);
+
+  const debounceMs = queue.debounceMs ?? 0;
+  const debounceMaxWaitMs = queue.debounceMaxWaitMs ?? 0;
+  const pendingDebounceKeys = queue.pendingDebounceKeys ?? 0;
+  const showDebounceTab = debounceMs > 0 || pendingDebounceKeys > 0;
 
   // Scoped or keyed queues stamp `queue/<id>/...` on spawned invocations; unscoped, unkeyed
   // queues leave `idempotency_key` NULL, so we fall back to a read-only target view there.
@@ -92,6 +104,95 @@ export function QueueDetailDialog({
           ),
     enabled: tab === "dlq" && (!hasExactAttribution || Boolean(queue.id)),
     refetchInterval: 5_000,
+  });
+
+  const debounceList = useQuery({
+    queryKey: ["queue-debounce", queue.scope ?? "", queue.name, debounceCursor ?? ""],
+    queryFn: () =>
+      queue.scope
+        ? ok(
+            rest.GET("/scope/{scope}/queues/{name}/debounce", {
+              params: {
+                path: { scope: queue.scope, name: queue.name },
+                query: { limit: 100, ...(debounceCursor ? { cursor: debounceCursor } : {}) },
+              },
+            }),
+          )
+        : ok(
+            rest.GET("/queues/{name}/debounce", {
+              params: {
+                path: { name: queue.name },
+                query: { limit: 100, ...(debounceCursor ? { cursor: debounceCursor } : {}) },
+              },
+            }),
+          ),
+    enabled: tab === "debounce" && showDebounceTab,
+    refetchInterval: debounceCursor ? false : 5_000,
+  });
+
+  const flushDebounce = useMutation({
+    mutationFn: (key: string) =>
+      queue.scope
+        ? ok(
+            rest.POST("/scope/{scope}/queues/{name}/debounce/{key}/flush", {
+              params: { path: { scope: queue.scope, name: queue.name, key } },
+            }),
+          )
+        : ok(
+            rest.POST("/queues/{name}/debounce/{key}/flush", {
+              params: { path: { name: queue.name, key } },
+            }),
+          ),
+    onSuccess: async (_res, key) => {
+      toast.add({ title: m.queue_debounce_flushed({ key }) });
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["queue-debounce"] }),
+        qc.invalidateQueries({ queryKey: ["queues"] }),
+      ]);
+    },
+    onError: (e) =>
+      toast.add({ title: m.action_failed(), description: actionError(e), type: "error" }),
+  });
+
+  const deleteDebounce = useMutation({
+    mutationFn: (key: string) =>
+      queue.scope
+        ? ok(
+            rest.DELETE("/scope/{scope}/queues/{name}/debounce/{key}", {
+              params: { path: { scope: queue.scope, name: queue.name, key } },
+            }),
+          )
+        : ok(
+            rest.DELETE("/queues/{name}/debounce/{key}", {
+              params: { path: { name: queue.name, key } },
+            }),
+          ),
+    onSuccess: async (_res, key) => {
+      setDiscardKey(null);
+      toast.add({ title: m.queue_debounce_discarded({ key }) });
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["queue-debounce"] }),
+        qc.invalidateQueries({ queryKey: ["queues"] }),
+      ]);
+    },
+    onError: (e) =>
+      toast.add({ title: m.action_failed(), description: actionError(e), type: "error" }),
+  });
+
+  const checkSingleton = useMutation({
+    mutationFn: (key: string) => {
+      if (!queue.scope) {
+        return Promise.reject(new Error("Singleton inspection requires a scoped queue"));
+      }
+      return ok(
+        rest.GET("/scope/{scope}/queues/{name}/singleton/{key}", {
+          params: { path: { scope: queue.scope, name: queue.name, key } },
+        }),
+      );
+    },
+    onSuccess: (res) => setSingletonResult(res),
+    onError: (e) =>
+      toast.add({ title: m.action_failed(), description: actionError(e), type: "error" }),
   });
 
   const rows = dlq.data?.rows ?? [];
@@ -158,6 +259,17 @@ export function QueueDetailDialog({
           onChange={setTab}
           options={[
             { value: "overview", label: m.queue_tab_overview() },
+            ...(showDebounceTab
+              ? [
+                  {
+                    value: "debounce" as const,
+                    label:
+                      pendingDebounceKeys > 0
+                        ? m.queue_tab_debounce({ n: fmt(pendingDebounceKeys) })
+                        : m.queue_tab_debounce_plain(),
+                  },
+                ]
+              : []),
             {
               value: "dlq",
               label:
@@ -233,7 +345,89 @@ export function QueueDetailDialog({
                     </dd>
                   </div>
                 ) : null}
+                {debounceMs > 0 ? (
+                  <div>
+                    <dt className="text-xs text-muted-foreground">{m.queue_debounce_field()}</dt>
+                    <dd className="font-mono text-xs">
+                      {fmt(debounceMs)} ms (max{" "}
+                      {debounceMaxWaitMs > 0
+                        ? `${fmt(debounceMaxWaitMs)} ms`
+                        : m.queue_debounce_auto()}
+                      )
+                    </dd>
+                  </div>
+                ) : null}
+                {showDebounceTab ? (
+                  <div>
+                    <dt className="text-xs text-muted-foreground">{m.queue_debounce_pending()}</dt>
+                    <dd>{fmt(pendingDebounceKeys)}</dd>
+                  </div>
+                ) : null}
+                {queue.singletonMode ? (
+                  <div>
+                    <dt className="text-xs text-muted-foreground">{m.queue_singleton_field()}</dt>
+                    <dd>
+                      {queue.singletonMode === "cancel"
+                        ? m.queue_singleton_cancel()
+                        : m.queue_singleton_skip()}
+                    </dd>
+                  </div>
+                ) : null}
               </dl>
+
+              {queue.scope && queue.singletonMode ? (
+                <div className="flex flex-col gap-2 rounded-md border border-border p-3">
+                  <p className="text-xs font-medium text-muted-foreground">
+                    {m.queue_singleton_lookup_title()}
+                  </p>
+                  <form
+                    className="flex flex-wrap items-center gap-2"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      const k = singletonInput.trim();
+                      if (k) checkSingleton.mutate(k);
+                    }}
+                  >
+                    <Input
+                      aria-label={m.queue_singleton_lookup_title()}
+                      value={singletonInput}
+                      onChange={(e) => setSingletonInput(e.target.value)}
+                      placeholder={m.queue_singleton_lookup_placeholder()}
+                      className="max-w-xs font-mono text-xs"
+                      spellCheck={false}
+                    />
+                    <Button
+                      type="submit"
+                      size="sm"
+                      variant="outline"
+                      disabled={checkSingleton.isPending || singletonInput.trim() === ""}
+                    >
+                      {m.queue_singleton_lookup_btn()}
+                    </Button>
+                  </form>
+                  {singletonResult ? (
+                    <p className="text-xs">
+                      {singletonResult.activeInvocationId ? (
+                        <>
+                          {m.queue_singleton_active({ key: singletonResult.key })}{" "}
+                          <Link
+                            to="/invocations/$id"
+                            params={{ id: singletonResult.activeInvocationId }}
+                            className="font-mono text-primary underline-offset-4 hover:underline"
+                            onClick={onClose}
+                          >
+                            {singletonResult.activeInvocationId}
+                          </Link>
+                        </>
+                      ) : (
+                        <span className="text-muted-foreground">
+                          {m.queue_singleton_idle({ key: singletonResult.key })}
+                        </span>
+                      )}
+                    </p>
+                  ) : null}
+                </div>
+              ) : null}
 
               {queue.lastError ? (
                 <div className="flex flex-col gap-3 rounded-md border border-destructive/40 bg-destructive/5 p-3">
@@ -297,6 +491,120 @@ export function QueueDetailDialog({
                   ) : null}
                 </div>
               ) : null}
+            </div>
+          </TabPanel>
+        ) : null}
+
+        {tab === "debounce" && showDebounceTab ? (
+          <TabPanel id="queue-detail" value="debounce">
+            <div className="flex flex-col gap-3 pt-3">
+              {debounceList.isPending ? (
+                <Skeleton className="h-24 w-full" />
+              ) : debounceList.isError ? (
+                <QueryError error={debounceList.error} />
+              ) : (
+                (() => {
+                  const data = debounceList.data;
+                  const entries: DebounceEntry[] = data.entries;
+                  return entries.length === 0 ? (
+                    <p className="py-6 text-center text-sm text-muted-foreground">
+                      {m.queue_debounce_empty()}
+                    </p>
+                  ) : (
+                    <>
+                      <div className="max-h-72 overflow-y-auto">
+                        <Table>
+                          <THead>
+                            <TH>{m.queue_debounce_key()}</TH>
+                            <TH numeric>{m.queue_debounce_coalesced()}</TH>
+                            <TH>{m.queue_debounce_due()}</TH>
+                            <TH>{m.queue_debounce_first_seen()}</TH>
+                            <TH numeric>{m.queue_bytes()}</TH>
+                            <TH>
+                              <span className="sr-only">{m.actions()}</span>
+                            </TH>
+                          </THead>
+                          <TBody>
+                            {entries.map((item) => (
+                              <TRow key={item.key}>
+                                <TD
+                                  priority="primary"
+                                  className="font-mono text-xs whitespace-nowrap"
+                                >
+                                  {item.key}
+                                </TD>
+                                <TD priority="secondary" numeric className="whitespace-nowrap">
+                                  {fmt(item.coalescedCount)}
+                                </TD>
+                                <TD priority="secondary" className="text-xs whitespace-nowrap">
+                                  <Time ms={item.dueMs} />
+                                </TD>
+                                <TD priority="hidden" className="text-xs whitespace-nowrap">
+                                  <Time ms={item.firstSeenMs} />
+                                </TD>
+                                <TD priority="hidden" numeric className="text-xs whitespace-nowrap">
+                                  {formatQueueBytes(item.encodedBytes)}
+                                </TD>
+                                <TD className="whitespace-nowrap">
+                                  <RoleGate have={caps} need="operate">
+                                    {(blocked) => (
+                                      <div className="flex items-center justify-end gap-1">
+                                        <Button
+                                          type="button"
+                                          size="sm"
+                                          variant="outline"
+                                          disabled={!!blocked || flushDebounce.isPending}
+                                          title={blocked ?? undefined}
+                                          onClick={() => flushDebounce.mutate(item.key)}
+                                        >
+                                          {m.queue_debounce_flush()}
+                                        </Button>
+                                        <Button
+                                          type="button"
+                                          size="sm"
+                                          variant="destructive"
+                                          disabled={!!blocked || deleteDebounce.isPending}
+                                          title={blocked ?? undefined}
+                                          onClick={() => setDiscardKey(item.key)}
+                                        >
+                                          {m.queue_debounce_discard()}
+                                        </Button>
+                                      </div>
+                                    )}
+                                  </RoleGate>
+                                </TD>
+                              </TRow>
+                            ))}
+                          </TBody>
+                        </Table>
+                      </div>
+                      {data.nextCursor ? (
+                        <div className="flex justify-end">
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            onClick={() => setDebounceCursor(data.nextCursor ?? undefined)}
+                          >
+                            {m.queue_debounce_load_more()}
+                          </Button>
+                        </div>
+                      ) : debounceCursor ? (
+                        <div className="flex justify-end">
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            onClick={() => setDebounceCursor(undefined)}
+                          >
+                            {m.queue_tab_debounce_plain()}
+                          </Button>
+                        </div>
+                      ) : null}
+                    </>
+                  );
+                })()
+              )}
             </div>
           </TabPanel>
         ) : null}
@@ -453,6 +761,19 @@ export function QueueDetailDialog({
               </QueryState>
             </div>
           </TabPanel>
+        ) : null}
+        {discardKey ? (
+          <ConfirmDialog
+            open
+            onOpenChange={(o) => !o && setDiscardKey(null)}
+            title={m.queue_debounce_discard_title({ key: discardKey })}
+            description={m.queue_debounce_discard_body({ key: discardKey })}
+            confirmLabel={m.queue_debounce_discard()}
+            destructive
+            busy={deleteDebounce.isPending}
+            error={deleteDebounce.isError ? actionError(deleteDebounce.error) : null}
+            onConfirm={() => deleteDebounce.mutate(discardKey)}
+          />
         ) : null}
         {bulkOp ? (
           <BulkDialog

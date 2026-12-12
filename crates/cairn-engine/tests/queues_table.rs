@@ -337,6 +337,7 @@ async fn exercise_queue_lifecycle<S: RangeStore>(mut eng: Engine<S>) {
         fired_debounce: None,
         in_flight_inv: None,
         key_in_flight: None,
+        cancel_inv: None,
     })
     .await
     .unwrap();
@@ -562,6 +563,7 @@ async fn queue_in_flight_lifecycle_finish_cancel_restart_migrate_purge_and_recon
                         fired_debounce: None,
                         in_flight_inv: Some(inv_id),
                         key_in_flight: None,
+                        cancel_inv: None,
                     }),
                 }),
                 ..Default::default()
@@ -1126,27 +1128,36 @@ async fn randomized_queue_coalesce_and_singleton_state_machine() {
                         u64::MAX
                     }
                 };
-                if row.singleton_mode == Some(SingletonMode::Skip)
-                    && eng
+                let mut cancel_inv = None;
+                if let Some(mode) = row.singleton_mode {
+                    if let Some(existing) = eng
                         .queue_singleton_live(&qid, epoch, &key_hash)
                         .await
                         .unwrap()
-                        .is_some()
-                {
-                    let new_due = compute_due(&head);
-                    eng.queue_commit_attached(QueueFeedCommit {
-                        queue_id: qid,
-                        old_due,
-                        new_due,
-                        head,
-                        retired_chunks: vec![],
-                        fired_debounce: Some((due_ms, key_hash)),
-                        in_flight_inv: None,
-                        key_in_flight: None,
-                    })
-                    .await
-                    .unwrap();
-                    return true;
+                    {
+                        match mode {
+                            SingletonMode::Skip => {
+                                let new_due = compute_due(&head);
+                                eng.queue_commit_attached(QueueFeedCommit {
+                                    queue_id: qid,
+                                    old_due,
+                                    new_due,
+                                    head,
+                                    retired_chunks: vec![],
+                                    fired_debounce: Some((due_ms, key_hash)),
+                                    in_flight_inv: None,
+                                    key_in_flight: None,
+                                    cancel_inv: None,
+                                })
+                                .await
+                                .unwrap();
+                                return true;
+                            }
+                            SingletonMode::Cancel => {
+                                cancel_inv = Some(existing);
+                            }
+                        }
+                    }
                 }
                 *next_inv_nonce += 1;
                 let mut nonce = [0u8; 16];
@@ -1203,6 +1214,7 @@ async fn randomized_queue_coalesce_and_singleton_state_machine() {
                                 fired_debounce: Some((due_ms, key_hash)),
                                 in_flight_inv: tracks_inflight.then_some(run_id),
                                 key_in_flight: tracks_singleton.then_some((key_hash, run_id)),
+                                cancel_inv,
                             }),
                         }),
                         ..Default::default()
@@ -1281,27 +1293,34 @@ async fn randomized_queue_coalesce_and_singleton_state_machine() {
                     }
                 };
                 let kh = coalesce_key_hash(&key);
-                if row.singleton_mode == Some(SingletonMode::Skip)
-                    && eng
-                        .queue_singleton_live(&qid, epoch, &kh)
-                        .await
-                        .unwrap()
-                        .is_some()
-                {
-                    let new_due = compute_due(&head);
-                    eng.queue_commit_attached(QueueFeedCommit {
-                        queue_id: qid,
-                        old_due,
-                        new_due,
-                        head,
-                        retired_chunks,
-                        fired_debounce: None,
-                        in_flight_inv: None,
-                        key_in_flight: None,
-                    })
-                    .await
-                    .unwrap();
-                    return true;
+                let mut cancel_inv = None;
+                if let Some(mode) = row.singleton_mode {
+                    if let Some(existing) =
+                        eng.queue_singleton_live(&qid, epoch, &kh).await.unwrap()
+                    {
+                        match mode {
+                            SingletonMode::Skip => {
+                                let new_due = compute_due(&head);
+                                eng.queue_commit_attached(QueueFeedCommit {
+                                    queue_id: qid,
+                                    old_due,
+                                    new_due,
+                                    head,
+                                    retired_chunks,
+                                    fired_debounce: None,
+                                    in_flight_inv: None,
+                                    key_in_flight: None,
+                                    cancel_inv: None,
+                                })
+                                .await
+                                .unwrap();
+                                return true;
+                            }
+                            SingletonMode::Cancel => {
+                                cancel_inv = Some(existing);
+                            }
+                        }
+                    }
                 }
                 *next_inv_nonce += 1;
                 let mut nonce = [0u8; 16];
@@ -1355,6 +1374,7 @@ async fn randomized_queue_coalesce_and_singleton_state_machine() {
                                 fired_debounce: None,
                                 in_flight_inv: tracks_inflight.then_some(run_id),
                                 key_in_flight: tracks_singleton.then_some((kh, run_id)),
+                                cancel_inv,
                             }),
                         }),
                         ..Default::default()
@@ -1550,7 +1570,7 @@ async fn randomized_queue_coalesce_and_singleton_state_machine() {
                     now_ms += 50 + (rng.below(260) as u64);
                     clock.set_wall_ms(now_ms);
                 }
-                // 55..63: live config toggle (debounceMs 0 <-> 200, maxInFlight 0 <-> 2, singleton None <-> Skip)
+                // 55..63: live config toggle (debounceMs 0 <-> 200, maxInFlight 0 <-> 2, singleton None/Skip/Cancel)
                 55..=63 => {
                     debounce_ms = if rng.below(2) == 0 { 0 } else { 200 };
                     max_wait_ms = if debounce_ms > 0 && rng.below(2) == 0 {
@@ -1559,10 +1579,11 @@ async fn randomized_queue_coalesce_and_singleton_state_machine() {
                         0
                     };
                     max_in_flight = if rng.below(2) == 0 { 0 } else { 2 };
-                    singleton = if rng.below(3) == 0 {
-                        None
-                    } else {
-                        Some(SingletonMode::Skip)
+                    singleton = match rng.below(3) {
+                        0 => None,
+                        1 => Some(SingletonMode::Skip),
+                        _ if max_in_flight == 0 => Some(SingletonMode::Cancel),
+                        _ => Some(SingletonMode::Skip),
                     };
                     eng.queue_upsert(
                         qid,

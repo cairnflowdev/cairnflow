@@ -3980,7 +3980,9 @@ export interface paths {
       responses: {
         200: {
           headers: { [name: string]: unknown };
-          content?: never;
+          content: {
+            "application/json": components["schemas"]["QueueDebounceList"];
+          };
         };
         "default": {
           headers: { [name: string]: unknown };
@@ -4012,7 +4014,9 @@ export interface paths {
       responses: {
         200: {
           headers: { [name: string]: unknown };
-          content?: never;
+          content: {
+            "application/json": components["schemas"]["QueueDebounceEntry"];
+          };
         };
         "default": {
           headers: { [name: string]: unknown };
@@ -4069,7 +4073,9 @@ export interface paths {
       responses: {
         202: {
           headers: { [name: string]: unknown };
-          content?: never;
+          content: {
+            "application/json": components["schemas"]["QueueDebounceFlushResponse"];
+          };
         };
         "default": {
           headers: { [name: string]: unknown };
@@ -4377,7 +4383,9 @@ export interface paths {
       responses: {
         200: {
           headers: { [name: string]: unknown };
-          content?: never;
+          content: {
+            "application/json": components["schemas"]["QueueDebounceList"];
+          };
         };
         "default": {
           headers: { [name: string]: unknown };
@@ -4410,7 +4418,9 @@ export interface paths {
       responses: {
         200: {
           headers: { [name: string]: unknown };
-          content?: never;
+          content: {
+            "application/json": components["schemas"]["QueueDebounceEntry"];
+          };
         };
         "default": {
           headers: { [name: string]: unknown };
@@ -4469,7 +4479,9 @@ export interface paths {
       responses: {
         202: {
           headers: { [name: string]: unknown };
-          content?: never;
+          content: {
+            "application/json": components["schemas"]["QueueDebounceFlushResponse"];
+          };
         };
         "default": {
           headers: { [name: string]: unknown };
@@ -4500,7 +4512,9 @@ export interface paths {
       responses: {
         200: {
           headers: { [name: string]: unknown };
-          content?: never;
+          content: {
+            "application/json": components["schemas"]["QueueSingletonResponse"];
+          };
         };
         "default": {
           headers: { [name: string]: unknown };
@@ -5821,6 +5835,26 @@ export interface components {
       endSeq: number;
       count: number;
       nextCursorChunkStart: number | null;
+    };
+    QueueDebounceEntry: {
+      key: string;
+      firstSeenMs: number;
+      dueMs: number;
+      coalescedCount: number;
+      encodedBytes: number;
+      eventTimestampMs?: number;
+    };
+    QueueDebounceList: {
+      entries: (components["schemas"]["QueueDebounceEntry"])[];
+      nextCursor?: string;
+    };
+    QueueDebounceFlushResponse: {
+      key: string;
+      dueMs: number;
+    };
+    QueueSingletonResponse: {
+      key: string;
+      activeInvocationId: string | null;
     };
   };
 }

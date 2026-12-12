@@ -20,9 +20,10 @@ export function formatQueueBytes(bytes: number): string {
   return `${fixed} ${units[i]}`;
 }
 
-/** Concise pacing summary: rate, batch size, and optional max-in-flight cap. */
+/** Concise pacing summary: rate, batch size, debounce, singleton, and optional max-in-flight cap. */
 export function describePacing(
-  q: Pick<IngestionQueue, "ratePerSec" | "rateUnit" | "batchSize" | "maxInFlight">,
+  q: Pick<IngestionQueue, "ratePerSec" | "rateUnit" | "batchSize" | "maxInFlight"> &
+    Partial<Pick<IngestionQueue, "debounceMs" | "singletonMode">>,
 ): string {
   const parts: string[] = [];
   if (q.ratePerSec > 0) {
@@ -33,6 +34,14 @@ export function describePacing(
   }
   if (q.batchSize > 1) {
     parts.push(`batch ${q.batchSize}`);
+  }
+  if (q.debounceMs && q.debounceMs > 0) {
+    parts.push(
+      q.debounceMs % 1000 === 0 ? `debounce ${q.debounceMs / 1000}s` : `debounce ${q.debounceMs}ms`,
+    );
+  }
+  if (q.singletonMode) {
+    parts.push(`singleton ${q.singletonMode}`);
   }
   if (q.maxInFlight > 0) {
     parts.push(`max ${q.maxInFlight} in-flight`);
@@ -53,6 +62,8 @@ export const QUEUE_PRESETS = {
     rateUnit: "invocations" as const,
     batchSize: "1",
     batchWindowMs: "0",
+    debounceMs: "0",
+    debounceMaxWaitMs: "0",
   },
   batch: {
     ratePerSec: "20",
@@ -60,6 +71,8 @@ export const QUEUE_PRESETS = {
     rateUnit: "invocations" as const,
     batchSize: "100",
     batchWindowMs: "2000",
+    debounceMs: "0",
+    debounceMaxWaitMs: "0",
   },
   webhook: {
     ratePerSec: "50",
@@ -67,6 +80,17 @@ export const QUEUE_PRESETS = {
     rateUnit: "invocations" as const,
     batchSize: "1",
     batchWindowMs: "0",
+    debounceMs: "0",
+    debounceMaxWaitMs: "0",
+  },
+  debounce: {
+    ratePerSec: "0",
+    burst: "0",
+    rateUnit: "invocations" as const,
+    batchSize: "1",
+    batchWindowMs: "0",
+    debounceMs: "2000",
+    debounceMaxWaitMs: "10000",
   },
 } as const;
 

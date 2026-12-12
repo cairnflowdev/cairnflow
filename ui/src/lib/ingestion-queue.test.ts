@@ -29,6 +29,26 @@ describe("ingestion-queue helpers", () => {
     expect(
       describePacing({ ratePerSec: 500, rateUnit: "messages", batchSize: 1, maxInFlight: 0 }),
     ).toBe("500 msg/s");
+    expect(
+      describePacing({
+        ratePerSec: 0,
+        rateUnit: "invocations",
+        batchSize: 1,
+        maxInFlight: 0,
+        debounceMs: 2000,
+        singletonMode: "cancel",
+      }),
+    ).toBe("unlimited · debounce 2s · singleton cancel");
+    expect(
+      describePacing({
+        ratePerSec: 10,
+        rateUnit: "invocations",
+        batchSize: 1,
+        maxInFlight: 0,
+        debounceMs: 250,
+        singletonMode: "skip",
+      }),
+    ).toBe("10 inv/s · debounce 250ms · singleton skip");
   });
 
   it("builds unique row keys", () => {

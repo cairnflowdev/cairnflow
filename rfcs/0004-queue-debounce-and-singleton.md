@@ -242,6 +242,5 @@ To keep review and verification blast radius small, implementation may proceed i
 
 ## 8. Deviations from the accepted version
 
-- **Milestone A temporary guard on `singletonMode: "cancel"`:** While Milestone B (`OutboxEntry::Cancel` replacement path) is pending, `PUT [/scope/{scope}]/queues/{name}` rejects `singletonMode: "cancel"` with `400 invalid_queue_config` (`"singletonMode 'cancel' is not yet enabled; use 'skip'"`), even though `SingletonMode::Cancel = 2` is reserved in the `QueueRow` v3 codec. Milestone B will remove this guard when implementing the replacement path.
 - **Debounce listing page cap and metadata-only decode:** `GET [/scope/{scope}]/queues/{name}/debounce` caps `limit` at `100` (`DEFAULT_DEBOUNCE_LIST_LIMIT = MAX_DEBOUNCE_LIST_LIMIT = 100`) and decodes only `DebounceMeta` (header fields + key, skipping payload/headers) under the engine lock to bound per-request memory and lock hold time.
 - **Hot-path singleton skip logging:** `turn/queue.rs` is marked `#[hot-path]` (no `info!` logging on normal firing paths), so `SingletonMode::Skip` increments `cairnflow_queue_singleton_skipped_total` and emits a structured `tracing::debug!` log with `existing_invocation_id`.

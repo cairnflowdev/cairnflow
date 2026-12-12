@@ -53,6 +53,13 @@ export function QueueForm({ initial, onClose }: { initial?: IngestionQueue; onCl
       : "0",
   );
   const [maxBacklogDirty, setMaxBacklogDirty] = useState(false);
+  const [debounceMs, setDebounceMs] = useState(String(initial?.debounceMs ?? 0));
+  const [debounceMaxWaitMs, setDebounceMaxWaitMs] = useState(
+    String(initial?.debounceMaxWaitMs ?? 0),
+  );
+  const [singletonMode, setSingletonMode] = useState<"" | "skip" | "cancel">(
+    initial?.singletonMode ?? "",
+  );
   const [limitKey, setLimitKey] = useState(initial?.limitKey ?? "");
   const [deadLetterQueue, setDeadLetterQueue] = useState(initial?.deadLetterQueue ?? "");
   const [onFailure, setOnFailure] = useState(() => {
@@ -75,6 +82,8 @@ export function QueueForm({ initial, onClose }: { initial?: IngestionQueue; onCl
     setRateUnit(p.rateUnit);
     setBatchSize(p.batchSize);
     setBatchWindowMs(p.batchWindowMs);
+    setDebounceMs(p.debounceMs);
+    setDebounceMaxWaitMs(p.debounceMaxWaitMs);
   };
 
   const save = useMutation({
@@ -94,7 +103,26 @@ export function QueueForm({ initial, onClose }: { initial?: IngestionQueue; onCl
     },
   });
 
-  const parsedMaxInFlight = Number(maxInFlight) || 0;
+  const parsedMaxInFlight = Math.max(0, Math.floor(Number(maxInFlight) || 0));
+  const parsedBatchSize = Math.max(1, Math.min(1000, Math.floor(Number(batchSize) || 1)));
+  const parsedBatchWindow = Math.max(0, Math.floor(Number(batchWindowMs) || 0));
+  const parsedDebounceMs = Math.max(0, Math.floor(Number(debounceMs) || 0));
+  const parsedDebounceMaxWait = Math.max(0, Math.floor(Number(debounceMaxWaitMs) || 0));
+  const maxDebounceMs = 86_400_000;
+  const scopeMissing = (parsedMaxInFlight > 0 || singletonMode !== "") && scope.trim() === "";
+  const debounceRangeErr =
+    parsedDebounceMs > 0 && (parsedDebounceMs < 100 || parsedDebounceMs > maxDebounceMs);
+  const debounceMaxWaitErr =
+    parsedDebounceMaxWait > 0 &&
+    (parsedDebounceMs === 0 ||
+      parsedDebounceMaxWait < parsedDebounceMs ||
+      parsedDebounceMaxWait > maxDebounceMs);
+  const coalesceBatchErr =
+    ((parsedDebounceMs > 0 || singletonMode !== "") && parsedBatchSize > 1) ||
+    (parsedDebounceMs > 0 && parsedBatchWindow > 0);
+  const cancelInFlightErr = singletonMode === "cancel" && parsedMaxInFlight > 0;
+  const hasValidationErr =
+    scopeMissing || debounceRangeErr || debounceMaxWaitErr || coalesceBatchErr || cancelInFlightErr;
 
   return (
     <Dialog open onOpenChange={(o) => !o && onClose()}>
@@ -115,6 +143,9 @@ export function QueueForm({ initial, onClose }: { initial?: IngestionQueue; onCl
           </Button>
           <Button type="button" size="sm" variant="outline" onClick={() => applyPreset("webhook")}>
             {m.queue_preset_webhook()}
+          </Button>
+          <Button type="button" size="sm" variant="outline" onClick={() => applyPreset("debounce")}>
+            {m.queue_preset_debounce()}
           </Button>
         </div>
 
@@ -167,6 +198,9 @@ export function QueueForm({ initial, onClose }: { initial?: IngestionQueue; onCl
               batchWindowMs: bw,
               maxInFlight: mif,
               maxBacklogBytes: mbb,
+              debounceMs: parsedDebounceMs,
+              debounceMaxWaitMs: parsedDebounceMs > 0 ? parsedDebounceMaxWait : 0,
+              ...(singletonMode ? { singletonMode } : {}),
               ...(limitKey.trim() ? { limitKey: limitKey.trim() } : {}),
               ...(dlq ? { deadLetterQueue: dlq } : {}),
               ...(parsedOnFailure ? { onFailure: parsedOnFailure } : {}),
@@ -328,6 +362,69 @@ export function QueueForm({ initial, onClose }: { initial?: IngestionQueue; onCl
             ) : null}
           </div>
 
+          <Label htmlFor="q-debounce">{m.queue_debounce_field()}</Label>
+          <div className="flex flex-col gap-1">
+            <div className="grid grid-cols-2 gap-2">
+              <Input
+                id="q-debounce"
+                type="number"
+                min={0}
+                max={maxDebounceMs}
+                value={debounceMs}
+                onChange={(e) => setDebounceMs(e.target.value)}
+                placeholder="0"
+              />
+              <Input
+                aria-label={m.queue_debounce_max_wait()}
+                type="number"
+                min={0}
+                max={maxDebounceMs}
+                value={debounceMaxWaitMs}
+                disabled={parsedDebounceMs === 0}
+                onChange={(e) => setDebounceMaxWaitMs(e.target.value)}
+                placeholder={`${m.queue_debounce_max_wait()} (${m.queue_debounce_auto()})`}
+              />
+            </div>
+            {debounceRangeErr ? (
+              <p role="alert" className="text-xs text-destructive">
+                {m.queue_debounce_min_err()}
+              </p>
+            ) : null}
+            {debounceMaxWaitErr ? (
+              <p role="alert" className="text-xs text-destructive">
+                {m.queue_debounce_max_wait_err()}
+              </p>
+            ) : null}
+            {coalesceBatchErr ? (
+              <p role="alert" className="text-xs text-destructive">
+                {m.queue_coalesce_batch_err()}
+              </p>
+            ) : null}
+          </div>
+
+          <Label htmlFor="q-singleton">{m.queue_singleton_field()}</Label>
+          <div className="flex flex-col gap-1">
+            <NativeSelect
+              id="q-singleton"
+              value={singletonMode}
+              onChange={(e) => setSingletonMode(e.target.value as "" | "skip" | "cancel")}
+            >
+              <option value="">{m.queue_singleton_off()}</option>
+              <option value="skip">{m.queue_singleton_skip()}</option>
+              <option value="cancel">{m.queue_singleton_cancel()}</option>
+            </NativeSelect>
+            {singletonMode !== "" && scope.trim() === "" ? (
+              <p role="alert" className="text-xs text-destructive">
+                {m.queue_singleton_scope_err()}
+              </p>
+            ) : null}
+            {cancelInFlightErr ? (
+              <p role="alert" className="text-xs text-destructive">
+                {m.queue_singleton_cancel_inflight_err()}
+              </p>
+            ) : null}
+          </div>
+
           <Label htmlFor="q-limit-key">{m.queue_limit_key()}</Label>
           <Input
             id="q-limit-key"
@@ -384,10 +481,7 @@ export function QueueForm({ initial, onClose }: { initial?: IngestionQueue; onCl
             <Button type="button" variant="outline" onClick={onClose}>
               {m.confirm_cancel()}
             </Button>
-            <Button
-              type="submit"
-              disabled={save.isPending || (parsedMaxInFlight > 0 && scope.trim() === "")}
-            >
+            <Button type="submit" disabled={save.isPending || hasValidationErr}>
               {m.schedule_save()}
             </Button>
           </DialogFooter>

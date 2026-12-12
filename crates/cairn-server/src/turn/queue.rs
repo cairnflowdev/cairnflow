@@ -851,38 +851,48 @@ pub async fn fire_one_queue(
     } else {
         None
     };
-    if let (Some(SingletonMode::Skip), Some(kh)) = (row.singleton_mode, singleton_kh) {
+    let mut cancel_inv = None;
+    if let (Some(mode), Some(kh)) = (row.singleton_mode, singleton_kh) {
         if let Some(existing_inv) = engine
             .queue_singleton_live(&id, head.queue_epoch, &kh)
             .await?
         {
-            // Charge 0 rate-limit tokens and advance past the duplicate item (RFC 0004 §4.2).
-            let skip_due = compute_due_after_fire(&row, &head, next_debounce_due_ms, now_ms);
-            engine
-                .queue_commit_attached(QueueFeedCommit {
-                    queue_id: id,
-                    old_due,
-                    new_due: skip_due,
-                    head,
-                    retired_chunks,
-                    fired_debounce: None,
-                    in_flight_inv: None,
-                    key_in_flight: None,
-                })
-                .await?;
-            crate::metrics::queues::singleton_skipped();
-            tracing::debug!(
-                queue = %row.name,
-                key = %target.object_key,
-                existing_invocation_id = %hex(&existing_inv),
-                "skipped queue fire because singleton invocation is live"
-            );
-            return Ok(QueueFireOutcome::Fired {
-                tenant,
-                items: 0,
-                retired_bytes,
-                more_due_now: skip_due <= now_ms,
-            });
+            match mode {
+                SingletonMode::Skip => {
+                    // Charge 0 rate-limit tokens and advance past the duplicate item (RFC 0004 §4.2).
+                    let skip_due =
+                        compute_due_after_fire(&row, &head, next_debounce_due_ms, now_ms);
+                    engine
+                        .queue_commit_attached(QueueFeedCommit {
+                            queue_id: id,
+                            old_due,
+                            new_due: skip_due,
+                            head,
+                            retired_chunks,
+                            fired_debounce: None,
+                            in_flight_inv: None,
+                            key_in_flight: None,
+                            cancel_inv: None,
+                        })
+                        .await?;
+                    crate::metrics::queues::singleton_skipped();
+                    tracing::debug!(
+                        queue = %row.name,
+                        key = %target.object_key,
+                        existing_invocation_id = %hex(&existing_inv),
+                        "skipped queue fire because singleton invocation is live"
+                    );
+                    return Ok(QueueFireOutcome::Fired {
+                        tenant,
+                        items: 0,
+                        retired_bytes,
+                        more_due_now: skip_due <= now_ms,
+                    });
+                }
+                SingletonMode::Cancel => {
+                    cancel_inv = Some(existing_inv);
+                }
+            }
         }
     }
 
@@ -988,6 +998,7 @@ pub async fn fire_one_queue(
             fired_debounce: None,
             in_flight_inv,
             key_in_flight: singleton_kh.map(|kh| (kh, run_id)),
+            cancel_inv,
         };
         let origin =
             (row.max_in_flight > 0 || singleton_kh.is_some()).then_some((id, head.queue_epoch));
@@ -1022,6 +1033,17 @@ pub async fn fire_one_queue(
         return match admitted {
             Ok(A::Created { guard, held }) => {
                 drop(guard);
+                if let Some(old_inv) = cancel_inv {
+                    ctx.drainer.nudge();
+                    crate::metrics::queues::singleton_replaced();
+                    tracing::debug!(
+                        queue = %row.name,
+                        key = %target.object_key,
+                        replaced_invocation_id = %hex(&old_inv),
+                        new_invocation_id = %hex(&run_id),
+                        "replaced live singleton invocation via outbox cancel"
+                    );
+                }
                 if held.is_none() {
                     ctx.runner.queue(run_id);
                 }
@@ -1047,6 +1069,7 @@ pub async fn fire_one_queue(
                         fired_debounce: None,
                         in_flight_inv: None,
                         key_in_flight: None,
+                        cancel_inv: None,
                     })
                     .await?;
                 cairn_store::failpoint!("turn::queue::after_fire", err);
@@ -1107,6 +1130,7 @@ pub async fn fire_one_queue(
                 fired_debounce: None,
                 in_flight_inv: None,
                 key_in_flight: None,
+                cancel_inv: None,
             },
             fire,
         )
@@ -1247,37 +1271,47 @@ async fn fire_debounced_entry(
     } else {
         None
     };
-    if let (Some(SingletonMode::Skip), Some(kh)) = (row.singleton_mode, singleton_kh) {
+    let mut cancel_inv = None;
+    if let (Some(mode), Some(kh)) = (row.singleton_mode, singleton_kh) {
         if let Some(existing_inv) = engine
             .queue_singleton_live(&id, head.queue_epoch, &kh)
             .await?
         {
-            let skip_due = compute_due_after_fire(&row, &head, next_debounce_due_ms, now_ms);
-            engine
-                .queue_commit_attached(QueueFeedCommit {
-                    queue_id: id,
-                    old_due,
-                    new_due: skip_due,
-                    head,
-                    retired_chunks: vec![],
-                    fired_debounce: Some((due_ms, key_hash)),
-                    in_flight_inv: None,
-                    key_in_flight: None,
-                })
-                .await?;
-            crate::metrics::queues::singleton_skipped();
-            tracing::debug!(
-                queue = %row.name,
-                key = %target.object_key,
-                existing_invocation_id = %hex(&existing_inv),
-                "skipped debounced queue fire because singleton invocation is live"
-            );
-            return Ok(QueueFireOutcome::Fired {
-                tenant,
-                items: 0,
-                retired_bytes,
-                more_due_now: skip_due <= now_ms,
-            });
+            match mode {
+                SingletonMode::Skip => {
+                    let skip_due =
+                        compute_due_after_fire(&row, &head, next_debounce_due_ms, now_ms);
+                    engine
+                        .queue_commit_attached(QueueFeedCommit {
+                            queue_id: id,
+                            old_due,
+                            new_due: skip_due,
+                            head,
+                            retired_chunks: vec![],
+                            fired_debounce: Some((due_ms, key_hash)),
+                            in_flight_inv: None,
+                            key_in_flight: None,
+                            cancel_inv: None,
+                        })
+                        .await?;
+                    crate::metrics::queues::singleton_skipped();
+                    tracing::debug!(
+                        queue = %row.name,
+                        key = %target.object_key,
+                        existing_invocation_id = %hex(&existing_inv),
+                        "skipped debounced queue fire because singleton invocation is live"
+                    );
+                    return Ok(QueueFireOutcome::Fired {
+                        tenant,
+                        items: 0,
+                        retired_bytes,
+                        more_due_now: skip_due <= now_ms,
+                    });
+                }
+                SingletonMode::Cancel => {
+                    cancel_inv = Some(existing_inv);
+                }
+            }
         }
     }
 
@@ -1378,6 +1412,7 @@ async fn fire_debounced_entry(
             fired_debounce: Some((due_ms, key_hash)),
             in_flight_inv,
             key_in_flight: singleton_kh.map(|kh| (kh, run_id)),
+            cancel_inv,
         };
         let origin =
             (row.max_in_flight > 0 || singleton_kh.is_some()).then_some((id, head.queue_epoch));
@@ -1412,6 +1447,17 @@ async fn fire_debounced_entry(
         return match admitted {
             Ok(A::Created { guard, held }) => {
                 drop(guard);
+                if let Some(old_inv) = cancel_inv {
+                    ctx.drainer.nudge();
+                    crate::metrics::queues::singleton_replaced();
+                    tracing::debug!(
+                        queue = %row.name,
+                        key = %target.object_key,
+                        replaced_invocation_id = %hex(&old_inv),
+                        new_invocation_id = %hex(&run_id),
+                        "replaced live debounced singleton invocation via outbox cancel"
+                    );
+                }
                 if held.is_none() {
                     ctx.runner.queue(run_id);
                 }
@@ -1437,6 +1483,7 @@ async fn fire_debounced_entry(
                         fired_debounce: Some((due_ms, key_hash)),
                         in_flight_inv: None,
                         key_in_flight: None,
+                        cancel_inv: None,
                     })
                     .await?;
                 cairn_store::failpoint!("turn::queue::after_fire", err);
@@ -1497,6 +1544,7 @@ async fn fire_debounced_entry(
                 fired_debounce: Some((due_ms, key_hash)),
                 in_flight_inv: None,
                 key_in_flight: None,
+                cancel_inv: None,
             },
             fire,
         )

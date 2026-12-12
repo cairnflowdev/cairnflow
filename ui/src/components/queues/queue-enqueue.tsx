@@ -187,9 +187,24 @@ export function QueueEnqueueDialog({
                     id="qe-key"
                     value={itemKey}
                     onChange={(e) => setItemKey(e.target.value)}
-                    placeholder="optional"
+                    required={
+                      ((queue.debounceMs ?? 0) > 0 || Boolean(queue.singletonMode)) &&
+                      !queue.target.key
+                    }
+                    placeholder={
+                      ((queue.debounceMs ?? 0) > 0 || Boolean(queue.singletonMode)) &&
+                      !queue.target.key
+                        ? "doc-42 (required)"
+                        : "optional"
+                    }
                     spellCheck={false}
                   />
+                  {((queue.debounceMs ?? 0) > 0 || Boolean(queue.singletonMode)) &&
+                  !queue.target.key ? (
+                    <p className="text-xs text-muted-foreground">
+                      {m.queue_enqueue_key_required()}
+                    </p>
+                  ) : null}
                 </div>
                 <div className="flex flex-col gap-1">
                   <Label htmlFor="qe-idemp">{m.queue_enqueue_idemp()}</Label>

@@ -196,6 +196,11 @@ function Queues() {
                         {m.queue_chunks_n({ n: fmt(q.chunkCount) })}
                       </span>
                     ) : null}
+                    {(q.pendingDebounceKeys ?? 0) > 0 ? (
+                      <span className="ml-2 text-xs text-muted-foreground">
+                        {m.queue_debounce_keys_n({ n: fmt(q.pendingDebounceKeys ?? 0) })}
+                      </span>
+                    ) : null}
                   </TD>
                   <TD priority="hidden" numeric className="whitespace-nowrap">
                     {fmt(q.inFlight)}

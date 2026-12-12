@@ -289,18 +289,11 @@ fn check_put(ctx: &turn::Ctx<'_>, p: &PutQueue) -> Option<QueueAnswer> {
                 "singletonMode cannot be combined with batchSize > 1",
             ));
         }
-        if mode == SingletonMode::Cancel {
-            if p.max_in_flight > 0 {
-                return Some(refused(
-                    400,
-                    Some(INVALID_QUEUE_CONFIG),
-                    "singletonMode 'cancel' cannot be combined with maxInFlight > 0",
-                ));
-            }
+        if mode == SingletonMode::Cancel && p.max_in_flight > 0 {
             return Some(refused(
                 400,
                 Some(INVALID_QUEUE_CONFIG),
-                "singletonMode 'cancel' is not yet enabled; use 'skip'",
+                "singletonMode 'cancel' cannot be combined with maxInFlight > 0",
             ));
         }
     }
