@@ -403,6 +403,16 @@ export interface CairnToolsOptions {
    * function deciding from the input. Needs `ctx.promise` — i.e. a virtual object or workflow.
    */
   readonly approve?: readonly string[] | ((name: string, input: unknown) => boolean);
+  /**
+   * Tools whose `execute` performs durable Cairnflow orchestration directly (`ctx.call`,
+   * `ctx.all`, `ctx.sleep`, `ctx.awakeable`, `ctx.artifact.put`, `ctx.scoped`, …).
+   *
+   * Unlike regular tools, durable tools are **not** wrapped in `ctx.run()`, while still
+   * getting trace spans, UI chunk emission (`tool-input-available`, `tool-output-available`,
+   * `tool-output-error`), and optional `approve` gating. Their body must follow normal
+   * Cairnflow determinism rules (wrap any non-durable side effects in `ctx.run()`).
+   */
+  readonly durable?: readonly string[] | ((name: string) => boolean);
 }
 
 /** Approval id of a tool call — the promise name on the object. */
@@ -483,6 +493,13 @@ export function cairnTools<T extends Record<string, object>>(
   const gate = opts.approve;
   const needs = (name: string, input: unknown): boolean =>
     gate === undefined ? false : typeof gate === "function" ? gate(name, input) : gate.includes(name);
+  const durableOpt = opts.durable;
+  const isDurable = (name: string): boolean =>
+    durableOpt === undefined
+      ? false
+      : typeof durableOpt === "function"
+        ? durableOpt(name)
+        : durableOpt.includes(name);
   const out: Record<string, object> = {};
   for (const [name, tool] of Object.entries(tools)) {
     const exec = (tool as { execute?: unknown }).execute;
@@ -527,6 +544,26 @@ export function cairnTools<T extends Record<string, object>>(
               return { denied: true, ...reason } satisfies Denied;
             });
           }
+        }
+        if (isDurable(name)) {
+          return ctx.trace.span(
+            `tool ${name}`,
+            async () => {
+              ui.append(call);
+              for (const c of answer) ui.append(c);
+              try {
+                const output = json(await exec.call(tool, input, options));
+                ui.append({ type: "tool-output-available", toolCallId, output });
+                return output;
+              } catch (e) {
+                if (e instanceof TerminalError) {
+                  ui.append({ type: "tool-output-error", toolCallId, errorText: e.message });
+                }
+                throw e;
+              }
+            },
+            { tool: name },
+          );
         }
         return ctx.trace.span(
           `tool ${name}`,
