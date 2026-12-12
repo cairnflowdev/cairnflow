@@ -317,6 +317,18 @@ fn parse_args_from(
             }
             continue;
         }
+        if let Some((name, val)) = a.split_once('=') {
+            if let Some(flag) = FLAGS.iter().find(|f| f.name == name) {
+                match flag.apply {
+                    Apply::Switch(_) => return Err(format!("{name} does not take a value")),
+                    Apply::Value(apply) => {
+                        apply(&mut p, name, val)?;
+                        i += 1;
+                        continue;
+                    }
+                }
+            }
+        }
         // `--auto-split on` or `--auto-split=on`, and its knobs.
         if crate::autosplit::AutoSplitConfig::owns(a.split('=').next().unwrap_or(a)) {
             match a.split_once('=') {
@@ -3698,7 +3710,6 @@ mod tests {
     /// preserving `=` inside the value, keeping `--gc-retired-dbs=plan`, and rejecting
     /// values passed to switch flags.
     #[test]
-    #[ignore = "red until --flag=value support"]
     fn equals_form_is_accepted_for_value_flags() {
         let a = ok(&[
             "--node-id=node-a",
