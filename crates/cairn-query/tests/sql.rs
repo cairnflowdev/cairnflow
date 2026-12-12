@@ -4156,3 +4156,104 @@ async fn worker_ctx_reads_like_the_coordinator() -> Result<()> {
     }
     Ok(())
 }
+
+/// Querying `sys_state` without a `scope` filter only looks up the unscoped object.
+/// When that returns 0 rows but the object actually lives under a non-empty scope
+/// (visible in `ObjectKeys`), the query returns a warning naming that scope.
+#[tokio::test]
+#[ignore = "red until scoped-object SQL warning"]
+async fn sys_state_warns_when_scope_omitted_but_scoped_object_exists() -> Result<()> {
+    let mut fx = fixture(1, mixed).await?;
+    let tenant = TenantId::new("acme").unwrap();
+    let scope = cairn_store::Scope::new("sandbox").unwrap();
+    let pk = cairn_store::keys::object_owner(&tenant, Some(&scope), "ResearchChat", "chat-1")
+        .unwrap();
+    let id = make_invocation_id(pk, [7; 16]);
+    let e = fx
+        .engines
+        .iter_mut()
+        .find(|e| e.owns_key(pk))
+        .expect("has an owner range");
+    let q = queue("acme", "ResearchChat");
+    let seq = e.next_queue_seq(&q).await?;
+    e.create(
+        id,
+        &Target {
+            tenant: tenant.clone(),
+            scope: Some(scope.clone()),
+            service: "ResearchChat".into(),
+            handler: "send".into(),
+            object_key: "chat-1".into(),
+        },
+        CreateOptions {
+            queue: Some((&q, seq)),
+            ..Default::default()
+        },
+        StartParams::default(),
+        Bytes::new(),
+    )
+    .await?;
+    let mut m = cairn_store::Mutations::new();
+    m.set_state(
+        pk,
+        &tenant,
+        Some(&scope),
+        "ResearchChat",
+        "chat-1",
+        b"messages",
+        b"[]",
+    );
+    e.writer_mut().commit(m).await?;
+
+    // Wait until the scoped state is visible on the read snapshot.
+    let scoped_sql = "SELECT state_key FROM sys_state \
+                      WHERE service = 'ResearchChat' AND key = 'chat-1' AND scope = 'sandbox'";
+    let t0 = std::time::Instant::now();
+    loop {
+        let out = run(
+            fx.ctx(TenantScope::One("acme".into())),
+            scoped_sql,
+            Limits::default(),
+        )
+        .await?;
+        if strings(&out.batches, 0) == vec!["messages".to_string()] {
+            ensure!(
+                out.warnings.is_empty(),
+                "explicit scope query must not warn: {:?}",
+                out.warnings
+            );
+            break;
+        }
+        ensure!(t0.elapsed() < Duration::from_secs(10), "{:?}", out.batches);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Omitting `scope`: returns 0 rows and emits a warning pointing to `sandbox` (both local and split/remote).
+    let unscoped_sql = "SELECT state_key FROM sys_state \
+                        WHERE service = 'ResearchChat' AND key = 'chat-1'";
+    for ctx in [
+        fx.ctx(TenantScope::One("acme".into())),
+        fx.split_ctx(TenantScope::One("acme".into()), Mode::Up),
+    ] {
+        let out = run(ctx, unscoped_sql, Limits::default()).await?;
+        ensure!(strings(&out.batches, 0).is_empty(), "{:?}", out.batches);
+        ensure!(
+            out.warnings
+                .iter()
+                .any(|w| w.reason.contains("sandbox") && w.reason.contains("AND scope = 'sandbox'")),
+            "expected scope warning, got: {:?}",
+            out.warnings
+        );
+    }
+
+    // `sys_object` also supports exact `key` filter via prefix seek.
+    let out = run(
+        fx.ctx(TenantScope::One("acme".into())),
+        "SELECT scope, key FROM sys_object WHERE service = 'ResearchChat' AND key = 'chat-1'",
+        Limits::default(),
+    )
+    .await?;
+    ensure!(strings(&out.batches, 0) == vec!["sandbox".to_string()]);
+    ensure!(strings(&out.batches, 1) == vec!["chat-1".to_string()]);
+    Ok(())
+}
