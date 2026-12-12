@@ -929,7 +929,6 @@ test("cairnTools durable option runs durable ctx.* orchestration outside ctx.run
 
 test(
   "cairnMiddleware strips request (BYOK Authorization headers) and response.body from the journal in wrapGenerate and wrapStream",
-  { skip: "red until wrapStream also strips response.body" },
   async () => {
     const v = await vercel();
     const secret = "sk-byok-super-secret-token";
