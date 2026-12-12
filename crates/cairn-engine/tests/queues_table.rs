@@ -899,11 +899,13 @@ async fn randomized_queue_coalesce_and_singleton_state_machine() {
         tracks_singleton: bool,
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn assert_invariants<S: RangeStore>(
-        eng: &Engine<S>,
+        eng: &mut Engine<S>,
         qid: &InvocationId,
         epoch: u64,
         ref_singleton: &BTreeMap<String, InvocationId>,
+        ref_cancels: &std::collections::BTreeSet<(InvocationId, InvocationId)>,
         ref_inflight: u32,
         seed: u64,
         step: usize,
@@ -1029,6 +1031,28 @@ async fn randomized_queue_coalesce_and_singleton_state_machine() {
                 "seed {seed} step {step}: stranded runnable queue! row={row:?} head={head:?}"
             );
         }
+
+        // 6. Durable OutboxEntry::Cancel survival (checked across crash/reopen too).
+        if !ref_cancels.is_empty() {
+            let outbox = eng.pending_outbox(4096).await.unwrap();
+            let got_cancels: std::collections::BTreeSet<(InvocationId, InvocationId)> = outbox
+                .into_iter()
+                .filter_map(|(_, entry)| match entry {
+                    cairn_engine::OutboxEntry::Cancel(c)
+                        if c.id_completion == cairn_engine::queue::SINGLETON_CANCEL_COMPLETION =>
+                    {
+                        Some((c.caller, c.target))
+                    }
+                    _ => None,
+                })
+                .collect();
+            for pair in ref_cancels {
+                assert!(
+                    got_cancels.contains(pair),
+                    "seed {seed} step {step}: missing durable OutboxEntry::Cancel for {pair:?}"
+                );
+            }
+        }
     }
 
     async fn finish_inv<S: RangeStore>(eng: &mut Engine<S>, id: &InvocationId) {
@@ -1068,6 +1092,7 @@ async fn randomized_queue_coalesce_and_singleton_state_machine() {
         next_inv_nonce: &mut u64,
         live_invs: &mut Vec<LiveInv>,
         ref_singleton: &mut BTreeMap<String, InvocationId>,
+        ref_cancels: &mut std::collections::BTreeSet<(InvocationId, InvocationId)>,
         ref_inflight: &mut u32,
     ) -> bool {
         let plan = eng.queue_plan_feed(&qid, now_ms).await.unwrap();
@@ -1226,6 +1251,9 @@ async fn randomized_queue_coalesce_and_singleton_state_machine() {
                 .unwrap();
                 if tracks_singleton {
                     ref_singleton.insert(key.clone(), run_id);
+                }
+                if let Some(old_inv) = cancel_inv {
+                    ref_cancels.insert((run_id, old_inv));
                 }
                 live_invs.push(LiveInv {
                     id: run_id,
@@ -1387,6 +1415,9 @@ async fn randomized_queue_coalesce_and_singleton_state_machine() {
                 if tracks_singleton {
                     ref_singleton.insert(key.clone(), run_id);
                 }
+                if let Some(old_inv) = cancel_inv {
+                    ref_cancels.insert((run_id, old_inv));
+                }
                 live_invs.push(LiveInv {
                     id: run_id,
                     key,
@@ -1467,6 +1498,8 @@ async fn randomized_queue_coalesce_and_singleton_state_machine() {
         let mut live_invs: Vec<LiveInv> = Vec::new();
         let mut terminal_invs: Vec<InvocationId> = Vec::new();
         let mut ref_singleton: BTreeMap<String, InvocationId> = BTreeMap::new();
+        let mut ref_cancels: std::collections::BTreeSet<(InvocationId, InvocationId)> =
+            std::collections::BTreeSet::new();
         let mut ref_inflight = 0u32;
 
         for step in 0..steps {
@@ -1561,6 +1594,7 @@ async fn randomized_queue_coalesce_and_singleton_state_machine() {
                         &mut next_inv_nonce,
                         &mut live_invs,
                         &mut ref_singleton,
+                        &mut ref_cancels,
                         &mut ref_inflight,
                     )
                     .await;
@@ -1762,7 +1796,17 @@ async fn randomized_queue_coalesce_and_singleton_state_machine() {
                 }
             }
 
-            assert_invariants(&eng, &qid, epoch, &ref_singleton, ref_inflight, seed, step).await;
+            assert_invariants(
+                &mut eng,
+                &qid,
+                epoch,
+                &ref_singleton,
+                &ref_cancels,
+                ref_inflight,
+                seed,
+                step,
+            )
+            .await;
         }
 
         // End-of-seed full drain check: unpause, retire all live invocations, advance clock,
@@ -1790,6 +1834,7 @@ async fn randomized_queue_coalesce_and_singleton_state_machine() {
                 &mut next_inv_nonce,
                 &mut live_invs,
                 &mut ref_singleton,
+                &mut ref_cancels,
                 &mut ref_inflight,
             )
             .await;
@@ -1806,7 +1851,17 @@ async fn randomized_queue_coalesce_and_singleton_state_machine() {
                 break;
             }
         }
-        assert_invariants(&eng, &qid, epoch, &ref_singleton, ref_inflight, seed, steps).await;
+        assert_invariants(
+            &mut eng,
+            &qid,
+            epoch,
+            &ref_singleton,
+            &ref_cancels,
+            ref_inflight,
+            seed,
+            steps,
+        )
+        .await;
         let (_, due, head) = eng.queue_with_head(&qid).await.unwrap().unwrap();
         assert!(
             head.is_empty(),

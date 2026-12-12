@@ -1163,7 +1163,12 @@ async fn outbox_row<'c>(
         }
         OutboxEntry::Cancel(c) => {
             let lock = lock.expect("local cancel holds the child lock");
-            cancel_child_held(engine, ctx, lock.guard(held), c.target).await?;
+            let reason = if c.id_completion == cairn_engine::queue::SINGLETON_CANCEL_COMPLETION {
+                "superseded by singleton queue replacement"
+            } else {
+                "parent cancelled"
+            };
+            cancel_child_held(engine, ctx, lock.guard(held), c.target, reason).await?;
             engine.drop_outbox(row).await?;
             Ok(Gathered::Handled)
         }
@@ -2024,7 +2029,7 @@ pub(super) async fn cancel_child_locked<'c>(
     guard: InvGuard<'c>,
     target: InvocationId,
 ) -> Result<()> {
-    cancel_child_held(engine, ctx, &guard, target).await
+    cancel_child_held(engine, ctx, &guard, target, "parent cancelled").await
 }
 
 /// Like [`cancel_child_locked`], with `target`'s lock held and released by the
@@ -2034,6 +2039,7 @@ async fn cancel_child_held(
     ctx: &Ctx<'_>,
     _guard: &InvGuard<'_>,
     target: InvocationId,
+    reason: &str,
 ) -> Result<()> {
     // Every outcome other than `Cancelled` — already done, no longer there — is
     // normal: the child finished just before the cancel arrived. Nothing to do.
@@ -2044,9 +2050,9 @@ async fn cancel_child_held(
     // leader change, and every other call on the same key waits on a dead
     // invocation (`tests/stale_state.rs`).
     if let cairn_engine::CancelOutcome::Cancelled =
-        life::cancel(engine, ctx, target, "parent cancelled").await?
+        life::cancel(engine, ctx, target, reason).await?
     {
-        tracing::debug!(child = %hex(&target), "cancel propagated to child");
+        tracing::debug!(child = %hex(&target), reason, "cancel propagated");
     }
     Ok(())
 }

@@ -50,6 +50,13 @@ pub const HDR_QUEUE_COALESCED: &str = "cairnflow-queue-coalesced";
 /// (`Table::QueueKeyInFlight`, RFC 0004).
 pub const HDR_QUEUE_KEY_HASH: &str = "cairnflow-queue-key-hash";
 
+/// Reserved `OutboundCancel::id_completion` sentinel for `SingletonMode::Cancel` queue
+/// replacements (RFC 0004 §4.2). Avoids colliding with wire-client completion IDs (including `0`)
+/// and lets `turn/outbox.rs` distinguish queue replacements from parent-child cancellations
+/// without changing `OutboundCancel` encoding. (`u32::MAX - 1` and `u32::MAX` are reserved for
+/// `OutboxEntry::QueueDlq` and `onFailure` in `engine/queues.rs`.)
+pub const SINGLETON_CANCEL_COMPLETION: u32 = u32::MAX - 2;
+
 /// Minimum non-zero debounce window (100 ms, RFC 0004).
 pub const MIN_DEBOUNCE_MS: u64 = 100;
 

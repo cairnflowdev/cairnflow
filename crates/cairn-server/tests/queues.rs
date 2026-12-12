@@ -2935,6 +2935,21 @@ async fn queue_singleton_cancel_replaces_live_plain_and_skips_dlq() -> Result<()
                 .await?;
         let inv1 = sg1["activeInvocationId"].as_str().unwrap().to_string();
 
+        // Snapshot global singleton_replaced counter before replacing (parallel `cargo test`
+        // shares process-global Prometheus counters across sibling tests).
+        let replaced_before = {
+            let text = http
+                .get(format!("{url}/metrics"))
+                .send()
+                .await?
+                .text()
+                .await?;
+            text.lines()
+                .find_map(|l| l.strip_prefix("cairnflow_queue_singleton_replaced_total "))
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(0)
+        };
+
         // 2. Enqueue k1 msg 2 -> inv2 replaces inv1; inv1 is hard-cancelled (572) without DLQ/onFailure.
         let (st, _) = call_json(
             http.post(format!("{url}/scope/sc/queues/single-cancel/messages"))
@@ -2968,6 +2983,11 @@ async fn queue_singleton_cancel_replaces_live_plain_and_skips_dlq() -> Result<()
                 .await?;
         let inv2 = sg2["activeInvocationId"].as_str().unwrap().to_string();
         ensure!(inv2 != inv1, "slot must point to replacement invocation");
+        let (_, iv1) = call_json(http.get(format!("{url}/invocations/{inv1}"))).await?;
+        ensure!(
+            iv1["code"] == 572 && iv1["message"] == "superseded by singleton queue replacement",
+            "expected 572 superseded reason on inv1, got {iv1}"
+        );
 
         // Wait briefly and verify 572 did NOT route to DLQ or onFailure, and metric incremented.
         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -2982,14 +3002,14 @@ async fn queue_singleton_cancel_replaces_live_plain_and_skips_dlq() -> Result<()
             .await?
             .text()
             .await?;
+        let replaced_after = metrics
+            .lines()
+            .find_map(|l| l.strip_prefix("cairnflow_queue_singleton_replaced_total "))
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0);
         ensure!(
-            metrics.contains("cairnflow_queue_singleton_replaced_total 1\n"),
-            "expected singleton_replaced_total == 1, metrics excerpt: {}",
-            metrics
-                .lines()
-                .filter(|l| l.contains("singleton"))
-                .collect::<Vec<_>>()
-                .join("\n")
+            replaced_after > replaced_before,
+            "expected singleton_replaced_total to increment from {replaced_before}, got {replaced_after}"
         );
 
         // Release inv2 and verify slot clears.

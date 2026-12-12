@@ -57,6 +57,8 @@ export function QueueEnqueueDialog({
   const [headersRaw, setHeadersRaw] = useState("");
   const [idempotencyKey, setIdempotencyKey] = useState("");
   const [parseErr, setParseErr] = useState<string | null>(null);
+  const keyRequired =
+    ((queue.debounceMs ?? 0) > 0 || Boolean(queue.singletonMode)) && !queue.target.key;
 
   const parsedPreview = useMemo<{ messages: QueueMessage[]; error: string | null }>(() => {
     try {
@@ -160,6 +162,10 @@ export function QueueEnqueueDialog({
               className="flex flex-col gap-3 pt-3"
               onSubmit={(e) => {
                 e.preventDefault();
+                if (keyRequired && !itemKey.trim()) {
+                  setParseErr(m.queue_enqueue_key_empty_err());
+                  return;
+                }
                 if (parsedPreview.error || parsedPreview.messages.length === 0) {
                   setParseErr(parsedPreview.error ?? "Provide at least one JSON item");
                   return;
@@ -187,20 +193,13 @@ export function QueueEnqueueDialog({
                     id="qe-key"
                     value={itemKey}
                     onChange={(e) => setItemKey(e.target.value)}
-                    required={
-                      ((queue.debounceMs ?? 0) > 0 || Boolean(queue.singletonMode)) &&
-                      !queue.target.key
-                    }
+                    required={keyRequired}
                     placeholder={
-                      ((queue.debounceMs ?? 0) > 0 || Boolean(queue.singletonMode)) &&
-                      !queue.target.key
-                        ? "doc-42 (required)"
-                        : "optional"
+                      keyRequired ? m.queue_enqueue_key_placeholder_required() : "optional"
                     }
                     spellCheck={false}
                   />
-                  {((queue.debounceMs ?? 0) > 0 || Boolean(queue.singletonMode)) &&
-                  !queue.target.key ? (
+                  {keyRequired ? (
                     <p className="text-xs text-muted-foreground">
                       {m.queue_enqueue_key_required()}
                     </p>
