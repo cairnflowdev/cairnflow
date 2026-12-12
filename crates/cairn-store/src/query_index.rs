@@ -1077,6 +1077,7 @@ pub enum Fixed<'a> {
     Class(Class),
     Root(bool),
     Service(&'a str),
+    ObjectKey(&'a str),
     Attr(&'a str, &'a str),
 }
 
@@ -1089,6 +1090,7 @@ pub fn scan_prefix(ix: &QueryIndex, fixed: &[Fixed<'_>]) -> Option<Vec<u8>> {
             (Part::Class, Fixed::Class(c)) => b.put_u8(*c as u8),
             (Part::Root, Fixed::Root(r)) => b.put_u8(*r as u8),
             (Part::Service, Fixed::Service(s)) => put_lp(&mut b, s.as_bytes()),
+            (Part::ObjectKey, Fixed::ObjectKey(k)) => put_lp(&mut b, k.as_bytes()),
             (Part::Attr, Fixed::Attr(k, v)) => {
                 put_lp(&mut b, k.as_bytes());
                 put_lp(&mut b, v.as_bytes());

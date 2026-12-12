@@ -273,6 +273,15 @@ impl TableProvider for KeyedTable {
         .await
         .map_err(df)?;
         rows.extend(far.into_iter().flat_map(|r| r.cells));
+        if rows.is_empty()
+            && !args.contains_key("scope")
+            && matches!(
+                self.spec.name,
+                "sys_state" | "sys_value" | "sys_promise" | "sys_promise_waiter"
+            )
+        {
+            warn_if_scoped(&self.ctx, &args).await;
+        }
         let batch = to_batch(self.spec, &rows)?;
         Ok(MemorySourceConfig::try_new_exec(
             &[vec![batch]],
@@ -1559,11 +1568,73 @@ const OBJECT: Spec = Spec {
         c("range", Ty::Int, false, "owner range"),
     ],
     keys: &[&["service"]],
-    optional: &["tenant", "scope"],
+    optional: &["tenant", "scope", "key"],
 };
 
 /// Cap on counting an object's invocations during the check.
 const OBJECT_INVOCATIONS_MAX: usize = 16;
+
+/// When a scoped-object table (`sys_state`, `sys_value`, `sys_promise`,
+/// `sys_promise_waiter`) is queried without `scope` and returns 0 unscoped rows,
+/// check `sys_object` for the same `(service, key)` (O(1) prefix seek per range).
+/// If matching live objects exist under non-empty scopes, emit a hint warning so
+/// callers do not debug silent empty results.
+async fn warn_if_scoped(ctx: &QueryCtx, args: &Args) {
+    let (Some(service), Some(want_key)) = (args.get("service"), args.get("key")) else {
+        return;
+    };
+    let mut hint_args = Args::new();
+    hint_args.insert("service".into(), service.clone());
+    hint_args.insert("key".into(), want_key.clone());
+    if let Some(t) = args.get("tenant") {
+        hint_args.insert("tenant".into(), t.clone());
+    }
+    // Use an isolated warning sink so a best-effort hint never leaks `indexing` or
+    // `partial` warnings into the caller's query output.
+    let mut probe = ctx.clone();
+    probe.warnings = std::sync::Arc::default();
+    let mut rows = local(&probe, &OBJECT, &hint_args).await.unwrap_or_default();
+    if let Ok(far) = crate::remote::fan_out(&probe, || crate::remote::Scan::Keyed {
+        name: OBJECT.name.to_string(),
+        args: hint_args.clone(),
+    })
+    .await
+    {
+        rows.extend(far.into_iter().flat_map(|r| r.cells));
+    }
+    let mut scopes = std::collections::BTreeSet::new();
+    for row in rows {
+        // `OBJECT` columns: 0=tenant, 1=scope, 2=service, 3=key
+        let matches_key = matches!(row.get(3), Some(Cell::Str(k)) if k == want_key);
+        if matches_key {
+            if let Some(Cell::Str(sc)) = row.get(1) {
+                if !sc.is_empty() {
+                    scopes.insert(sc.clone());
+                }
+            }
+        }
+    }
+    if scopes.is_empty() {
+        return;
+    }
+    let list: Vec<String> = scopes.into_iter().take(3).collect();
+    let msg = if list.len() == 1 {
+        let sc = &list[0];
+        format!(
+            "scope filter omitted (queries unscoped objects only); object exists in scope '{sc}' — add AND scope = '{sc}'"
+        )
+    } else {
+        let joined = list
+            .iter()
+            .map(|sc| format!("'{sc}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "scope filter omitted (queries unscoped objects only); object exists in scopes {joined} — add AND scope = '...'"
+        )
+    };
+    ctx.warn(None, msg);
+}
 
 async fn object(ctx: &QueryCtx, snap: &RangeSnapshot, args: &Args) -> Result<Rows, QueryError> {
     let tenant = match (args.get("tenant"), &ctx.tenant) {
@@ -1587,10 +1658,21 @@ async fn object(ctx: &QueryCtx, snap: &RangeSnapshot, args: &Args) -> Result<Row
         ctx.warn(Some(snap.handle().range().id.0), "indexing");
         return Ok(Vec::new());
     }
-    let Some(prefix) = qi::scan_prefix(
-        ix,
-        &[qi::Fixed::Tenant(&tenant), qi::Fixed::Service(service)],
-    ) else {
+    let prefix = match args.get("key") {
+        Some(want_key) => qi::scan_prefix(
+            ix,
+            &[
+                qi::Fixed::Tenant(&tenant),
+                qi::Fixed::Service(service),
+                qi::Fixed::ObjectKey(want_key),
+            ],
+        ),
+        None => qi::scan_prefix(
+            ix,
+            &[qi::Fixed::Tenant(&tenant), qi::Fixed::Service(service)],
+        ),
+    };
+    let Some(prefix) = prefix else {
         return Ok(Vec::new());
     };
     let tid = TenantId::new(&tenant).map_err(|e| QueryError::Sql(e.to_string()))?;
@@ -1603,6 +1685,9 @@ async fn object(ctx: &QueryCtx, snap: &RangeSnapshot, args: &Args) -> Result<Row
         let (Some(key), scope) = (row.key, row.scope.filter(|s| !s.is_empty())) else {
             continue;
         };
+        if args.get("key").is_some_and(|want| *want != key) {
+            continue;
+        }
         if args
             .get("scope")
             .is_some_and(|want| Some(want) != scope.as_ref())
