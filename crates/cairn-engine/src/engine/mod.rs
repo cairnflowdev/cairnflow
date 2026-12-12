@@ -791,13 +791,19 @@ impl<S: RangeStore> Engine<S> {
         if let Some(c) = opts.queue_fire.as_ref().and_then(|q| q.commit.as_ref()) {
             self.stage_queue_feed(&mut muts, c);
             if let Some(target) = c.cancel_inv.filter(|t| *t != id) {
+                let comp = crate::queue::SINGLETON_CANCEL_COMPLETION;
                 let entry = OutboxEntry::Cancel(OutboundCancel {
                     caller: id,
-                    id_completion: 0,
+                    id_completion: comp,
                     target,
                 });
-                self.stage_outbox(&mut muts, partition_key_of(&id), (id, 0), &entry.encode())
-                    .await?;
+                self.stage_outbox(
+                    &mut muts,
+                    partition_key_of(&id),
+                    (id, comp),
+                    &entry.encode(),
+                )
+                .await?;
             }
             queue_next_due = c.new_due;
         }

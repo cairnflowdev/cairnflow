@@ -5754,7 +5754,7 @@ export interface components {
       debounceMs?: number;
       /** Optional anti-starvation ceiling in ms (0 = auto min(debounceMs * 4, 86400000)). */
       debounceMaxWaitMs?: number;
-      /** Opt-in keyed singleton execution policy (scoped queues only). */
+      /** Opt-in keyed singleton execution policy (scoped queues only, non-WorkflowRun targets, batchSize = 1). "skip" drops a new fire when an invocation for the key is already live. "cancel" (requires maxInFlight = 0) admits the replacement and atomically stages hard cancellation (572) of the older live invocation; only an EXCLUSIVE virtual-object target enforces strict mutual exclusion while cancelling (on a plain handler, the replacement may start before the older run finishes cancelling). */
       singletonMode?: "skip" | "cancel";
     };
     Queue: {

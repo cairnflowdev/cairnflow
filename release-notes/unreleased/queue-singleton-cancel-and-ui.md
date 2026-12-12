@@ -1,0 +1,1 @@
+Durable queues now support `singletonMode: "cancel"` on scoped queues (atomically admitting the replacement invocation and hard-cancelling the superseded run with code 572), and the web console adds debounce/singleton configuration in the queue form, a singleton key inspector, and a Debouncing tab with keyset pagination, flush, and discard actions.

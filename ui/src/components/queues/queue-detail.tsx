@@ -70,6 +70,7 @@ export function QueueDetailDialog({
   const debounceMaxWaitMs = queue.debounceMaxWaitMs ?? 0;
   const pendingDebounceKeys = queue.pendingDebounceKeys ?? 0;
   const showDebounceTab = debounceMs > 0 || pendingDebounceKeys > 0;
+  const activeTab: DetailTab = tab === "debounce" && !showDebounceTab ? "overview" : tab;
 
   // Scoped or keyed queues stamp `queue/<id>/...` on spawned invocations; unscoped, unkeyed
   // queues leave `idempotency_key` NULL, so we fall back to a read-only target view there.
@@ -102,7 +103,7 @@ export function QueueDetailDialog({
               100,
             ),
           ),
-    enabled: tab === "dlq" && (!hasExactAttribution || Boolean(queue.id)),
+    enabled: activeTab === "dlq" && (!hasExactAttribution || Boolean(queue.id)),
     refetchInterval: 5_000,
   });
 
@@ -126,7 +127,7 @@ export function QueueDetailDialog({
               },
             }),
           ),
-    enabled: tab === "debounce" && showDebounceTab,
+    enabled: activeTab === "debounce" && showDebounceTab,
     refetchInterval: debounceCursor ? false : 5_000,
   });
 
@@ -169,14 +170,13 @@ export function QueueDetailDialog({
           ),
     onSuccess: async (_res, key) => {
       setDiscardKey(null);
+      deleteDebounce.reset();
       toast.add({ title: m.queue_debounce_discarded({ key }) });
       await Promise.all([
         qc.invalidateQueries({ queryKey: ["queue-debounce"] }),
         qc.invalidateQueries({ queryKey: ["queues"] }),
       ]);
     },
-    onError: (e) =>
-      toast.add({ title: m.action_failed(), description: actionError(e), type: "error" }),
   });
 
   const checkSingleton = useMutation({
@@ -255,7 +255,7 @@ export function QueueDetailDialog({
         <Tabs<DetailTab>
           id="queue-detail"
           label={queue.name}
-          value={tab}
+          value={activeTab}
           onChange={setTab}
           options={[
             { value: "overview", label: m.queue_tab_overview() },
@@ -280,7 +280,7 @@ export function QueueDetailDialog({
           ]}
         />
 
-        {tab === "overview" ? (
+        {activeTab === "overview" ? (
           <TabPanel id="queue-detail" value="overview">
             <div className="flex flex-col gap-4 pt-3">
               <dl className="grid grid-cols-2 gap-3 rounded-md border border-border p-3 text-sm sm:grid-cols-3">
@@ -349,11 +349,13 @@ export function QueueDetailDialog({
                   <div>
                     <dt className="text-xs text-muted-foreground">{m.queue_debounce_field()}</dt>
                     <dd className="font-mono text-xs">
-                      {fmt(debounceMs)} ms (max{" "}
-                      {debounceMaxWaitMs > 0
-                        ? `${fmt(debounceMaxWaitMs)} ms`
-                        : m.queue_debounce_auto()}
-                      )
+                      {m.queue_debounce_summary({
+                        window: fmt(debounceMs),
+                        max:
+                          debounceMaxWaitMs > 0
+                            ? `${fmt(debounceMaxWaitMs)} ms`
+                            : m.queue_debounce_auto(),
+                      })}
                     </dd>
                   </div>
                 ) : null}
@@ -495,7 +497,7 @@ export function QueueDetailDialog({
           </TabPanel>
         ) : null}
 
-        {tab === "debounce" && showDebounceTab ? (
+        {activeTab === "debounce" && showDebounceTab ? (
           <TabPanel id="queue-detail" value="debounce">
             <div className="flex flex-col gap-3 pt-3">
               {debounceList.isPending ? (
@@ -506,99 +508,109 @@ export function QueueDetailDialog({
                 (() => {
                   const data = debounceList.data;
                   const entries: DebounceEntry[] = data.entries;
-                  return entries.length === 0 ? (
-                    <p className="py-6 text-center text-sm text-muted-foreground">
-                      {m.queue_debounce_empty()}
-                    </p>
-                  ) : (
+                  return (
                     <>
-                      <div className="max-h-72 overflow-y-auto">
-                        <Table>
-                          <THead>
-                            <TH>{m.queue_debounce_key()}</TH>
-                            <TH numeric>{m.queue_debounce_coalesced()}</TH>
-                            <TH>{m.queue_debounce_due()}</TH>
-                            <TH>{m.queue_debounce_first_seen()}</TH>
-                            <TH numeric>{m.queue_bytes()}</TH>
-                            <TH>
-                              <span className="sr-only">{m.actions()}</span>
-                            </TH>
-                          </THead>
-                          <TBody>
-                            {entries.map((item) => (
-                              <TRow key={item.key}>
-                                <TD
-                                  priority="primary"
-                                  className="font-mono text-xs whitespace-nowrap"
-                                >
-                                  {item.key}
-                                </TD>
-                                <TD priority="secondary" numeric className="whitespace-nowrap">
-                                  {fmt(item.coalescedCount)}
-                                </TD>
-                                <TD priority="secondary" className="text-xs whitespace-nowrap">
-                                  <Time ms={item.dueMs} />
-                                </TD>
-                                <TD priority="hidden" className="text-xs whitespace-nowrap">
-                                  <Time ms={item.firstSeenMs} />
-                                </TD>
-                                <TD priority="hidden" numeric className="text-xs whitespace-nowrap">
-                                  {formatQueueBytes(item.encodedBytes)}
-                                </TD>
-                                <TD className="whitespace-nowrap">
-                                  <RoleGate have={caps} need="operate">
-                                    {(blocked) => (
-                                      <div className="flex items-center justify-end gap-1">
-                                        <Button
-                                          type="button"
-                                          size="sm"
-                                          variant="outline"
-                                          disabled={!!blocked || flushDebounce.isPending}
-                                          title={blocked ?? undefined}
-                                          onClick={() => flushDebounce.mutate(item.key)}
-                                        >
-                                          {m.queue_debounce_flush()}
-                                        </Button>
-                                        <Button
-                                          type="button"
-                                          size="sm"
-                                          variant="destructive"
-                                          disabled={!!blocked || deleteDebounce.isPending}
-                                          title={blocked ?? undefined}
-                                          onClick={() => setDiscardKey(item.key)}
-                                        >
-                                          {m.queue_debounce_discard()}
-                                        </Button>
-                                      </div>
-                                    )}
-                                  </RoleGate>
-                                </TD>
-                              </TRow>
-                            ))}
-                          </TBody>
-                        </Table>
-                      </div>
-                      {data.nextCursor ? (
-                        <div className="flex justify-end">
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="outline"
-                            onClick={() => setDebounceCursor(data.nextCursor ?? undefined)}
-                          >
-                            {m.queue_debounce_load_more()}
-                          </Button>
+                      {entries.length === 0 ? (
+                        <p className="py-6 text-center text-sm text-muted-foreground">
+                          {m.queue_debounce_empty()}
+                        </p>
+                      ) : (
+                        <div className="max-h-72 overflow-y-auto">
+                          <Table>
+                            <THead>
+                              <TH>{m.queue_debounce_key()}</TH>
+                              <TH numeric>{m.queue_debounce_coalesced()}</TH>
+                              <TH>{m.queue_debounce_due()}</TH>
+                              <TH>{m.queue_debounce_first_seen()}</TH>
+                              <TH numeric>{m.queue_bytes()}</TH>
+                              <TH>
+                                <span className="sr-only">{m.actions()}</span>
+                              </TH>
+                            </THead>
+                            <TBody>
+                              {entries.map((item) => (
+                                <TRow key={item.key}>
+                                  <TD
+                                    priority="primary"
+                                    className="font-mono text-xs whitespace-nowrap"
+                                  >
+                                    {item.key}
+                                  </TD>
+                                  <TD priority="secondary" numeric className="whitespace-nowrap">
+                                    {fmt(item.coalescedCount)}
+                                  </TD>
+                                  <TD priority="secondary" className="text-xs whitespace-nowrap">
+                                    <Time ms={item.dueMs} />
+                                  </TD>
+                                  <TD priority="hidden" className="text-xs whitespace-nowrap">
+                                    <Time ms={item.firstSeenMs} />
+                                  </TD>
+                                  <TD
+                                    priority="hidden"
+                                    numeric
+                                    className="text-xs whitespace-nowrap"
+                                  >
+                                    {formatQueueBytes(item.encodedBytes)}
+                                  </TD>
+                                  <TD priority="secondary" className="whitespace-nowrap">
+                                    <RoleGate have={caps} need="operate">
+                                      {(blocked) => (
+                                        <div className="flex items-center justify-end gap-1">
+                                          <Button
+                                            type="button"
+                                            size="sm"
+                                            variant="outline"
+                                            disabled={!!blocked || flushDebounce.isPending}
+                                            title={blocked ?? undefined}
+                                            onClick={() => flushDebounce.mutate(item.key)}
+                                          >
+                                            {m.queue_debounce_flush()}
+                                          </Button>
+                                          <Button
+                                            type="button"
+                                            size="sm"
+                                            variant="destructive"
+                                            disabled={!!blocked || deleteDebounce.isPending}
+                                            title={blocked ?? undefined}
+                                            onClick={() => {
+                                              deleteDebounce.reset();
+                                              setDiscardKey(item.key);
+                                            }}
+                                          >
+                                            {m.queue_debounce_discard()}
+                                          </Button>
+                                        </div>
+                                      )}
+                                    </RoleGate>
+                                  </TD>
+                                </TRow>
+                              ))}
+                            </TBody>
+                          </Table>
                         </div>
-                      ) : debounceCursor ? (
-                        <div className="flex justify-end">
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="outline"
-                            onClick={() => setDebounceCursor(undefined)}
-                          >
-                            {m.queue_tab_debounce_plain()}
-                          </Button>
+                      )}
+                      {debounceCursor || data.nextCursor ? (
+                        <div className="flex items-center justify-end gap-2">
+                          {debounceCursor ? (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              onClick={() => setDebounceCursor(undefined)}
+                            >
+                              {m.queue_debounce_first_page()}
+                            </Button>
+                          ) : null}
+                          {data.nextCursor ? (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              onClick={() => setDebounceCursor(data.nextCursor ?? undefined)}
+                            >
+                              {m.queue_debounce_next_page()}
+                            </Button>
+                          ) : null}
                         </div>
                       ) : null}
                     </>
@@ -609,7 +621,7 @@ export function QueueDetailDialog({
           </TabPanel>
         ) : null}
 
-        {tab === "dlq" ? (
+        {activeTab === "dlq" ? (
           <TabPanel id="queue-detail" value="dlq">
             <div className="flex flex-col gap-3 pt-3">
               <QueryState q={dlq}>
@@ -639,7 +651,10 @@ export function QueueDetailDialog({
                       </div>
                     ) : null}
 
-                    {pausedIds.length > 0 && (queue.maxInFlight > 0 || queue.target.key) ? (
+                    {pausedIds.length > 0 &&
+                    (queue.maxInFlight > 0 ||
+                      Boolean(queue.target.key) ||
+                      Boolean(queue.singletonMode)) ? (
                       <div
                         role="status"
                         className="flex items-start gap-2 rounded-md border border-border bg-muted px-3 py-2 text-xs"
@@ -765,7 +780,12 @@ export function QueueDetailDialog({
         {discardKey ? (
           <ConfirmDialog
             open
-            onOpenChange={(o) => !o && setDiscardKey(null)}
+            onOpenChange={(o) => {
+              if (!o) {
+                setDiscardKey(null);
+                deleteDebounce.reset();
+              }
+            }}
             title={m.queue_debounce_discard_title({ key: discardKey })}
             description={m.queue_debounce_discard_body({ key: discardKey })}
             confirmLabel={m.queue_debounce_discard()}

@@ -84,6 +84,9 @@ export function QueueForm({ initial, onClose }: { initial?: IngestionQueue; onCl
     setBatchWindowMs(p.batchWindowMs);
     setDebounceMs(p.debounceMs);
     setDebounceMaxWaitMs(p.debounceMaxWaitMs);
+    if (Number(p.batchSize) > 1) {
+      setSingletonMode("");
+    }
   };
 
   const save = useMutation({
@@ -113,10 +116,9 @@ export function QueueForm({ initial, onClose }: { initial?: IngestionQueue; onCl
   const debounceRangeErr =
     parsedDebounceMs > 0 && (parsedDebounceMs < 100 || parsedDebounceMs > maxDebounceMs);
   const debounceMaxWaitErr =
+    parsedDebounceMs > 0 &&
     parsedDebounceMaxWait > 0 &&
-    (parsedDebounceMs === 0 ||
-      parsedDebounceMaxWait < parsedDebounceMs ||
-      parsedDebounceMaxWait > maxDebounceMs);
+    (parsedDebounceMaxWait < parsedDebounceMs || parsedDebounceMaxWait > maxDebounceMs);
   const coalesceBatchErr =
     ((parsedDebounceMs > 0 || singletonMode !== "") && parsedBatchSize > 1) ||
     (parsedDebounceMs > 0 && parsedBatchWindow > 0);
@@ -153,6 +155,7 @@ export function QueueForm({ initial, onClose }: { initial?: IngestionQueue; onCl
           className="grid grid-cols-[10rem_minmax(0,1fr)] items-start gap-x-3 gap-y-3 [&>label]:min-h-8"
           onSubmit={(e) => {
             e.preventDefault();
+            if (hasValidationErr) return;
             const qName = name.trim();
             const qScope = scope.trim();
             const rate = Math.max(0, Math.floor(Number(ratePerSec) || 0));
@@ -371,7 +374,13 @@ export function QueueForm({ initial, onClose }: { initial?: IngestionQueue; onCl
                 min={0}
                 max={maxDebounceMs}
                 value={debounceMs}
-                onChange={(e) => setDebounceMs(e.target.value)}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  setDebounceMs(v);
+                  if (Math.max(0, Math.floor(Number(v) || 0)) === 0) {
+                    setDebounceMaxWaitMs("0");
+                  }
+                }}
                 placeholder="0"
               />
               <Input
