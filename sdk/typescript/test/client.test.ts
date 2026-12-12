@@ -310,3 +310,93 @@ test("reconnect after a break when the last record has left the buffer (gap) ⇒
   );
   assert.equal(got[3]!.offset, 4);
 });
+
+test(
+  "followLeader: false keeps reconnecting through the original base URL on 503 and SSE moved",
+  async () => {
+    let foreign = 0;
+    const other = await serve((_url, _req, res) => {
+      foreign += 1;
+      sse(res, [["end", { next: 0 }]]);
+    });
+    let calls = 0;
+    const home = await serve((_url, _req, res) => {
+      calls += 1;
+      if (calls === 1) {
+        res.writeHead(503, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "not leader", leader: other.url }));
+      } else if (calls === 2) {
+        sse(res, [
+          ["record", { offset: 0, durable: false, data: "a" }, 0],
+          ["moved", { leader: other.url }],
+          ["reset", {}],
+        ]);
+      } else {
+        sse(res, [
+          ["record", { offset: 0, durable: false, data: "b" }, 0],
+          ["end", { next: 1 }],
+        ]);
+      }
+    });
+    const readStream = (await readStreamFn()) as unknown as (
+      base: string,
+      id: string,
+      name: string,
+      opts?: { followLeader?: boolean },
+    ) => AsyncGenerator<Ev>;
+    const got = await collect(readStream(home.url, ID, "ui", { followLeader: false }));
+    assert.deepEqual(
+      got.map((e) => e.kind),
+      ["record", "moved", "reset", "record", "end"],
+    );
+    assert.equal(foreign, 0, "must not connect directly to the advertised leader when followLeader is false");
+  },
+);
+
+test(
+  "relative base URL (/api/chat-proxy) works with readStream and does not throw or redirect on moved",
+  async () => {
+    const calls: string[] = [];
+    const enc = new TextEncoder();
+    const sseBody = (events: [string, unknown, number?][]) =>
+      new Response(
+        new ReadableStream({
+          start(c) {
+            for (const [ev, data, id] of events) {
+              c.enqueue(enc.encode(`event: ${ev}\n${id === undefined ? "" : `id: ${id}\n`}data: ${JSON.stringify(data)}\n\n`));
+            }
+            c.close();
+          },
+        }),
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      );
+    let n = 0;
+    const customFetch = (async (input: string | URL | Request) => {
+      calls.push(String(input));
+      n += 1;
+      if (n === 1) {
+        return sseBody([
+          ["record", { offset: 0, durable: false, data: 1 }, 0],
+          ["moved", { leader: "cairnflow-node-b:8080" }],
+          ["reset", {}],
+        ]);
+      }
+      return sseBody([
+        ["record", { offset: 0, durable: false, data: 2 }, 0],
+        ["end", { next: 1 }],
+      ]);
+    }) as typeof fetch;
+    const readStream = (await readStreamFn()) as unknown as (
+      base: string,
+      id: string,
+      name: string,
+      opts?: { fetch?: typeof fetch },
+    ) => AsyncGenerator<Ev>;
+    const got = await collect(readStream("/api/chat-proxy/", ID, "ui", { fetch: customFetch }));
+    assert.deepEqual(got.map((e) => e.kind), ["record", "moved", "reset", "record", "end"]);
+    assert.deepEqual(calls, [
+      `/api/chat-proxy/invocations/${ID}/streams/ui?from=0`,
+      `/api/chat-proxy/invocations/${ID}/streams/ui?from=0`,
+    ]);
+  },
+);

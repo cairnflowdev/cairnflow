@@ -30,7 +30,14 @@
  */
 
 import { TerminalError } from "./errors.ts";
-import { backoffMs, normalizeUrl as normalize, sleepAbortable as sleep, Transport } from "./transport.ts";
+import {
+  backoffMs,
+  isRelativeUrl,
+  normalizeUrl as normalize,
+  sleepAbortable as sleep,
+  Transport,
+  type TransportSeed,
+} from "./transport.ts";
 
 /** A stream event — the SSE contract of `GET /invocations/{id}/streams/{name}`. */
 export interface StreamEvent {
@@ -71,6 +78,15 @@ export interface ReadStreamOptions {
   readonly signal?: AbortSignal;
   /** Maximum consecutive failures before giving up (default 10). */
   readonly retries?: number;
+  /**
+   * Follow `leader` redirects from `503` responses and SSE `moved` events.
+   * Defaults to `false` when `base` is a relative proxy path (`/…`) and `true` otherwise.
+   * Set to `false` when talking through a BFF proxy so browsers never attempt to connect
+   * directly to internal cluster node addresses.
+   */
+  readonly followLeader?: boolean;
+  /** Replacement `fetch` (tests, custom runtimes). */
+  readonly fetch?: typeof fetch;
 }
 
 
@@ -147,13 +163,16 @@ export async function* readStream(
   opts: ReadStreamOptions = {},
 ): AsyncGenerator<StreamEvent> {
   const home = normalize(base);
+  const followLeader = opts.followLeader ?? !isRelativeUrl(home);
   let node = home;
   // `503`/`429`/network errors of **one** connection attempt: the shared transport
   // layer (`transport.ts`). The loop below handles the stream's part: reconnects, `moved`, new generations.
   const transport = new Transport({
     url: home,
     headers: { accept: "text/event-stream", ...opts.headers },
+    followLeader,
     maxAttempts: (opts.retries ?? 10) + 1,
+    ...(opts.fetch === undefined ? {} : { fetch: opts.fetch }),
   });
   let next = opts.from ?? 0;
   const max = opts.retries ?? 10;
@@ -255,12 +274,14 @@ export async function* readStream(
       last = null;
       continue;
     }
-    // Same rule as `Transport`'s `503 + leader`: do not follow a leader with
-    // a different scheme — a Bearer key does not go over `http://` to the internal
-    // address the leader advertises when the client speaks `https://`. Skip ⇒ keep reading at the original node.
-    if (typeof moved === "string" && moved.length > 0) {
+    // Same rule as `Transport`'s `503 + leader`: do not follow when `followLeader` is off,
+    // when `home` is a relative proxy path, or when the leader has a different scheme — a
+    // Bearer key does not go over `http://` to an internal address when speaking `https://`.
+    if (followLeader && !isRelativeUrl(home) && typeof moved === "string" && moved.length > 0) {
       const to = normalize(moved);
-      node = new URL(to).protocol === new URL(home).protocol ? to : home;
+      node = !isRelativeUrl(to) && new URL(to).protocol === new URL(home).protocol ? to : home;
+    } else if (moved !== undefined) {
+      node = home;
     }
     // Closed without `end` (maximum lifetime, or a leader change): reconnect from `next`.
   }
@@ -270,14 +291,12 @@ export async function* readStream(
 // connect()
 // ---------------------------------------------------------------------------
 
-export interface ConnectOptions {
-  /** Ingress port of any node (`http://host:port` or `host:port`). */
-  readonly url: string;
+export type ConnectOptions = TransportSeed & {
   /** API key (`cf_…`); the tenant is the key's tenant. */
   readonly apiKey?: string;
   /** Headers added to every request. */
   readonly headers?: Readonly<Record<string, string>>;
-  /** Follow the `leader` of a `503` (default `true`) — see `transport.ts`. */
+  /** Follow the `leader` of a `503` (defaults to `false` for relative URLs, `true` otherwise) — see `transport.ts`. */
   readonly followLeader?: boolean;
   /** Cap on the attempts of one request (default 8). */
   readonly maxAttempts?: number;
@@ -291,7 +310,7 @@ export interface ConnectOptions {
   readonly attachWaitMs?: number;
   /** Replacement `fetch`. */
   readonly fetch?: typeof fetch;
-}
+};
 
 /** Options of a call that waits for the result. */
 export interface CallOptions {
@@ -851,8 +870,14 @@ const NOT_THENABLE = new Set<PropertyKey>(["then", "catch", "finally"]);
 export function connect(opts: ConnectOptions): Client {
   const headers: Record<string, string> = { ...opts.headers };
   if (opts.apiKey !== undefined) headers["authorization"] = `Bearer ${opts.apiKey}`;
+  const seed: TransportSeed =
+    opts.url !== undefined
+      ? opts.urls !== undefined
+        ? { url: opts.url, urls: opts.urls }
+        : { url: opts.url }
+      : { urls: opts.urls! };
   const transport = new Transport({
-    url: opts.url,
+    ...seed,
     headers,
     ...(opts.followLeader === undefined ? {} : { followLeader: opts.followLeader }),
     ...(opts.maxAttempts === undefined ? {} : { maxAttempts: opts.maxAttempts }),
@@ -1155,3 +1180,14 @@ export function connect(opts: ConnectOptions): Client {
     },
   };
 }
+
+export {
+  type Approval,
+  cairnChatTransport,
+  type CairnChatTransportOptions,
+  type ChatRequest,
+  STALE_HISTORY,
+  STALE_HISTORY_CODE,
+  type StreamPart,
+} from "./chat-transport.ts";
+export type { TransportSeed } from "./transport.ts";

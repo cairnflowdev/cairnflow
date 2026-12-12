@@ -317,6 +317,18 @@ fn parse_args_from(
             }
             continue;
         }
+        if let Some((name, val)) = a.split_once('=') {
+            if let Some(flag) = FLAGS.iter().find(|f| f.name == name) {
+                match flag.apply {
+                    Apply::Switch(_) => return Err(format!("{name} does not take a value")),
+                    Apply::Value(apply) => {
+                        apply(&mut p, name, val)?;
+                        i += 1;
+                        continue;
+                    }
+                }
+            }
+        }
         // `--auto-split on` or `--auto-split=on`, and its knobs.
         if crate::autosplit::AutoSplitConfig::owns(a.split('=').next().unwrap_or(a)) {
             match a.split_once('=') {
@@ -3692,5 +3704,30 @@ mod tests {
                 "{v}"
             );
         }
+    }
+
+    /// `--flag=value` works for every value flag (not just `--auto-split=…`), while
+    /// preserving `=` inside the value, keeping `--gc-retired-dbs=plan`, and rejecting
+    /// values passed to switch flags.
+    #[test]
+    fn equals_form_is_accepted_for_value_flags() {
+        let a = ok(&[
+            "--node-id=node-a",
+            "--partitions=4",
+            "--port=8081",
+            "--lease-ttl-ms=5000",
+            "--main-store=s3://bucket/prefix?foo=bar",
+            "--gc-retired-dbs=plan",
+        ]);
+        assert_eq!(a.node_id.as_deref(), Some("node-a"));
+        assert_eq!(a.partitions, 4);
+        assert_eq!(a.port, 8081);
+        assert_eq!(a.lease_ttl_ms, 5000);
+        assert_eq!(a.main_store, "s3://bucket/prefix?foo=bar");
+        assert_eq!(a.gc_retired_dbs, Some(crate::gc::GcMode::Plan));
+        assert_eq!(
+            parse(&[], &["--no-auth=true"]).err().as_deref(),
+            Some("--no-auth does not take a value")
+        );
     }
 }

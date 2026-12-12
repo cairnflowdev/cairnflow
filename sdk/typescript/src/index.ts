@@ -160,7 +160,7 @@ export {
   SCHEME_HEADER,
   SCHEME_V1,
 } from "./identity.ts";
-export { Transport, type TransportOptions } from "./transport.ts";
+export { Transport, type TransportOptions, type TransportSeed } from "./transport.ts";
 export {
   type FetchHandler,
   fetchHandler,

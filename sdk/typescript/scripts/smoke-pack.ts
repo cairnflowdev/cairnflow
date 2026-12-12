@@ -69,6 +69,8 @@ function main(): void {
       "dist/client.d.ts",
       "dist/fetch.js",
       "dist/fetch.d.ts",
+      "dist/proxy.js",
+      "dist/proxy.d.ts",
     ]) {
       if (!files.includes(must)) fail(`tarball is missing ${must}`);
     }
@@ -253,13 +255,24 @@ export async function main(): Promise<void> {
 }
 `;
 
-/** Only the \`./client\` subpath, no \`@types/node\`: compiles for browsers. */
+/** Only the \`./client\` and \`./proxy\` subpaths, no \`@types/node\`: compiles for browsers & edge. */
 const BROWSER_TS = `
-import { connect, readStream } from "@cairnflow/sdk/client";
+import { cairnChatTransport, connect, readStream, STALE_HISTORY, STALE_HISTORY_CODE } from "@cairnflow/sdk/client";
+import { createChatProxy } from "@cairnflow/sdk/proxy";
 export async function main(): Promise<void> {
-  const c = connect({ url: "https://cairn.example.com", apiKey: "cf_x" });
+  const c = connect({ urls: ["https://cairn-a.example.com", "https://cairn-b.example.com"], apiKey: "cf_x" });
   const h = await c.service("Any").send.go!(1);
-  for await (const e of readStream("https://cairn.example.com", h.id, "ui")) void e;
+  for await (const e of readStream("https://cairn.example.com", h.id, "ui", { followLeader: false })) void e;
+  const chat = cairnChatTransport({ baseUrl: "/api/chat-proxy", service: "Chat" });
+  await chat.cancel("chat-1");
+  const proxy = createChatProxy({
+    urls: ["http://cairn-1:8080", "http://cairn-2:8080"],
+    apiKey: "cf_invoke",
+    service: "Chat",
+    scope: "sandbox",
+    authorize: (_req, ctx) => ctx.chatId !== undefined,
+  });
+  void [STALE_HISTORY, STALE_HISTORY_CODE, proxy];
 }
 `;
 

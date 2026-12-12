@@ -54,7 +54,7 @@ interface Vercel {
   cairnMiddleware(ctx: unknown, opts?: { stream?: string }): Middleware;
   cairnTools<T extends Record<string, { execute?: (...a: never[]) => unknown }>>(ctx: unknown, tools: T): T;
   uiChunks(p: Part): Part[];
-  cairnChatTransport(o: { baseUrl: string; service: string; handler: string }): Transport;
+  cairnChatTransport(o: { baseUrl: string; service: string; handler: string; cancelOnAbort?: boolean }): Transport;
 }
 async function vercel(): Promise<Vercel> {
   return (await import("../src/index.ts")) as unknown as Vercel;
@@ -358,12 +358,13 @@ test(
     const resumed = await fresh.reconnectToStream({ chatId: "c1" });
     assert.ok(resumed !== null, "active returns an id ⇒ read that id's stream");
     assert.equal((await drain(resumed!)).filter((c) => c.type === "text-delta").length, 2);
+    const abortCancel = v.cairnChatTransport({ baseUrl, service: "Chat", handler: "send", cancelOnAbort: true });
     const ac = new AbortController();
-    const live = await t.sendMessages({ chatId: "c2", messages: [], abortSignal: ac.signal });
+    const live = await abortCancel.sendMessages({ chatId: "c2", messages: [], abortSignal: ac.signal });
     ac.abort();
     await drain(live).catch(() => []);
     await new Promise((r) => setTimeout(r, 50));
-    // Cooperative cancel: the running step gets the signal, the history keeps what was generated.
+    // With cancelOnAbort: true, aborting sends cooperative cancel.
     assert.ok(calls.includes(`POST /invocations/${ID}/cancel?mode=signal`), `${calls}`);
   },
 );
@@ -718,3 +719,257 @@ test("cancelling the chunk stream (reader.cancel) closes the SSE connection", as
   await Promise.race([gone, new Promise((_, rej) => setTimeout(() => rej(new Error("SSE still open 2 s after cancel()")), 2000))]);
   assert.ok(Date.now() - t0 < 2000);
 });
+
+test(
+  "client subpath exports cairnChatTransport and STALE_HISTORY with zero node:* imports in its module graph",
+  async () => {
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    const { fileURLToPath } = await import("node:url");
+    const srcDir = path.resolve(fileURLToPath(new URL(".", import.meta.url)), "..", "src");
+    const seen = new Set<string>();
+    const queue = [path.join(srcDir, "client.ts")];
+    const nodeImports: string[] = [];
+    while (queue.length > 0) {
+      const file = queue.pop()!;
+      if (seen.has(file)) continue;
+      seen.add(file);
+      const src = fs.readFileSync(file, "utf8");
+      for (const m of src.matchAll(/(?:from|import)\s+["']([^"']+)["']/g)) {
+        const spec = m[1]!;
+        if (spec.startsWith("node:")) {
+          nodeImports.push(`${path.basename(file)} -> ${spec}`);
+        } else if (spec.startsWith(".")) {
+          const next = path.resolve(path.dirname(file), spec);
+          if (fs.existsSync(next)) queue.push(next);
+        }
+      }
+    }
+    assert.deepEqual(nodeImports, [], `client subpath must have zero node:* imports: ${nodeImports.join(", ")}`);
+    const clientMod = (await import("../src/client.ts")) as Record<string, unknown>;
+    assert.equal(typeof clientMod["cairnChatTransport"], "function");
+    assert.equal(clientMod["STALE_HISTORY_CODE"], "STALE_HISTORY");
+    assert.equal(typeof clientMod["STALE_HISTORY"], "string");
+  },
+);
+
+test(
+  "cairnChatTransport defaults cancelOnAbort to false (unmount detaches SSE without server cancel) and exposes explicit cancel(chatId)",
+  async () => {
+    const ID = "78".repeat(24);
+    const calls: string[] = [];
+    const server = http.createServer((req, res) => {
+      req.resume();
+      const u = req.url ?? "";
+      calls.push(`${req.method} ${u}`);
+      if (req.method === "POST" && u.startsWith("/invoke/Chat/send/send")) {
+        res.writeHead(202, { "content-type": "application/json", "x-cairn-invocation-id": ID });
+        res.end(JSON.stringify({ status: "waiting", id: ID }));
+      } else if (req.method === "POST" && u.startsWith("/invoke/Chat/active")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ status: "completed", id: "a", output: JSON.stringify(ID) }));
+      } else if (req.method === "GET" && u.startsWith(`/invocations/${ID}/streams/ui`)) {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write(`event: record\nid: 0\ndata: ${JSON.stringify({ offset: 0, durable: false, data: { type: "text-start", id: "t" } })}\n\n`);
+      } else if (req.method === "POST" && u.startsWith(`/invocations/${ID}/cancel`)) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ id: ID, cancelled: true, status: "running" }));
+      } else res.writeHead(404).end();
+    });
+    const baseUrl = await listen(server);
+    const clientMod = (await import("../src/client.ts")) as unknown as {
+      cairnChatTransport: (o: { baseUrl: string; service: string; cancelOnAbort?: boolean }) => {
+        sendMessages(m: { chatId: string; messages: unknown[]; abortSignal?: AbortSignal }): Promise<ReadableStream<Part>>;
+        cancel(chatId: string): Promise<boolean>;
+      };
+    };
+    const t = clientMod.cairnChatTransport({ baseUrl, service: "Chat" });
+    const ac = new AbortController();
+    const s = await t.sendMessages({ chatId: "c1", messages: [{ id: "u1", role: "user", parts: [] }], abortSignal: ac.signal });
+    const r = s.getReader();
+    await r.read(); // start
+    await r.read(); // text-start
+    ac.abort();
+    await r.cancel().catch(() => {});
+    await new Promise((res) => setTimeout(res, 50));
+    assert.ok(!calls.some((c) => c.includes("/cancel")), `abort must not cancel server invocation by default: ${calls}`);
+
+    assert.equal(await t.cancel("c1"), true);
+    assert.ok(calls.includes(`POST /invocations/${ID}/cancel?mode=signal`), `${calls}`);
+
+    // Fresh transport (after page reload) resolves active invocation before cancelling.
+    calls.length = 0;
+    const fresh = clientMod.cairnChatTransport({ baseUrl, service: "Chat" });
+    assert.equal(await fresh.cancel("c1"), true);
+    assert.ok(calls.some((c) => c.startsWith("POST /invoke/Chat/active?key=c1")), `${calls}`);
+    assert.ok(calls.includes(`POST /invocations/${ID}/cancel?mode=signal`), `${calls}`);
+  },
+);
+
+test(
+  "cairnChatTransport preserves relative baseUrl (/api/chat-proxy) and ignores internal leader on SSE moved",
+  async () => {
+    const ID = "9a".repeat(24);
+    const urls: string[] = [];
+    let streamCalls = 0;
+    const customFetch = (async (input: string | URL | Request) => {
+      const u = String(input);
+      urls.push(u);
+      if (u.startsWith("/api/chat-proxy/invoke/Chat/send/send")) {
+        return new Response(JSON.stringify({ status: "waiting", id: ID }), {
+          status: 202,
+          headers: { "content-type": "application/json", "x-cairn-invocation-id": ID },
+        });
+      }
+      if (u.startsWith(`/api/chat-proxy/invocations/${ID}/streams/ui`)) {
+        streamCalls += 1;
+        const body =
+          streamCalls === 1
+            ? `${sse(CHUNKS.slice(0, 2))}event: moved\ndata: {"leader":"cairnflow-node-b:8080"}\n\nevent: reset\ndata: {}\n\n`
+            : `${sse(CHUNKS)}event: end\ndata: {"next":${CHUNKS.length}}\n\n`;
+        return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+    const clientMod = (await import("../src/client.ts")) as unknown as {
+      cairnChatTransport: (o: { baseUrl: string; service: string; fetch?: typeof fetch }) => {
+        sendMessages(m: { chatId: string; messages: unknown[] }): Promise<ReadableStream<Part>>;
+      };
+    };
+    const t = clientMod.cairnChatTransport({ baseUrl: "/api/chat-proxy", service: "Chat", fetch: customFetch });
+    const chunks = await drain(await t.sendMessages({ chatId: "c1", messages: [{ id: "u1", role: "user", parts: [] }] }));
+    assert.ok(chunks.some((c) => c.type === "reset-step"));
+    assert.ok(urls.every((u) => u.startsWith("/api/chat-proxy/")), `every request must stay relative: ${urls}`);
+  },
+);
+
+test("cairnTools durable option runs durable ctx.* orchestration outside ctx.run, supports approve, and handles TerminalError", async () => {
+  const { cairnTools } = await import("../src/vercel.ts");
+  const { TerminalError } = await import("../src/errors.ts");
+  const { driveRR, frame, Ledger, Runtime, describeJournal } = await import("./parallel-sim.ts");
+
+  // 1. Durable tool orchestrating ctx.all([ctx.call, ctx.call]) + approve gate across RR suspensions.
+  let subRuns = 0;
+  const h: Handler = async (ctx) => {
+    const tools = cairnTools(
+      ctx,
+      {
+        extractSources: {
+          execute: async (input: { urls: string[] }) => {
+            const [a, b] = await ctx.all([
+              ctx.call<string>("Crawler", "fetch", input.urls[0]),
+              ctx.call<string>("Crawler", "fetch", input.urls[1]),
+            ]);
+            const summary = await ctx.run("summarize", () => {
+              subRuns += 1;
+              return `${a}+${b}`;
+            });
+            return { items: [a, b], summary };
+          },
+        },
+        failDurable: {
+          execute: async () => {
+            await ctx.run("step-before-fail", () => "checked");
+            throw new TerminalError("source unreachable", 422);
+          },
+        },
+      },
+      { approve: ["extractSources"], durable: ["extractSources", "failDurable"] },
+    );
+    const extracted = await (tools.extractSources.execute as (i: unknown, o: unknown) => Promise<unknown>)(
+      { urls: ["u1", "u2"] },
+      { toolCallId: "tc-dur-1" },
+    );
+    let errMsg = "";
+    try {
+      await (tools.failDurable.execute as (i: unknown, o: unknown) => Promise<unknown>)({}, { toolCallId: "tc-dur-2" });
+    } catch (e) {
+      assert.ok(e instanceof TerminalError);
+      errMsg = e.message;
+    }
+    return { extracted, errMsg };
+  };
+
+  const ledger = new Ledger();
+  const rt = new Runtime(ledger);
+  rt.onCommand = (f, id) => {
+    if (f.type === MT.GET_PROMISE && id !== null) {
+      rt.queueCompletion(
+        id,
+        frame(
+          MT.GET_PROMISE_COMPLETION,
+          new Writer().uint32(1, id).message(5, new Writer().bytes(1, enc.encode(JSON.stringify({ approved: true })))).finish(),
+        ),
+      );
+    }
+  };
+  const d = await driveRR(h, ledger, () => 0.99, rt);
+  assert.deepEqual(ledger.violations, [], describeJournal(rt.journal));
+  assert.deepEqual(d.output, {
+    extracted: { items: ["c:u1", "c:u2"], summary: "c:u1+c:u2" },
+    errMsg: "source unreachable",
+  });
+  assert.equal(subRuns, 1, "inner ctx.run step runs exactly once across RR replays");
+  // Verify durable tools were NOT wrapped in `tool:extractSources` / `tool:failDurable` ctx.run commands.
+  const runNames = rt.journal
+    .filter((f) => f.type === MT.RUN)
+    .map((f) => {
+      let name = "";
+      eachField(f.payload, (field, wire, r) => {
+        if (field === 12 && wire === 2) name = r.string();
+        else r.skip(wire);
+        return true;
+      });
+      return name;
+    });
+  assert.ok(!runNames.includes("tool:extractSources"), `durable tool must not be wrapped in ctx.run: ${runNames}`);
+  assert.ok(!runNames.includes("tool:failDurable"), `durable tool must not be wrapped in ctx.run: ${runNames}`);
+  assert.ok(runNames.includes("summarize"), `inner durable step recorded: ${runNames}`);
+});
+
+test(
+  "cairnMiddleware strips request (BYOK Authorization headers) and response.body from the journal in wrapGenerate and wrapStream",
+  async () => {
+    const v = await vercel();
+    const secret = "sk-byok-super-secret-token";
+    const rawBody = "raw-provider-response-body-secret";
+
+    const genHandler: Handler = async (ctx) => {
+      const mw = v.cairnMiddleware(ctx);
+      await mw.wrapGenerate({
+        doGenerate: async () => ({
+          content: [{ type: "text", text: "ok" }],
+          request: { body: "prompt", headers: { authorization: `Bearer ${secret}` } },
+          response: { id: "r1", body: rawBody },
+          usage: USAGE,
+        }),
+        params: {},
+        model: { modelId: "m-1" },
+      });
+      return "done";
+    };
+    const genFrames = decodeFrames(await runTurn(genHandler, cat(start(1), inputEntry(null)), 4));
+    const genText = dec.decode(proposed(genFrames));
+    assert.ok(!genText.includes(secret), "wrapGenerate must not journal request");
+    assert.ok(!genText.includes(rawBody), "wrapGenerate must not journal response.body");
+
+    const streamHandler: Handler = async (ctx) => {
+      const mw = v.cairnMiddleware(ctx);
+      const r = await mw.wrapStream({
+        doStream: async () => ({
+          stream: partsStream(PARTS),
+          request: { body: "prompt", headers: { authorization: `Bearer ${secret}` } },
+          response: { headers: { "x-req": "1" }, body: rawBody },
+        }),
+        params: {},
+        model: { modelId: "m-1" },
+      });
+      await drain(r.stream);
+      return "done";
+    };
+    const streamFrames = decodeFrames(await runTurn(streamHandler, cat(start(1), inputEntry(null)), 4));
+    const streamText = dec.decode(proposed(streamFrames));
+    assert.ok(!streamText.includes(secret), "wrapStream must not journal request");
+    assert.ok(!streamText.includes(rawBody), "wrapStream must not journal response.body");
+  },
+);
