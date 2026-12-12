@@ -142,3 +142,42 @@ test("sleepAbortable removes the abort listener after sleeping", async () => {
   for (let i = 0; i < 20; i++) await sleepAbortable(0, ac.signal);
   assert.equal(getEventListeners(ac.signal, "abort").length, 0);
 });
+
+test(
+  "relative base URL (/api/chat-proxy, /) is preserved and never follows 503 leader redirects",
+  { skip: "red until relative baseUrl + multi-node Transport fix" },
+  async () => {
+    const f = fake([json(503, { error: "not leader", leader: "cairnflow-node-b:8080" }), json(200, { ok: 1 })]);
+    const t = new Transport({ url: "/api/chat-proxy/", fetch: f.fetch });
+    assert.equal(t.url, "/api/chat-proxy");
+    const { res, node } = await t.request("/invoke/Chat/send/send?key=c1", { method: "POST" });
+    assert.equal(res.status, 200);
+    assert.equal(node, "/api/chat-proxy");
+    assert.deepEqual(f.calls, [
+      "/api/chat-proxy/invoke/Chat/send/send?key=c1",
+      "/api/chat-proxy/invoke/Chat/send/send?key=c1",
+    ]);
+
+    const root = fake([json(200, { ok: 1 })]);
+    const tr = new Transport({ url: "/", fetch: root.fetch });
+    assert.equal(tr.url, "");
+    await tr.request("/health");
+    assert.deepEqual(root.calls, ["/health"]);
+  },
+);
+
+test(
+  "multi-node urls: fails over to the next seed on network error and remembers the healthy seed",
+  { skip: "red until relative baseUrl + multi-node Transport fix" },
+  async () => {
+    const f = fake([
+      new TypeError("fetch failed"),
+      json(200, { ok: 1 }),
+      json(200, { ok: 2 }),
+    ]);
+    const t = new Transport({ urls: ["http://node-a:8080", "http://node-b:8080"], fetch: f.fetch } as never);
+    assert.equal((await t.request("/x")).res.status, 200);
+    assert.equal((await t.request("/y")).res.status, 200);
+    assert.deepEqual(f.calls, ["http://node-a:8080/x", "http://node-b:8080/x", "http://node-b:8080/y"]);
+  },
+);
