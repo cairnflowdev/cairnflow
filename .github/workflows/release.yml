@@ -110,6 +110,12 @@ jobs:
         with:
           key: ${{ matrix.target }}
       - name: cargo build --release
+        env:
+          # Ubuntu 24.04's `aarch64-linux-musl-gcc` wraps host glibc GCC 13,
+          # which defaults to `-moutline-atomics` and links against glibc's
+          # `libgcc.a(lse-init.o)` (`__getauxval`, missing in musl). That fails
+          # jemalloc's configure atomic checks; inline atomics avoid it.
+          CFLAGS_aarch64_unknown_linux_musl: -mno-outline-atomics
         run: |
           args=""
           for b in $BINS; do args="$args --bin $b"; done
