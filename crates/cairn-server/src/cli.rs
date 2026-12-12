@@ -3693,4 +3693,30 @@ mod tests {
             );
         }
     }
+
+    /// `--flag=value` works for every value flag (not just `--auto-split=…`), while
+    /// preserving `=` inside the value, keeping `--gc-retired-dbs=plan`, and rejecting
+    /// values passed to switch flags.
+    #[test]
+    #[ignore = "red until --flag=value support"]
+    fn equals_form_is_accepted_for_value_flags() {
+        let a = ok(&[
+            "--node-id=node-a",
+            "--partitions=4",
+            "--port=8081",
+            "--lease-ttl-ms=5000",
+            "--main-store=s3://bucket/prefix?foo=bar",
+            "--gc-retired-dbs=plan",
+        ]);
+        assert_eq!(a.node_id.as_deref(), Some("node-a"));
+        assert_eq!(a.partitions, 4);
+        assert_eq!(a.port, 8081);
+        assert_eq!(a.lease_ttl_ms, 5000);
+        assert_eq!(a.main_store, "s3://bucket/prefix?foo=bar");
+        assert_eq!(a.gc_retired_dbs, Some(crate::gc::GcMode::Plan));
+        assert_eq!(
+            parse(&[], &["--no-auth=true"]).err().as_deref(),
+            Some("--no-auth does not take a value")
+        );
+    }
 }
