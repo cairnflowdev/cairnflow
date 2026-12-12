@@ -313,7 +313,6 @@ test("reconnect after a break when the last record has left the buffer (gap) ⇒
 
 test(
   "followLeader: false keeps reconnecting through the original base URL on 503 and SSE moved",
-  { skip: "red until readStream followLeader + relative URL fix" },
   async () => {
     let foreign = 0;
     const other = await serve((_url, _req, res) => {
@@ -356,7 +355,6 @@ test(
 
 test(
   "relative base URL (/api/chat-proxy) works with readStream and does not throw or redirect on moved",
-  { skip: "red until readStream followLeader + relative URL fix" },
   async () => {
     const calls: string[] = [];
     const enc = new TextEncoder();

@@ -145,7 +145,6 @@ test("sleepAbortable removes the abort listener after sleeping", async () => {
 
 test(
   "relative base URL (/api/chat-proxy, /) is preserved and never follows 503 leader redirects",
-  { skip: "red until relative baseUrl + multi-node Transport fix" },
   async () => {
     const f = fake([json(503, { error: "not leader", leader: "cairnflow-node-b:8080" }), json(200, { ok: 1 })]);
     const t = new Transport({ url: "/api/chat-proxy/", fetch: f.fetch });
@@ -168,14 +167,13 @@ test(
 
 test(
   "multi-node urls: fails over to the next seed on network error and remembers the healthy seed",
-  { skip: "red until relative baseUrl + multi-node Transport fix" },
   async () => {
     const f = fake([
       new TypeError("fetch failed"),
       json(200, { ok: 1 }),
       json(200, { ok: 2 }),
     ]);
-    const t = new Transport({ urls: ["http://node-a:8080", "http://node-b:8080"], fetch: f.fetch } as never);
+    const t = new Transport({ urls: ["http://node-a:8080", "http://node-b:8080"], fetch: f.fetch });
     assert.equal((await t.request("/x")).res.status, 200);
     assert.equal((await t.request("/y")).res.status, 200);
     assert.deepEqual(f.calls, ["http://node-a:8080/x", "http://node-b:8080/x", "http://node-b:8080/y"]);
