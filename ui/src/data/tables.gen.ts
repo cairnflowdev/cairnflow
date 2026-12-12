@@ -1675,6 +1675,26 @@ export const TABLES: Table[] = [
         "doc": "opt-in failure callback handler"
       },
       {
+        "name": "debounce_ms",
+        "type": "int",
+        "doc": "trailing-edge debounce window in ms (0 = off)"
+      },
+      {
+        "name": "debounce_max_wait_ms",
+        "type": "int",
+        "doc": "maximum debounce wait ceiling in ms (0 = auto)"
+      },
+      {
+        "name": "singleton_mode",
+        "type": "text",
+        "doc": "per-key singleton execution policy (skip, cancel, or NULL)"
+      },
+      {
+        "name": "pending_debounce_keys",
+        "type": "int",
+        "doc": "currently pending coalesced debounce keys"
+      },
+      {
         "name": "created_at",
         "type": "int",
         "doc": "time created, ms"

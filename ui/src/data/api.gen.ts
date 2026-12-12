@@ -3963,6 +3963,127 @@ export interface paths {
     head?: never;
     options?: never;
   };
+  "/queues/{name}/debounce": {
+    get: {
+      parameters: {
+        query?: {
+          limit?: number;
+          cursor?: string;
+        };
+        header?: never;
+        path: {
+          name: string;
+        };
+        cookie?: never;
+      };
+      requestBody?: never;
+      responses: {
+        200: {
+          headers: { [name: string]: unknown };
+          content?: never;
+        };
+        "default": {
+          headers: { [name: string]: unknown };
+          content: {
+            "application/json": components["schemas"]["ErrorBody"];
+          };
+        };
+      };
+    };
+    put?: never;
+    post?: never;
+    delete?: never;
+    patch?: never;
+    head?: never;
+    options?: never;
+  };
+  "/queues/{name}/debounce/{key}": {
+    get: {
+      parameters: {
+        query?: never;
+        header?: never;
+        path: {
+          name: string;
+          key: string;
+        };
+        cookie?: never;
+      };
+      requestBody?: never;
+      responses: {
+        200: {
+          headers: { [name: string]: unknown };
+          content?: never;
+        };
+        "default": {
+          headers: { [name: string]: unknown };
+          content: {
+            "application/json": components["schemas"]["ErrorBody"];
+          };
+        };
+      };
+    };
+    put?: never;
+    post?: never;
+    delete: {
+      parameters: {
+        query?: never;
+        header?: never;
+        path: {
+          name: string;
+          key: string;
+        };
+        cookie?: never;
+      };
+      requestBody?: never;
+      responses: {
+        204: {
+          headers: { [name: string]: unknown };
+          content?: never;
+        };
+        "default": {
+          headers: { [name: string]: unknown };
+          content: {
+            "application/json": components["schemas"]["ErrorBody"];
+          };
+        };
+      };
+    };
+    patch?: never;
+    head?: never;
+    options?: never;
+  };
+  "/queues/{name}/debounce/{key}/flush": {
+    get?: never;
+    put?: never;
+    post: {
+      parameters: {
+        query?: never;
+        header?: never;
+        path: {
+          name: string;
+          key: string;
+        };
+        cookie?: never;
+      };
+      requestBody?: never;
+      responses: {
+        202: {
+          headers: { [name: string]: unknown };
+          content?: never;
+        };
+        "default": {
+          headers: { [name: string]: unknown };
+          content: {
+            "application/json": components["schemas"]["ErrorBody"];
+          };
+        };
+      };
+    };
+    delete?: never;
+    patch?: never;
+    head?: never;
+    options?: never;
+  };
   "/scope/{scope}/queues": {
     get: {
       parameters: {
@@ -4233,6 +4354,164 @@ export interface paths {
         };
       };
     };
+    delete?: never;
+    patch?: never;
+    head?: never;
+    options?: never;
+  };
+  "/scope/{scope}/queues/{name}/debounce": {
+    get: {
+      parameters: {
+        query?: {
+          limit?: number;
+          cursor?: string;
+        };
+        header?: never;
+        path: {
+          scope: string;
+          name: string;
+        };
+        cookie?: never;
+      };
+      requestBody?: never;
+      responses: {
+        200: {
+          headers: { [name: string]: unknown };
+          content?: never;
+        };
+        "default": {
+          headers: { [name: string]: unknown };
+          content: {
+            "application/json": components["schemas"]["ErrorBody"];
+          };
+        };
+      };
+    };
+    put?: never;
+    post?: never;
+    delete?: never;
+    patch?: never;
+    head?: never;
+    options?: never;
+  };
+  "/scope/{scope}/queues/{name}/debounce/{key}": {
+    get: {
+      parameters: {
+        query?: never;
+        header?: never;
+        path: {
+          scope: string;
+          name: string;
+          key: string;
+        };
+        cookie?: never;
+      };
+      requestBody?: never;
+      responses: {
+        200: {
+          headers: { [name: string]: unknown };
+          content?: never;
+        };
+        "default": {
+          headers: { [name: string]: unknown };
+          content: {
+            "application/json": components["schemas"]["ErrorBody"];
+          };
+        };
+      };
+    };
+    put?: never;
+    post?: never;
+    delete: {
+      parameters: {
+        query?: never;
+        header?: never;
+        path: {
+          scope: string;
+          name: string;
+          key: string;
+        };
+        cookie?: never;
+      };
+      requestBody?: never;
+      responses: {
+        204: {
+          headers: { [name: string]: unknown };
+          content?: never;
+        };
+        "default": {
+          headers: { [name: string]: unknown };
+          content: {
+            "application/json": components["schemas"]["ErrorBody"];
+          };
+        };
+      };
+    };
+    patch?: never;
+    head?: never;
+    options?: never;
+  };
+  "/scope/{scope}/queues/{name}/debounce/{key}/flush": {
+    get?: never;
+    put?: never;
+    post: {
+      parameters: {
+        query?: never;
+        header?: never;
+        path: {
+          scope: string;
+          name: string;
+          key: string;
+        };
+        cookie?: never;
+      };
+      requestBody?: never;
+      responses: {
+        202: {
+          headers: { [name: string]: unknown };
+          content?: never;
+        };
+        "default": {
+          headers: { [name: string]: unknown };
+          content: {
+            "application/json": components["schemas"]["ErrorBody"];
+          };
+        };
+      };
+    };
+    delete?: never;
+    patch?: never;
+    head?: never;
+    options?: never;
+  };
+  "/scope/{scope}/queues/{name}/singleton/{key}": {
+    get: {
+      parameters: {
+        query?: never;
+        header?: never;
+        path: {
+          scope: string;
+          name: string;
+          key: string;
+        };
+        cookie?: never;
+      };
+      requestBody?: never;
+      responses: {
+        200: {
+          headers: { [name: string]: unknown };
+          content?: never;
+        };
+        "default": {
+          headers: { [name: string]: unknown };
+          content: {
+            "application/json": components["schemas"]["ErrorBody"];
+          };
+        };
+      };
+    };
+    put?: never;
+    post?: never;
     delete?: never;
     patch?: never;
     head?: never;
@@ -5455,6 +5734,12 @@ export interface components {
       /** Opt-in physical dead-letter queue name in the same tenant (and scope, if scoped) receiving structured failure envelopes on terminal failure. */
       deadLetterQueue?: string;
       onFailure?: components["schemas"]["QueueTarget"];
+      /** Opt-in keyed trailing-edge debounce window in ms (0 = off, 100..=86400000). */
+      debounceMs?: number;
+      /** Optional anti-starvation ceiling in ms (0 = auto min(debounceMs * 4, 86400000)). */
+      debounceMaxWaitMs?: number;
+      /** Opt-in keyed singleton execution policy (scoped queues only). */
+      singletonMode?: "skip" | "cancel";
     };
     Queue: {
       name: string;
@@ -5475,6 +5760,10 @@ export interface components {
       lastError?: string;
       deadLetterQueue?: string;
       onFailure?: components["schemas"]["QueueTarget"];
+      debounceMs?: number;
+      debounceMaxWaitMs?: number;
+      singletonMode?: "skip" | "cancel";
+      pendingDebounceKeys?: number;
       tailSeq: number;
       cursorSeq: number;
       backlog: number;
@@ -5506,6 +5795,8 @@ export interface components {
       };
       body?: unknown;
       bodyBase64?: string;
+      /** Optional producer event timestamp (Unix ms) for monotonic out-of-order debounce protection. */
+      eventTimestampMs?: number;
     };
     QueueEnqueueRequest: {
       idempotencyKey?: string;
