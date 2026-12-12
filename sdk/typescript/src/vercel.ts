@@ -343,8 +343,14 @@ export function cairnMiddleware(ctx: Ctx, opts: CairnMiddlewareOptions = {}) {
               o.model.doStream === undefined ? o.doStream() : o.model.doStream(withAbort(o.params, signal));
             const { stream, request: _request, ...more } = (await sent) as R & {
               request?: unknown;
+              response?: { body?: unknown } & Record<string, unknown>;
             };
-            rest = json(more);
+            if (more.response !== undefined && more.response !== null && typeof more.response === "object") {
+              const { body: _body, ...response } = more.response;
+              rest = json({ ...more, response });
+            } else {
+              rest = json(more);
+            }
             for await (const p of stream as unknown as AsyncIterable<StreamPart>) {
               // The provider reports an error **inside** the stream instead of throwing
               // (`openai-compatible` with overload/429 midway): a step error, like a thrown
