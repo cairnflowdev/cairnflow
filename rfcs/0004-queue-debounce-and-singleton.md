@@ -84,7 +84,7 @@ All three tables are keyed by `owner_pk = queue_pk` so every row moves atomicall
 
 | Table | Code | Region | Key Layout | Value |
 |---|---|---|---|---|
-| `Table::QueueDebounce` | `0x26` | `Bulk` | `queue_id[24] ‖ epoch(u64 BE) ‖ key_hash[16]` | `DebounceRow` (strict v1): `first_seen_ms(u64)`, `due_ms(u64)`, `coalesced_count(u64)`, `last_seq(u64)`, `encoded_bytes(u64)`, plus one embedded `cairn_store::queue_chunk::ChunkItem` (reusing the existing strict item codec for `key`, `headers`, `encoding`, `body`) |
+| `Table::QueueDebounce` | `0x26` | `Bulk` | `queue_id[24] ‖ epoch(u64 BE) ‖ key_hash[16]` | `DebounceRow` (strict v1): `first_seen_ms(u64)`, `due_ms(u64)`, `coalesced_count(u64)`, `last_seq(u64)`, `encoded_bytes(u64)`, `event_ts_ms(Option<u64>)`, plus one embedded `cairn_store::queue_chunk::ChunkItem` (reusing the existing strict item codec for `key`, `headers`, `encoding`, `body`) |
 | `Table::QueueDebounceDue` | `0x27` | `Bulk` | `queue_id[24] ‖ epoch(u64 BE) ‖ due_ms(u64 BE) ‖ key_hash[16]` | empty |
 | `Table::QueueKeyInFlight` | `0x28` | `Bulk` | `queue_id[24] ‖ epoch(u64 BE) ‖ key_hash[16]` | `invocation_id[24]` (scoped queues only) |
 
@@ -118,13 +118,14 @@ Additional keyspace and storage wiring required:
 1. Request-level `idempotencyKey` (`Table::QueueIdempotency`) is checked first as usual, so retried HTTP requests never double-count `coalesced_count` or re-extend `due_ms`.
 2. Every item must resolve a non-empty coalescing key (`item.key` or `row.target.key`); an item with no key is rejected with `400 missing_debounce_key`.
 3. A single debounced enqueue request is capped at `MAX_DEBOUNCE_BATCH_ITEMS = 128` (`400` above cap) to bound engine-lock hold time.
-4. Before touching SlateDB, duplicate keys within the same HTTP batch are pre-collapsed in memory (retaining the latest `ChunkItem`, latest `item_seq`, and `batch_count` per distinct `key_hash`), avoiding double-reads of uncommitted writes.
-5. Each item's size is measured as full encoded `ChunkItem` bytes (`headers + key + body`), capped at `min(MAX_DEBOUNCE_INLINE_BYTES (256 KiB), tenant.max_payload)`.
-6. Inside the engine commit, for each distinct key in the pre-collapsed batch:
-   - **New key:** enforces `active_debounce_keys + 1 <= MAX_DEBOUNCE_KEYS_PER_QUEUE` (default `10_000`) and `backlog_bytes + encoded_bytes <= max_backlog_bytes` (returns `429 queue_backlog_full` on overflow). Writes `DebounceRow { first_seen_ms: now, due_ms: now + debounce_ms, coalesced_count: batch_count, last_seq, encoded_bytes, item }` to `Table::QueueDebounce` and inserts `(due_ms, key_hash)` into `Table::QueueDebounceDue`; increments `active_debounce_keys`.
-   - **Existing key:** deletes `(old.due_ms, key_hash)` from `Table::QueueDebounceDue`, computes `new_due_ms = min(now + debounce_ms, old.first_seen_ms + effective_max_wait_ms)`, computes exact signed byte delta `delta = new_encoded_bytes as i64 - old.encoded_bytes as i64`, checks `backlog_bytes + delta <= max_backlog_bytes`, writes updated `DebounceRow` (`coalesced_count = old.coalesced_count + batch_count`), and inserts `(new_due_ms, key_hash)` into `Table::QueueDebounceDue`.
-7. **O(1) due-time update on enqueue:** sets `head_due = old_due.min(min_new_due_in_batch)` without scanning `Table::QueueDebounceDue`. (If an existing earliest key had its deadline pushed forward, the next wake at `old_due` sees no due entry yet and re-syncs `head_due` via one `limit = 1` scan.)
-8. **Accounting and billing:** the non-authoritative ingress `maxBacklogBytes` pre-check is skipped for debounced queues (so in-place replacements near the cap with `delta <= 0` are not falsely rejected); the engine returns exact `net_bytes_delta: i64` to update `st.note_queue_delta(tenant, 0, net_bytes_delta)` and calls `muts.meter_units(tenant, cairn_store::units::of_payload(...))` on the commit.
+4. Before touching SlateDB, duplicate keys within the same HTTP batch are pre-collapsed in memory (retaining the winning `ChunkItem`, winning `event_ts_ms`, latest `item_seq`, and `batch_count` per distinct `key_hash`), avoiding double-reads of uncommitted writes.
+5. **Optional out-of-order event timestamp guard (`eventTimestampMs`):** each enqueue item may carry an optional `eventTimestampMs` (`u64`, Unix ms). When both the stored `DebounceRow` (or earlier in-batch item) and the incoming item carry `eventTimestampMs` and `incoming.event_ts_ms < stored.event_ts_ms`, the stale out-of-order message does **not** overwrite the newer `ChunkItem` or `event_ts_ms` (preventing delayed webhook retries from regressing state); it still increments `coalesced_count` and preserves `first_seen_ms` / `due_ms`. When `eventTimestampMs` is absent on either side, latest-enqueued wins.
+6. Each item's size is measured as full encoded `ChunkItem` bytes (`headers + key + body`), capped at `min(MAX_DEBOUNCE_INLINE_BYTES (256 KiB), tenant.max_payload)`.
+7. Inside the engine commit, for each distinct key in the pre-collapsed batch:
+   - **New key:** enforces `active_debounce_keys + 1 <= MAX_DEBOUNCE_KEYS_PER_QUEUE` (default `10_000`) and `backlog_bytes + encoded_bytes <= max_backlog_bytes` (returns `429 queue_backlog_full` on overflow). Writes `DebounceRow { first_seen_ms: now, due_ms: now + debounce_ms, coalesced_count: batch_count, last_seq, encoded_bytes, event_ts_ms, item }` to `Table::QueueDebounce` and inserts `(due_ms, key_hash)` into `Table::QueueDebounceDue`; increments `active_debounce_keys`.
+   - **Existing key:** if the out-of-order guard (§4.1 step 5) rejects overwrite, only increments `coalesced_count` in place (zero byte delta, zero `due_ms` change). Otherwise deletes `(old.due_ms, key_hash)` from `Table::QueueDebounceDue`, computes `new_due_ms = min(now + debounce_ms, old.first_seen_ms + effective_max_wait_ms)` (clamped to `>= now`), computes exact signed byte delta `delta = new_encoded_bytes as i64 - old.encoded_bytes as i64`, checks `backlog_bytes + delta <= max_backlog_bytes`, writes updated `DebounceRow` (`coalesced_count = old.coalesced_count + batch_count`), and inserts `(new_due_ms, key_hash)` into `Table::QueueDebounceDue`.
+8. **O(1) due-time update on enqueue:** sets `head_due = old_due.min(min_new_due_in_batch)` without scanning `Table::QueueDebounceDue`. (If an existing earliest key had its deadline pushed forward, the next wake at `old_due` sees no due entry yet and re-syncs `head_due` via one `limit = 1` scan.)
+9. **Accounting and billing:** the non-authoritative ingress `maxBacklogBytes` pre-check is skipped for debounced queues (so in-place replacements near the cap with `delta <= 0` are not falsely rejected); the engine returns exact `net_bytes_delta: i64` to update `st.note_queue_delta(tenant, 0, net_bytes_delta)` and calls `muts.meter_units(tenant, cairn_store::units::of_payload(...))` on the commit.
 
 #### Fire path and live config toggling
 1. **Fair 1-fire-per-call execution:** `fire_one_queue` fires **1** due entry per invocation, letting the existing `queue_feeder_loop` (`MAX_FIRES_PER_PASS = 64`) release `Lease` (`sh.engine`) between fires so turns and sibling queues are never starved.
@@ -166,7 +167,7 @@ Before spawning an invocation for key `K`, the feeder checks `Table::QueueKeyInF
 
 - If absent (or if a point-GET of `Table::InvocationStatus` shows the referenced invocation is already terminal or purged — self-healing stale slot): admit normally and write `new_invocation_id`.
 - If present and live (`old_invocation_id`):
-  - **`SingletonMode::Skip`:** consume/advance past the chunk item or debounce entry without spawning an invocation, charge **0** rate-limit tokens, and increment `cairnflow_queue_singleton_skipped_total`.
+  - **`SingletonMode::Skip`:** consume/advance past the chunk item or debounce entry without spawning an invocation, charge **0** rate-limit tokens, emit a structured log/audit event recording `existingInvocationId = old_invocation_id` (so operators can jump straight to the active blocking run), and increment `cairnflow_queue_singleton_skipped_total`.
   - **`SingletonMode::Cancel`:**
     1. Admit `new_invocation_id` normally, overwrite `Table::QueueKeyInFlight` with `new_invocation_id`, and **in the same atomic SlateDB commit** stage an **`OutboxEntry::Cancel(OutboundCancel)`** targeting `old_invocation_id` (then call `ctx.drainer.nudge()` after commit).
     2. The existing outbox drainer (`turn/outbox.rs`) handles `OutboxEntry::Cancel` locally with non-blocking `try_invocation`, retries automatically if `old_invocation_id` is mid-turn, executes cancellation strictly through `life::cancel` (`cairn_lifecycle::step`, satisfying Check 5, M4, stream sealing, and `life::free_lock` for VO `EXCLUSIVE` locks), and is 100% crash-safe (INV-3).
@@ -192,18 +193,27 @@ Configuring both `debounceMs: 5000` and `singletonMode: "cancel"` (on a scoped q
 
 - **`PUT /queues/{name}` / `PUT /scope/{scope}/queues/{name}`:**
   - Optional `debounceMs` (`u64`), `debounceMaxWaitMs` (`u64`), `singletonMode` (`"skip" | "cancel" | null`).
+- **`POST /queues/{name}/messages` / `POST /scope/{scope}/queues/{name}/messages`:**
+  - Each item accepts optional `eventTimestampMs` (`u64`, Unix ms) for monotonic out-of-order debounce protection (§4.1).
 - **`GET /queues`, `GET /queues/{name}`:**
   - Include `debounceMs`, `debounceMaxWaitMs`, `singletonMode`, and `pendingDebounceKeys` (`u64`, from `QueueHeadRow::active_debounce_keys`).
+- **Operational debounce & singleton inspection routes (and scoped `/scope/{scope}/...` equivalents):**
+  - `GET /queues/{name}/debounce?limit=100&cursor=...` (`view` / `invoke` / `admin`): bounded keyset listing of pending debounce keys (`key`, `firstSeenMs`, `dueMs`, `coalescedCount`, `eventTimestampMs`, `encodedBytes`).
+  - `GET /queues/{name}/debounce/{key}` (`view` / `invoke` / `admin`): point-GET one pending debounce entry (`404` if absent).
+  - `POST /queues/{name}/debounce/{key}/flush` (`admin`, audited): force-fire a pending debounce key immediately by moving its `due_ms` to `now` in `Table::QueueDebounce` + `Table::QueueDebounceDue` and waking `Index::QueueDue` (normal `ratePerSec`, `maxInFlight`, `singletonMode`, and durability apply; returns `202 { key, dueMs }` or `404`).
+  - `DELETE /queues/{name}/debounce/{key}` (`admin`, audited): discard a pending debounce key atomically, decrementing `active_debounce_keys` and `backlog_bytes` (`204` or `404`).
+  - `GET /scope/{scope}/queues/{name}/singleton/{key}` (`view` / `invoke` / `admin`): O(1) point-GET of `Table::QueueKeyInFlight` returning `{ key, activeInvocationId }` (`null` if idle) so callers and Console UI can inspect or jump to the active blocking run.
 - **`sys_queue` (`cairn-query`):**
   - Add `debounce_ms` (`UInt64`), `debounce_max_wait_ms` (`UInt64`), `singleton_mode` (`Utf8`, nullable), `pending_debounce_keys` (`UInt64`).
 - **Prometheus metrics:**
   - `cairnflow_queue_debounce_coalesced_total`
   - `cairnflow_queue_singleton_skipped_total`
   - `cairnflow_queue_singleton_replaced_total`
-- **CLI (`cairn queues put`):**
-  - `--debounce-ms MS`, `--debounce-max-wait-ms MS`, `--singleton skip|cancel`.
+- **CLI (`cairn queues`):**
+  - `cairn queues put`: `--debounce-ms MS`, `--debounce-max-wait-ms MS`, `--singleton skip|cancel`.
+  - `cairn queues debounce [ls|get|flush|rm] <name> [<key>] [--scope S]`: inspect, force-flush, or discard pending debounce keys.
 - **SDKs (TypeScript, Python, Go):**
-  - Add optional `debounceMs` / `debounce_ms` / `Debounce`, `debounceMaxWaitMs` / `debounce_max_wait_ms` / `DebounceMaxWait`, and `singletonMode` / `singleton_mode` / `SingletonMode` fields to queue definition types.
+  - Add optional `debounceMs` / `debounce_ms` / `Debounce`, `debounceMaxWaitMs` / `debounce_max_wait_ms` / `DebounceMaxWait`, and `singletonMode` / `singleton_mode` / `SingletonMode` fields to queue definition types, plus optional `eventTimestampMs` / `event_timestamp_ms` / `EventTimestampMs` on enqueue items.
 
 ## 6. Verification Plan
 
@@ -212,6 +222,8 @@ Configuring both `debounceMs: 5000` and `singletonMode: "cancel"` (on a scoped q
 3. **Static invariants:** `scripts/lint-sources.sh` (Check 5 lifecycle boundary, Check 11 bounded scans, `oss-lang`), `cairn-ctl verify` (`queue_check.rs` checking `QueueDebounce` ↔ `QueueDebounceDue` 1:1 pairing, `active_debounce_keys`, and stale `QueueKeyInFlight`), and `tenant_purge` leaving zero `Unattributed` rows.
 4. **End-to-end integration (`crates/cairn-server/tests/queues.rs`):**
    - Burst of 10 messages (including intra-batch duplicates) for key `doc-1` within `debounceMs` collapses into 1 invocation receiving the 10th payload and `cairnflow-queue-coalesced: 10`; distinct keys `doc-1` and `doc-2` fire independently; `startSeq`/`endSeq`/`tailSeq`/`matchSeq` remain monotonic.
+   - Out-of-order `eventTimestampMs`: an arriving message with `eventTimestampMs < stored.eventTimestampMs` does not overwrite the newer pending payload.
+   - Operational debounce APIs: `GET /debounce` lists pending keys, `POST /debounce/{key}/flush` fires a long-window key immediately, `DELETE /debounce/{key}` discards it and decrements `active_debounce_keys` and `backlog_bytes`, and `GET /singleton/{key}` returns the active blocking `invocationId`.
    - Continuous stream triggers on `debounceMaxWaitMs` without starvation; `rateUnit: "messages"` with `burst < coalesced_count` does not stall.
    - Live `PUT /queues/{name}` toggling `debounceMs` 0 ↔ >0 drains both existing chunks and pending debounce rows without stranding or zeroing `backlog_bytes`.
    - Leader crash/restart mid-debounce preserves pending keys and fires on schedule after recovery (INV-3).
