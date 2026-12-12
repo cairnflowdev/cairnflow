@@ -976,7 +976,6 @@ test(
 
 test(
   "cairnChatTransport evicts finished invocation IDs and cancel(chatId) falls back to active when a cached ID already finished",
-  { skip: "red until stale invocation ID eviction fix" },
   async () => {
     const ID1 = "11".repeat(24);
     const ID2 = "22".repeat(24);

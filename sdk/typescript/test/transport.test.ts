@@ -182,7 +182,6 @@ test(
 
 test(
   "multi-node urls: dead followed 503 leader that is also in urls falls back to the healthy seed and is not re-followed",
-  { skip: "red until followed-leader-in-urls failover fix" },
   async () => {
     const f = fake([
       json(503, { error: "not leader", leader: "http://node-b:8080" }),

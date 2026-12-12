@@ -128,10 +128,10 @@ export function cairnChatTransport(o: CairnChatTransportOptions) {
   const svc = encodeURIComponent(o.service);
   const name = o.stream ?? "ui";
   const headers = o.headers ?? {};
-  /** `chatId` → the latest invocation id in this page. */
-  const ids = new Map<string, string>();
+  /** `chatId` → the latest invocation id in this page and whether its stream already ended. */
+  const ids = new Map<string, { readonly id: string; done: boolean }>();
 
-  const chunks = (id: string, outer?: AbortSignal): UIChunkStream => {
+  const chunks = (chatId: string, id: string, outer?: AbortSignal): UIChunkStream => {
     // A consumer cancel (`reader.cancel()`) also closes the SSE at once —
     // otherwise the connection and the node's `TenantSlot` live until the next record.
     const stop = new AbortController();
@@ -181,6 +181,8 @@ export function cairnChatTransport(o: CairnChatTransportOptions) {
               reset(c);
             }
           }
+          const entry = ids.get(chatId);
+          if (entry !== undefined && entry.id === id) entry.done = true;
           c.enqueue({ type: "finish" });
           c.close();
         } catch (err) {
@@ -188,6 +190,8 @@ export function cairnChatTransport(o: CairnChatTransportOptions) {
           // process emits nothing more — the turn already finished, only replay is left: the
           // UI has everything that turn emitted before dying; the full history is in `messages`.
           if (err instanceof StreamError && err.status === 410) {
+            const entry = ids.get(chatId);
+            if (entry !== undefined && entry.id === id) entry.done = true;
             c.enqueue({ type: "finish" });
             c.close();
             return;
@@ -252,13 +256,14 @@ export function cairnChatTransport(o: CairnChatTransportOptions) {
 
   const attachAbortCancel = (id: string, signal: AbortSignal | undefined): void => {
     if (!cancelOnAbort || signal === undefined) return;
-    signal.addEventListener(
-      "abort",
-      () => {
-        void post(`/invocations/${encodeURIComponent(id)}/cancel?mode=signal`, { headers }).catch(() => {});
-      },
-      { once: true },
-    );
+    const fire = () => {
+      void post(`/invocations/${encodeURIComponent(id)}/cancel?mode=signal`, { headers }).catch(() => {});
+    };
+    if (signal.aborted) {
+      fire();
+      return;
+    }
+    signal.addEventListener("abort", fire, { once: true });
   };
 
   return {
@@ -294,24 +299,24 @@ export function cairnChatTransport(o: CairnChatTransportOptions) {
       const id =
         res.headers.get("x-cairn-invocation-id") ?? ((await res.json()) as { id?: string }).id;
       if (typeof id !== "string") throw new Error("cairnflow /send did not return an invocation id");
-      ids.set(m.chatId, id);
+      ids.set(m.chatId, { id, done: false });
       attachAbortCancel(id, m.abortSignal);
-      return chunks(id, m.abortSignal);
+      return chunks(m.chatId, id, m.abortSignal);
     },
     async reconnectToStream(m: {
       chatId: string;
       abortSignal?: AbortSignal | undefined;
     }): Promise<UIChunkStream | null> {
-      let id = ids.get(m.chatId);
+      let id = ids.get(m.chatId)?.id;
       if (id === undefined) {
         // Page reload: ask the object whether a turn is running.
         const active = await ask("active", m.chatId, m.abortSignal);
         if (typeof active !== "string") return null;
         id = active;
-        ids.set(m.chatId, id);
+        ids.set(m.chatId, { id, done: false });
       }
       attachAbortCancel(id, m.abortSignal);
-      return chunks(id, m.abortSignal);
+      return chunks(m.chatId, id, m.abortSignal);
     },
     /** The saved history (`UIMessage[]`) — the initial `messages` of `useChat` after a page reload. */
     async messages(chatId: string): Promise<unknown[]> {
@@ -324,17 +329,28 @@ export function cairnChatTransport(o: CairnChatTransportOptions) {
      * Returns `true` when an active invocation was cancelled, `false` when none was running.
      */
     async cancel(chatId: string, opts: { readonly mode?: "signal" | "hard" } = {}): Promise<boolean> {
-      let id = ids.get(chatId);
-      if (id === undefined) {
-        const active = await ask("active", chatId);
-        if (typeof active !== "string") return false;
-        id = active;
-        ids.set(chatId, id);
-      }
       const query = (opts.mode ?? "signal") === "signal" ? "?mode=signal" : "";
-      const res = await post(`/invocations/${encodeURIComponent(id)}/cancel${query}`, { headers });
-      if (!res.ok) throw new Error(`cairnflow cancel ${id}: HTTP ${res.status}: ${await res.text()}`);
+      const entry = ids.get(chatId);
+      const cached = entry !== undefined && !entry.done ? entry.id : undefined;
+      if (cached !== undefined) {
+        const res = await post(`/invocations/${encodeURIComponent(cached)}/cancel${query}`, { headers });
+        if (res.ok) {
+          const body = (await res.json().catch(() => ({}))) as { cancelled?: boolean };
+          if (body.cancelled !== false) return true;
+          if (ids.get(chatId)?.id === cached) ids.get(chatId)!.done = true;
+        } else if (res.status === 404) {
+          if (ids.get(chatId)?.id === cached) ids.delete(chatId);
+        } else {
+          throw new Error(`cairnflow cancel ${cached}: HTTP ${res.status}: ${await res.text()}`);
+        }
+      }
+      const active = await ask("active", chatId);
+      if (typeof active !== "string" || active === cached) return false;
+      ids.set(chatId, { id: active, done: false });
+      const res = await post(`/invocations/${encodeURIComponent(active)}/cancel${query}`, { headers });
+      if (!res.ok) throw new Error(`cairnflow cancel ${active}: HTTP ${res.status}: ${await res.text()}`);
       const body = (await res.json().catch(() => ({}))) as { cancelled?: boolean };
+      if (body.cancelled === false && ids.get(chatId)?.id === active) ids.get(chatId)!.done = true;
       return body.cancelled !== false;
     },
     /** Answers a `tool-approval-request`: resolves the object's `approvalId` promise. */

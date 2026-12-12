@@ -486,9 +486,8 @@ function withDecisions(messages: unknown[], ctx: object): unknown[] {
  * arrives: the ephemeral stream only holds the running step, so a reloaded page reads
  * the request from the `messages` of {@link chatObject}.
  *
- * **Every append is inside the closure of a `ctx.run`**: only the real run emits,
- * and the record carries the step of that very `Run` command — parallel tools are
- * interleaved steps, and the runtime keeps the order within each step.
+ * Regular tools emit inside their `ctx.run` closure (carrying the step of that `Run`
+ * command); `opts.durable` tools emit directly via replay-aware `ui.append`.
  */
 export function cairnTools<T extends Record<string, object>>(
   ctx: ToolCtx,
