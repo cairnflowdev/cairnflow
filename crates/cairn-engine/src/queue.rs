@@ -67,7 +67,7 @@ pub const MAX_DEBOUNCE_BATCH_ITEMS: usize = 128;
 
 /// Default / max page size for `GET /queues/{name}/debounce`.
 pub const DEFAULT_DEBOUNCE_LIST_LIMIT: usize = 100;
-pub const MAX_DEBOUNCE_LIST_LIMIT: usize = 500;
+pub const MAX_DEBOUNCE_LIST_LIMIT: usize = 100;
 
 /// Maximum original input size embedded verbatim inside a DLQ/onFailure JSON envelope (256 KiB).
 pub const MAX_DLQ_INPUT_BYTES: usize = 256 * 1024;
@@ -1023,6 +1023,19 @@ impl QueueHeadRow {
     }
 }
 
+/// Lightweight metadata decoded from `Table::QueueDebounce` without allocating or copying
+/// per-item headers or payload bytes (used by `GET /queues/{name}/debounce` listings).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DebounceMeta {
+    pub key: String,
+    pub first_seen_ms: u64,
+    pub due_ms: u64,
+    pub coalesced_count: u64,
+    pub last_seq: u64,
+    pub encoded_bytes: u64,
+    pub event_ts_ms: Option<u64>,
+}
+
 /// Pending debounced message stored in `Table::QueueDebounce` (`0x26`, Bulk, RFC 0004).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DebounceRow {
@@ -1089,6 +1102,46 @@ impl DebounceRow {
             encoded_bytes,
             event_ts_ms,
             item,
+        })
+    }
+
+    /// Decodes only [`DebounceMeta`] (header fields + `object_key`) without allocating or
+    /// copying embedded headers or payload bytes.
+    pub fn decode_meta(mut b: &[u8]) -> Result<DebounceMeta, QueueRowError> {
+        check_version(&mut b)?;
+        let first_seen_ms = get_u64(&mut b)?;
+        let due_ms = get_u64(&mut b)?;
+        let coalesced_count = get_u64(&mut b)?;
+        if coalesced_count == 0 {
+            return Err(QueueRowError::Corrupt("zero coalesced_count"));
+        }
+        let last_seq = get_u64(&mut b)?;
+        let encoded_bytes = get_u64(&mut b)?;
+        let event_ts_ms = match get_u8(&mut b)? {
+            0 => None,
+            1 => Some(get_u64(&mut b)?),
+            _ => return Err(QueueRowError::Corrupt("bad event_ts_ms flag")),
+        };
+        // Peek embedded ChunkItem prefix: enqueued_ms(u64) + flags(u8) + key_len(u16) + key.
+        if b.remaining() < 8 + 1 + 2 {
+            return Err(QueueRowError::Truncated);
+        }
+        b.advance(8 + 1);
+        let key_len = b.get_u16() as usize;
+        if b.remaining() < key_len {
+            return Err(QueueRowError::Truncated);
+        }
+        let key = std::str::from_utf8(&b[..key_len])
+            .map_err(|_| QueueRowError::Corrupt("invalid debounce key UTF-8"))?
+            .to_string();
+        Ok(DebounceMeta {
+            key,
+            first_seen_ms,
+            due_ms,
+            coalesced_count,
+            last_seq,
+            encoded_bytes,
+            event_ts_ms,
         })
     }
 }
@@ -1471,7 +1524,19 @@ mod tests {
             item,
         };
         let deb_enc = deb.encode().unwrap();
-        assert_eq!(DebounceRow::decode(&deb_enc), Ok(deb));
+        assert_eq!(DebounceRow::decode(&deb_enc), Ok(deb.clone()));
+        assert_eq!(
+            DebounceRow::decode_meta(&deb_enc),
+            Ok(DebounceMeta {
+                key: "doc-42".into(),
+                first_seen_ms: 9_000,
+                due_ms: 15_000,
+                coalesced_count: 7,
+                last_seq: 101,
+                encoded_bytes: deb.encoded_bytes,
+                event_ts_ms: Some(9_950),
+            })
+        );
         assert_eq!(
             DebounceRow::decode(&deb_enc[..deb_enc.len() - 1]),
             Err(QueueRowError::Corrupt("invalid debounce item"))

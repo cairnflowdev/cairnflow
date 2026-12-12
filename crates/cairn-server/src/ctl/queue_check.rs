@@ -424,27 +424,37 @@ fn compare(
         let due_set = facts.debounce_due.get(&(id, epoch));
         let deb_count = deb_map.map_or(0, BTreeMap::len) as u64;
         if head_active_debounce != deb_count {
-            rep.findings.push(Finding::new(
+            let f = Finding::new(
                 DANGLING,
                 Some(range),
                 format!(
                     "queue {} epoch {epoch:016x}: QueueHead.active_debounce_keys={head_active_debounce}, QueueDebounce rows={deb_count}",
                     id_hex(&id)
                 ),
-            ));
+            );
+            rep.findings.push(if is_deleting_tenant(&id) {
+                f.heals("tenant purge or queue delete")
+            } else {
+                f
+            });
         }
         if let Some(m) = deb_map {
             for (&kh, &(due_ms, r)) in m {
                 let paired = due_set.is_some_and(|s| s.contains(&(due_ms, kh)));
                 if !paired {
-                    rep.findings.push(Finding::new(
+                    let f = Finding::new(
                         DANGLING,
                         Some(r),
                         format!(
                             "queue {} epoch {epoch:016x}: QueueDebounce key missing QueueDebounceDue entry at due_ms={due_ms}",
                             id_hex(&id)
                         ),
-                    ));
+                    );
+                    rep.findings.push(if is_deleting_tenant(&id) {
+                        f.heals("tenant purge or queue delete")
+                    } else {
+                        f
+                    });
                 }
             }
         }
@@ -454,14 +464,19 @@ fn compare(
                     .and_then(|m| m.get(&kh))
                     .is_some_and(|&(d, _)| d == due_ms);
                 if !paired {
-                    rep.findings.push(Finding::new(
+                    let f = Finding::new(
                         DANGLING,
                         Some(range),
                         format!(
                             "queue {} epoch {epoch:016x}: QueueDebounceDue at due_ms={due_ms} has no matching QueueDebounce row",
                             id_hex(&id)
                         ),
-                    ));
+                    );
+                    rep.findings.push(if is_deleting_tenant(&id) {
+                        f.heals("tenant purge or queue delete")
+                    } else {
+                        f
+                    });
                 }
             }
         }

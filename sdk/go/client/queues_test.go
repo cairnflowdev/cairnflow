@@ -36,9 +36,9 @@ func TestQueuesCRUDHandleScopedAndAdvance(t *testing.T) {
 			reply(w, 200, QueueList{Queues: []Queue{{Name: "ingest"}}, Missing: []string{}, MissingRanges: []int64{}})
 		default:
 			reply(w, 200, Queue{
-				Name:            "ingest",
-				RatePerSec:      100,
-				BatchSize:       10,
+				Name:              "ingest",
+				RatePerSec:        100,
+				BatchSize:         10,
 				DeadLetterQueue:   "ingest-dlq",
 				OnFailure:         &QueueTarget{Service: "Alerts", Handler: "onFailed", Key: "ops"},
 				DebounceMs:        5000,

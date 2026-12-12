@@ -245,8 +245,8 @@ pub struct QueueStamp<'a> {
     pub name: &'a str,
     /// Sequence span `"<from>..<to>"` (`cairnflow-queue-seq`).
     pub seq: &'a str,
-    /// Scoped queue origin `(queue_id, queue_epoch)` when `max_in_flight > 0`
-    /// (`cairnflow-queue-origin`); `None` on unscoped or untracked queues.
+    /// Scoped queue origin `(queue_id, queue_epoch)` when `max_in_flight > 0` or
+    /// `singleton_mode.is_some()` (`cairnflow-queue-origin`); `None` on unscoped or untracked queues.
     pub origin: Option<(InvocationId, u64)>,
     /// Validated per-item user headers (attached when `batch_size == 1`).
     pub user_headers: &'a [(String, String)],

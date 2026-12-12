@@ -1708,6 +1708,30 @@ async fn randomized_queue_coalesce_and_singleton_state_machine() {
                         )
                         .await
                         .unwrap();
+                    // Verify terminal restart stripped queue origin/key-hash/coalesced headers.
+                    let (page, _) = eng
+                        .writer()
+                        .journal_page(&new_id, 0, 1, 1024 * 1024)
+                        .await
+                        .unwrap();
+                    let (_, raw0) = page.into_iter().next().expect("entry 0 exists");
+                    let entry0 = cairn_runtime::JournalEntry::decode(raw0).unwrap();
+                    let frame =
+                        cairn_protocol::Frame::new(entry0.ty, Flags::NONE, entry0.payload.clone());
+                    let Ok(cairn_protocol::Message::Input(inp)) = cairn_protocol::decode(&frame)
+                    else {
+                        panic!("seed {seed} step {step}: entry 0 is not Input");
+                    };
+                    for h in &inp.headers {
+                        assert_ne!(
+                            h.key, HDR_QUEUE_KEY_HASH,
+                            "seed {seed} step {step}: terminal restart leaked {HDR_QUEUE_KEY_HASH}"
+                        );
+                        assert_ne!(
+                            h.key, HDR_QUEUE_COALESCED,
+                            "seed {seed} step {step}: terminal restart leaked {HDR_QUEUE_COALESCED}"
+                        );
+                    }
                 }
                 // 96..99: flush durable WAL, crash & reopen Engine from RangeBucket (rebuilds derived indexes)
                 _ => {

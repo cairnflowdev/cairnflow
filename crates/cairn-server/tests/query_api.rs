@@ -311,6 +311,7 @@ async fn views_match_rest() -> Result<()> {
         "deadLetterQueue",
         "/onFailure/service",
         "/onFailure/handler",
+        "singletonMode",
     ];
     let fx = fixture(|_| {}).await?;
     let r = common::within(Duration::from_secs(60), "views match REST", async {
@@ -963,8 +964,28 @@ const QUERY_ENDPOINTS: &[(&str, &str)] = &[
     ("/scope/{scope}/schedules/{name}", "sys_schedule"),
     ("/queues", "sys_queue"),
     ("/queues/{name}", "sys_queue"),
+    (
+        "/queues/{name}/debounce",
+        "— per-queue bounded keyset listing of pending debounce keys; summary count is sys_queue.pending_debounce_keys",
+    ),
+    (
+        "/queues/{name}/debounce/{key}",
+        "— point-GET of one pending debounce key; summary count is sys_queue.pending_debounce_keys",
+    ),
     ("/scope/{scope}/queues", "sys_queue"),
     ("/scope/{scope}/queues/{name}", "sys_queue"),
+    (
+        "/scope/{scope}/queues/{name}/debounce",
+        "— per-queue bounded keyset listing of pending debounce keys; summary count is sys_queue.pending_debounce_keys",
+    ),
+    (
+        "/scope/{scope}/queues/{name}/debounce/{key}",
+        "— point-GET of one pending debounce key; summary count is sys_queue.pending_debounce_keys",
+    ),
+    (
+        "/scope/{scope}/queues/{name}/singleton/{key}",
+        "— point-GET of one active singleton invocation pointer; policy is sys_queue.singleton_mode",
+    ),
     ("/metering", "sys_metering"),
     ("/audit", "sys_audit"),
     (

@@ -11,8 +11,8 @@ use {
     crate::{actor::ActorError, lease::Lease, turn},
     cairn_engine::{
         queue::{
-            DebounceRow, QueueHeadRow, QueueIdempRow, QueueRow, RateUnit, SingletonMode,
-            DELETE_CHUNK_LIMIT, MAX_BATCH_SIZE, MAX_DEBOUNCE_MS, MIN_DEBOUNCE_MS,
+            DebounceMeta, DebounceRow, QueueHeadRow, QueueIdempRow, QueueRow, RateUnit,
+            SingletonMode, DELETE_CHUNK_LIMIT, MAX_BATCH_SIZE, MAX_DEBOUNCE_MS, MIN_DEBOUNCE_MS,
         },
         AdvanceChunkOutcome, AppendChunkOutcome, AppendChunkRequest, DebounceOpOutcome,
         DeleteStepOutcome, EnqueueDebouncedOutcome, EnqueueDebouncedRequest, InvocationId,
@@ -185,7 +185,7 @@ pub enum QueueAnswer {
     Appended(AppendChunkOutcome),
     EnqueuedDebounced(EnqueueDebouncedOutcome),
     DebounceList {
-        rows: Vec<([u8; 16], DebounceRow)>,
+        rows: Vec<([u8; 16], DebounceMeta)>,
         next: Option<[u8; 16]>,
     },
     DebounceGet(Option<Option<DebounceRow>>),

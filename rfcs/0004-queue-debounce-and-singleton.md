@@ -238,8 +238,10 @@ Configuring both `debounceMs: 5000` and `singletonMode: "cancel"` (on a scoped q
 To keep review and verification blast radius small, implementation may proceed in two sequential PRs under this RFC:
 
 1. **Milestone A:** Migration gate `queues/coalesce` (step 15), `QueueRow` v3, `QueueHeadRow` v2, tables `0x26..0x28`, keyed trailing-edge debounce (`debounceMs`, `debounceMaxWaitMs`), `singletonMode: "skip"`, `sys_queue`, `cairn-ctl verify`, CLI, and SDKs.
-2. **Milestone B:** `singletonMode: "cancel"` wired through `OutboxEntry::Cancel` + VO `EXCLUSIVE` and mid-turn cancellation integration tests.
+2. **Milestone B:** `singletonMode: "cancel"` wired through `OutboxEntry::Cancel` + VO `EXCLUSIVE` and mid-turn cancellation integration tests, plus Console UI debounce/singleton controls.
 
 ## 8. Deviations from the accepted version
 
 - **Milestone A temporary guard on `singletonMode: "cancel"`:** While Milestone B (`OutboxEntry::Cancel` replacement path) is pending, `PUT [/scope/{scope}]/queues/{name}` rejects `singletonMode: "cancel"` with `400 invalid_queue_config` (`"singletonMode 'cancel' is not yet enabled; use 'skip'"`), even though `SingletonMode::Cancel = 2` is reserved in the `QueueRow` v3 codec. Milestone B will remove this guard when implementing the replacement path.
+- **Debounce listing page cap and metadata-only decode:** `GET [/scope/{scope}]/queues/{name}/debounce` caps `limit` at `100` (`DEFAULT_DEBOUNCE_LIST_LIMIT = MAX_DEBOUNCE_LIST_LIMIT = 100`) and decodes only `DebounceMeta` (header fields + key, skipping payload/headers) under the engine lock to bound per-request memory and lock hold time.
+- **Hot-path singleton skip logging:** `turn/queue.rs` is marked `#[hot-path]` (no `info!` logging on normal firing paths), so `SingletonMode::Skip` increments `cairnflow_queue_singleton_skipped_total` and emits a structured `tracing::debug!` log with `existing_invocation_id`.

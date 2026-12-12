@@ -5470,6 +5470,8 @@ export interface components {
       queues: boolean;
       /** An enabled migration gate: the `queues/dlq` gate (opt-in physical DLQ queues and failure callbacks) */
       queuesDlq: boolean;
+      /** An enabled migration gate: the `queues/coalesce` gate (opt-in keyed debounce and singleton execution) */
+      queuesCoalesce: boolean;
     };
     /** The GC plan (read-only — deletes nothing) */
     GcPlan: {

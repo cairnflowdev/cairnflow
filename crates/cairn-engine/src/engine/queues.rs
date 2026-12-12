@@ -10,9 +10,9 @@ use {
     crate::{
         outbox::{OutboundQueueDlq, OutboundQueueFire},
         queue::{
-            coalesce_key_hash, next_refill_due_ms, refill_tokens, ChunkStorage, DebounceRow,
-            QueueChunkRow, QueueHeadRow, QueueIdempRow, QueueRow, QueueRowError, RateUnit,
-            SingletonMode, DEFAULT_IDEMP_TTL_MS, MAX_DEBOUNCE_KEYS_PER_QUEUE,
+            coalesce_key_hash, next_refill_due_ms, refill_tokens, ChunkStorage, DebounceMeta,
+            DebounceRow, QueueChunkRow, QueueHeadRow, QueueIdempRow, QueueRow, QueueRowError,
+            RateUnit, SingletonMode, DEFAULT_IDEMP_TTL_MS, MAX_DEBOUNCE_KEYS_PER_QUEUE,
             MAX_INLINE_CHUNKS_PER_FIRE, MAX_SEGMENT_CHUNKS_PER_FIRE, UPLOAD_FRESHNESS_MS,
         },
     },
@@ -480,7 +480,7 @@ impl<S: RangeStore> Engine<S> {
                 if row.rate_per_sec > 0 {
                     head.tokens_milli = head.tokens_milli.min(cap_milli);
                 }
-                let earliest_deb = self.earliest_debounce_due(&id, &head).await?;
+                let earliest_deb = self.queue_earliest_debounce_due(&id, &head).await?;
                 let new_due = compute_due_after_config(&row, &head, old_due, earliest_deb, now_ms);
                 let mut muts = Mutations::new();
                 self.take_audit_for(&id, &mut muts);
@@ -1299,7 +1299,7 @@ impl<S: RangeStore> Engine<S> {
         row.last_error = None;
         row.updated_ms = now_ms;
         row.hash = row.config_hash();
-        let earliest_deb = self.earliest_debounce_due(id, &head).await?;
+        let earliest_deb = self.queue_earliest_debounce_due(id, &head).await?;
         let new_due = compute_due_after_config(&row, &head, old_due, earliest_deb, now_ms);
         let mut muts = Mutations::new();
         self.take_audit_for(id, &mut muts);
@@ -1807,14 +1807,15 @@ impl<S: RangeStore> Engine<S> {
         ))
     }
 
-    /// Bounded keyset listing of pending debounce keys (`GET /queues/{name}/debounce`).
+    /// Bounded keyset listing of pending debounce metadata (`GET /queues/{name}/debounce`).
+    /// Decodes only [`DebounceMeta`] under the engine lock (never copies payload bytes).
     #[allow(clippy::type_complexity)]
     pub async fn queue_debounce_list(
         &self,
         id: &InvocationId,
         after_hash: Option<[u8; 16]>,
         limit: usize,
-    ) -> Result<Option<(Vec<([u8; 16], DebounceRow)>, Option<[u8; 16]>)>> {
+    ) -> Result<Option<(Vec<([u8; 16], DebounceMeta)>, Option<[u8; 16]>)>> {
         let Some(row) = self.queue(id).await? else {
             return Ok(None);
         };
@@ -1833,7 +1834,7 @@ impl<S: RangeStore> Engine<S> {
         };
         let mut out = Vec::with_capacity(raw_rows.len());
         for (kh, raw) in raw_rows {
-            out.push((kh, decode_debounce_row(&raw)?));
+            out.push((kh, decode_debounce_meta(&raw)?));
         }
         Ok(Some((out, next)))
     }
@@ -1958,7 +1959,11 @@ impl<S: RangeStore> Engine<S> {
     }
 
     /// Bounded 1-key scan returning the earliest pending debounce deadline, or `u64::MAX`.
-    async fn earliest_debounce_due(&self, id: &InvocationId, head: &QueueHeadRow) -> Result<u64> {
+    pub async fn queue_earliest_debounce_due(
+        &self,
+        id: &InvocationId,
+        head: &QueueHeadRow,
+    ) -> Result<u64> {
         if head.active_debounce_keys == 0 {
             return Ok(u64::MAX);
         }
@@ -2235,6 +2240,12 @@ fn decode_idemp_row(raw: &[u8]) -> Result<QueueIdempRow> {
 
 fn decode_debounce_row(raw: &[u8]) -> Result<DebounceRow> {
     DebounceRow::decode(raw).map_err(|e: QueueRowError| {
+        EngineError::Store(StoreError::Corrupt(format!("queue debounce row: {e}")))
+    })
+}
+
+fn decode_debounce_meta(raw: &[u8]) -> Result<DebounceMeta> {
+    DebounceRow::decode_meta(raw).map_err(|e: QueueRowError| {
         EngineError::Store(StoreError::Corrupt(format!("queue debounce row: {e}")))
     })
 }

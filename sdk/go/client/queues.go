@@ -67,27 +67,27 @@ type queueSpec struct {
 
 // Queue is a durable ingestion queue as returned by the server.
 type Queue struct {
-	Name            string       `json:"name"`
-	ID              string       `json:"id"`
-	Scope           string       `json:"scope,omitempty"`
-	Target          QueueTarget  `json:"target"`
-	LimitKey        string       `json:"limitKey,omitempty"`
-	RatePerSec      uint32       `json:"ratePerSec"`
-	Burst           uint32       `json:"burst"`
-	RateUnit        string       `json:"rateUnit"`
-	BatchSize       uint32       `json:"batchSize"`
-	BatchWindowMs   uint64       `json:"batchWindowMs"`
-	MaxInFlight     uint32       `json:"maxInFlight"`
-	MaxBacklogBytes uint64       `json:"maxBacklogBytes"`
-	Paused          bool         `json:"paused"`
-	Deleting        bool         `json:"deleting"`
-	TailSeq         uint64       `json:"tailSeq"`
-	CursorSeq       uint64       `json:"cursorSeq"`
-	Backlog         uint64       `json:"backlog"`
-	InFlight        uint64       `json:"inFlight"`
-	BacklogBytes    uint64       `json:"backlogBytes"`
-	ChunkCount      uint64       `json:"chunkCount"`
-	LastError       string       `json:"lastError,omitempty"`
+	Name                string       `json:"name"`
+	ID                  string       `json:"id"`
+	Scope               string       `json:"scope,omitempty"`
+	Target              QueueTarget  `json:"target"`
+	LimitKey            string       `json:"limitKey,omitempty"`
+	RatePerSec          uint32       `json:"ratePerSec"`
+	Burst               uint32       `json:"burst"`
+	RateUnit            string       `json:"rateUnit"`
+	BatchSize           uint32       `json:"batchSize"`
+	BatchWindowMs       uint64       `json:"batchWindowMs"`
+	MaxInFlight         uint32       `json:"maxInFlight"`
+	MaxBacklogBytes     uint64       `json:"maxBacklogBytes"`
+	Paused              bool         `json:"paused"`
+	Deleting            bool         `json:"deleting"`
+	TailSeq             uint64       `json:"tailSeq"`
+	CursorSeq           uint64       `json:"cursorSeq"`
+	Backlog             uint64       `json:"backlog"`
+	InFlight            uint64       `json:"inFlight"`
+	BacklogBytes        uint64       `json:"backlogBytes"`
+	ChunkCount          uint64       `json:"chunkCount"`
+	LastError           string       `json:"lastError,omitempty"`
 	DeadLetterQueue     string       `json:"deadLetterQueue,omitempty"`
 	OnFailure           *QueueTarget `json:"onFailure,omitempty"`
 	DebounceMs          uint64       `json:"debounceMs,omitempty"`
@@ -95,9 +95,9 @@ type Queue struct {
 	SingletonMode       string       `json:"singletonMode,omitempty"`
 	PendingDebounceKeys uint64       `json:"pendingDebounceKeys,omitempty"`
 	CreatedAt           int64        `json:"createdAt"`
-	UpdatedAt       int64        `json:"updatedAt"`
-	Created         bool         `json:"created,omitempty"`
-	Changed         bool         `json:"changed,omitempty"`
+	UpdatedAt           int64        `json:"updatedAt"`
+	Created             bool         `json:"created,omitempty"`
+	Changed             bool         `json:"changed,omitempty"`
 }
 
 // QueueList is the answer of Queues.List.
@@ -187,16 +187,16 @@ func queueOne(name, scope string) string { return queuesBase(scope) + "/" + enc(
 // Put creates or updates a durable ingestion queue (idempotent).
 func (q Queues) Put(ctx context.Context, name string, def QueueDefinition, opts ...TargetOption) (*Queue, error) {
 	spec := queueSpec{
-		Target:          def.Target,
-		LimitKey:        def.LimitKey,
-		RatePerSec:      def.RatePerSec,
-		Burst:           def.Burst,
-		RateUnit:        def.RateUnit,
-		BatchSize:       def.BatchSize,
-		BatchWindowMs:   roundMs(def.BatchWindow),
-		MaxInFlight:     def.MaxInFlight,
-		MaxBacklogBytes: def.MaxBacklogBytes,
-		Paused:          def.Paused,
+		Target:            def.Target,
+		LimitKey:          def.LimitKey,
+		RatePerSec:        def.RatePerSec,
+		Burst:             def.Burst,
+		RateUnit:          def.RateUnit,
+		BatchSize:         def.BatchSize,
+		BatchWindowMs:     roundMs(def.BatchWindow),
+		MaxInFlight:       def.MaxInFlight,
+		MaxBacklogBytes:   def.MaxBacklogBytes,
+		Paused:            def.Paused,
 		DeadLetterQueue:   def.DeadLetterQueue,
 		OnFailure:         def.OnFailure,
 		DebounceMs:        roundMs(def.Debounce),

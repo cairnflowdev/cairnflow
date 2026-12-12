@@ -10,10 +10,10 @@ use {
     base64::Engine as _,
     cairn_engine::{
         queue::{
-            enqueue_idempotency_hash, format_key_hash, parse_key_hash, ChunkStorage, DebounceRow,
-            RateUnit, SingletonMode, DEFAULT_DEBOUNCE_LIST_LIMIT, DEFAULT_MAX_BATCH_BYTES,
-            MAX_BATCH_SIZE, MAX_DEBOUNCE_BATCH_ITEMS, MAX_DEBOUNCE_INLINE_BYTES,
-            MAX_DEBOUNCE_LIST_LIMIT,
+            enqueue_idempotency_hash, format_key_hash, parse_key_hash, ChunkStorage, DebounceMeta,
+            DebounceRow, RateUnit, SingletonMode, DEFAULT_DEBOUNCE_LIST_LIMIT,
+            DEFAULT_MAX_BATCH_BYTES, MAX_BATCH_SIZE, MAX_DEBOUNCE_BATCH_ITEMS,
+            MAX_DEBOUNCE_INLINE_BYTES, MAX_DEBOUNCE_LIST_LIMIT,
         },
         AdvanceChunkOutcome, AppendChunkOutcome, AppendChunkRequest, DebounceOpOutcome,
         DebouncedItem, EnqueueDebouncedOutcome, EnqueueDebouncedRequest,
@@ -1558,6 +1558,20 @@ pub(super) struct DebounceListQuery {
     cursor: Option<String>,
 }
 
+fn render_debounce_meta(entry: &DebounceMeta) -> serde_json::Value {
+    let mut out = serde_json::json!({
+        "key": entry.key,
+        "firstSeenMs": entry.first_seen_ms,
+        "dueMs": entry.due_ms,
+        "coalescedCount": entry.coalesced_count,
+        "encodedBytes": entry.encoded_bytes,
+    });
+    if let Some(ts) = entry.event_ts_ms {
+        out["eventTimestampMs"] = ts.into();
+    }
+    out
+}
+
 fn render_debounce_entry(entry: &DebounceRow) -> serde_json::Value {
     let mut out = serde_json::json!({
         "key": entry.item.object_key,
@@ -1609,7 +1623,7 @@ async fn debounce_list_inner(
         QueueAnswer::DebounceList { rows, next } => {
             let entries: Vec<serde_json::Value> = rows
                 .iter()
-                .map(|(_, row)| render_debounce_entry(row))
+                .map(|(_, meta)| render_debounce_meta(meta))
                 .collect();
             let mut out = serde_json::json!({ "entries": entries });
             if let Some(next_kh) = next {
