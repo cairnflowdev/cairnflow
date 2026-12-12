@@ -29,12 +29,27 @@
  * `connect()` does.
  */
 
-export interface TransportOptions {
-  /** Ingress port of any node (`http://host:port` or `host:port`). */
-  readonly url: string;
+export type TransportSeed =
+  | {
+      /** Ingress port of any node (`http://host:port`, `host:port`, or a relative proxy path like `/api/cairn`). */
+      readonly url: string;
+      /** Optional extra cluster node URLs to fail over to when `url` is unreachable. */
+      readonly urls?: readonly string[];
+    }
+  | {
+      /** Ingress port of any node (`http://host:port`, `host:port`, or a relative proxy path like `/api/cairn`). */
+      readonly url?: string;
+      /** Cluster node URLs to try in order on connection failure; remembers the last healthy node. */
+      readonly urls: readonly string[];
+    };
+
+export type TransportOptions = TransportSeed & {
   /** Headers added to every request — e.g. `authorization: Bearer <key>`. */
   readonly headers?: Readonly<Record<string, string>>;
-  /** Follow the `leader` of a `503` (default `true`). */
+  /**
+   * Follow the `leader` of a `503`. Defaults to `false` when the base URL is a
+   * relative path (e.g. `/api/cairn`, meaning a same-origin proxy) and `true` otherwise.
+   */
   readonly followLeader?: boolean;
   /** Cap on the attempts of one request (default 8). */
   readonly maxAttempts?: number;
@@ -48,7 +63,7 @@ export interface TransportOptions {
   readonly retryNetwork?: boolean;
   /** Replacement `fetch` (tests, environments without a global `fetch`). */
   readonly fetch?: typeof fetch;
-}
+};
 
 /** One send: the last response and the node that answered it. */
 export interface Sent {
@@ -62,9 +77,20 @@ export interface Sent {
   readonly resent: boolean;
 }
 
-/** `host:port` ⇒ `http://host:port`; drops a trailing `/`. */
+/** Whether `url` is a same-origin relative path (`/api/cairn` or `""` for `/`). */
+export function isRelativeUrl(url: string): boolean {
+  return url === "" || url.startsWith("/");
+}
+
+/**
+ * Normalizes a node address or relative proxy path:
+ * - `/api/cairn/` ⇒ `/api/cairn`, `/` ⇒ `""` (kept relative, never prefixed with `http://`)
+ * - `http(s)://host:port/` ⇒ `http(s)://host:port`
+ * - `host:port` ⇒ `http://host:port`
+ */
 export function normalizeUrl(node: string): string {
   const n = node.replace(/\/+$/, "");
+  if (n === "" || node.startsWith("/")) return n;
   return /^https?:\/\//.test(n) ? n : `http://${n}`;
 }
 
@@ -86,24 +112,35 @@ export function sleepAbortable(ms: number, signal?: AbortSignal | null): Promise
   });
 }
 
-const scheme = (url: string): string => url.slice(0, url.indexOf(":"));
+const scheme = (url: string): string => {
+  const i = url.indexOf(":");
+  return i < 0 ? "" : url.slice(0, i);
+};
 
 /** Exponential backoff for attempt `n` (from 1): 100 ms, 200 ms, … capped at 2 s. */
 export const backoffMs = (n: number): number => Math.min(2000, 100 * 2 ** Math.max(0, n - 1));
 
 export class Transport {
   readonly url: string;
+  readonly urls: readonly string[];
   readonly headers: Readonly<Record<string, string>>;
   private readonly followLeader: boolean;
   private readonly maxAttempts: number;
   private readonly maxElapsedMs: number;
   private readonly retryNetwork: boolean;
   private readonly doFetch: typeof fetch;
+  private seedIndex = 0;
 
   constructor(opts: TransportOptions) {
-    this.url = normalizeUrl(opts.url);
+    const raw: string[] = [];
+    if (opts.url !== undefined) raw.push(opts.url);
+    if (opts.urls !== undefined) raw.push(...opts.urls);
+    const seeds = [...new Set(raw.map(normalizeUrl))];
+    if (seeds.length === 0) throw new TypeError("Transport requires a url or a non-empty urls list");
+    this.urls = seeds;
+    this.url = seeds[0]!;
     this.headers = opts.headers ?? {};
-    this.followLeader = opts.followLeader ?? true;
+    this.followLeader = opts.followLeader ?? !isRelativeUrl(this.url);
     this.maxAttempts = Math.max(1, opts.maxAttempts ?? 8);
     this.maxElapsedMs = opts.maxElapsedMs ?? 30_000;
     this.retryNetwork = opts.retryNetwork ?? true;
@@ -112,18 +149,31 @@ export class Transport {
 
   /**
    * Sends `path` (with query) under the error contract at the top of the file.
-   * `node`: start at this node instead of the original `url` (a stream reader
+   * `node`: start at this node instead of the current healthy seed (a stream reader
    * keeps the leader between reconnects).
    */
-  async request(path: string, init: RequestInit = {}, node: string = this.url): Promise<Sent> {
+  async request(path: string, init: RequestInit = {}, node?: string): Promise<Sent> {
     const started = Date.now();
     const signal = init.signal ?? undefined;
     const headers = { ...this.headers, ...(init.headers as Record<string, string> | undefined) };
-    let at = normalizeUrl(node);
+    let seedIdx = this.seedIndex;
+    let at = node === undefined ? this.urls[seedIdx]! : normalizeUrl(node);
     let followed = false;
-    /** Followed leaders that did not answer — not followed again in this call. */
+    /** Followed leaders (or seeds during this round) that did not answer. */
     const dead = new Set<string>();
+    const deadSeeds = new Set<string>();
     let resent = false;
+    const nextSeed = (): string | null => {
+      for (let step = 1; step < this.urls.length; step++) {
+        const idx = (seedIdx + step) % this.urls.length;
+        const cand = this.urls[idx]!;
+        if (!deadSeeds.has(cand)) {
+          seedIdx = idx;
+          return cand;
+        }
+      }
+      return null;
+    };
     for (let attempt = 1; ; attempt++) {
       const last = attempt >= this.maxAttempts || Date.now() - started >= this.maxElapsedMs;
       let res: Response;
@@ -131,13 +181,31 @@ export class Transport {
         res = await this.doFetch(`${at}${path}`, { ...init, headers });
       } catch (e) {
         if (signal?.aborted) throw e;
-        if (at !== this.url) {
-          // A followed node did not answer: back off and return to the original
-          // node — it learns the new leader when the old lease expires.
+        if (!this.urls.includes(at)) {
+          // A followed node did not answer: back off and return to the current seed
+          // — it learns the new leader when the old lease expires.
           dead.add(at);
-          at = this.url;
+          at = this.urls[seedIdx]!;
           followed = false;
           if (last) throw e;
+          await this.wait(backoffMs(attempt), started, signal);
+          continue;
+        }
+        if (this.urls.length > 1) {
+          deadSeeds.add(at);
+          const alt = nextSeed();
+          if (alt !== null && !last) {
+            resent = true;
+            at = alt;
+            followed = false;
+            continue;
+          }
+          if (!this.retryNetwork || last) throw e;
+          deadSeeds.clear();
+          seedIdx = (seedIdx + 1) % this.urls.length;
+          at = this.urls[seedIdx]!;
+          followed = false;
+          resent = true;
           await this.wait(backoffMs(attempt), started, signal);
           continue;
         }
@@ -146,27 +214,32 @@ export class Transport {
         await this.wait(backoffMs(attempt), started, signal);
         continue;
       }
+      const atSeed = this.urls.indexOf(at);
+      if (atSeed >= 0 && res.status !== 503) this.seedIndex = atSeed;
       if (res.status === 503) {
         const leader = await peekField(res, "leader");
+        const leaderUrl = typeof leader === "string" && leader.length > 0 ? normalizeUrl(leader) : "";
         if (
           this.followLeader &&
           !followed &&
-          typeof leader === "string" &&
-          leader.length > 0 &&
-          scheme(normalizeUrl(leader)) === scheme(this.url) &&
-          normalizeUrl(leader) !== at &&
-          !dead.has(normalizeUrl(leader)) &&
+          leaderUrl.length > 0 &&
+          !isRelativeUrl(at) &&
+          !isRelativeUrl(leaderUrl) &&
+          scheme(leaderUrl) === scheme(this.urls[seedIdx]!) &&
+          leaderUrl !== at &&
+          !dead.has(leaderUrl) &&
           !last
         ) {
           await res.body?.cancel();
-          at = normalizeUrl(leader);
+          at = leaderUrl;
           followed = true;
           continue;
         }
         if (last) return { res, node: at, resent };
         await res.body?.cancel();
         await this.wait(backoffMs(attempt), started, signal);
-        at = this.url;
+        if (this.urls.length > 1) seedIdx = (seedIdx + 1) % this.urls.length;
+        at = this.urls[seedIdx]!;
         followed = false;
         continue;
       }
@@ -185,7 +258,7 @@ export class Transport {
         await res.body?.cancel();
         resent = true;
         await this.wait(backoffMs(attempt), started, signal);
-        at = this.url;
+        at = this.urls[seedIdx]!;
         followed = false;
         continue;
       }

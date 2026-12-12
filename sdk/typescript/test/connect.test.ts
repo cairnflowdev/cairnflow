@@ -242,14 +242,13 @@ test("send meeting 409 paused returns a handle; a workflow run resent after a ne
 
 test(
   "connect({ urls }) fails over to the next node while preserving Idempotency-Key",
-  { skip: "red until relative baseUrl + multi-node Transport fix" },
   async () => {
     const f = fake([
       new TypeError("fetch failed"),
       reply(200, { status: "completed", id: ID, output: '"ok"' }),
       reply(200, { status: "completed", id: ID, output: '"ok2"' }),
     ]);
-    const c = connect({ urls: ["http://node-a:8080", "http://node-b:8080"], fetch: f.fetch } as never);
+    const c = connect({ urls: ["http://node-a:8080", "http://node-b:8080"], fetch: f.fetch });
     assert.equal(await c.service("Orders").submit!({ a: 1 }), "ok");
     assert.equal(await c.service("Orders").submit!({ a: 2 }), "ok2");
     assert.deepEqual(
