@@ -4165,8 +4165,8 @@ async fn sys_state_warns_when_scope_omitted_but_scoped_object_exists() -> Result
     let mut fx = fixture(1, mixed).await?;
     let tenant = TenantId::new("acme").unwrap();
     let scope = cairn_store::Scope::new("sandbox").unwrap();
-    let pk = cairn_store::keys::object_owner(&tenant, Some(&scope), "ResearchChat", "chat-1")
-        .unwrap();
+    let pk =
+        cairn_store::keys::object_owner(&tenant, Some(&scope), "ResearchChat", "chat-1").unwrap();
     let id = make_invocation_id(pk, [7; 16]);
     let e = fx
         .engines
