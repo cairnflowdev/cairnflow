@@ -926,3 +926,51 @@ test("cairnTools durable option runs durable ctx.* orchestration outside ctx.run
   assert.ok(!runNames.includes("tool:failDurable"), `durable tool must not be wrapped in ctx.run: ${runNames}`);
   assert.ok(runNames.includes("summarize"), `inner durable step recorded: ${runNames}`);
 });
+
+test(
+  "cairnMiddleware strips request (BYOK Authorization headers) and response.body from the journal in wrapGenerate and wrapStream",
+  { skip: "red until wrapStream also strips response.body" },
+  async () => {
+    const v = await vercel();
+    const secret = "sk-byok-super-secret-token";
+    const rawBody = "raw-provider-response-body-secret";
+
+    const genHandler: Handler = async (ctx) => {
+      const mw = v.cairnMiddleware(ctx);
+      await mw.wrapGenerate({
+        doGenerate: async () => ({
+          content: [{ type: "text", text: "ok" }],
+          request: { body: "prompt", headers: { authorization: `Bearer ${secret}` } },
+          response: { id: "r1", body: rawBody },
+          usage: USAGE,
+        }),
+        params: {},
+        model: { modelId: "m-1" },
+      });
+      return "done";
+    };
+    const genFrames = decodeFrames(await runTurn(genHandler, cat(start(1), inputEntry(null)), 4));
+    const genText = dec.decode(proposed(genFrames));
+    assert.ok(!genText.includes(secret), "wrapGenerate must not journal request");
+    assert.ok(!genText.includes(rawBody), "wrapGenerate must not journal response.body");
+
+    const streamHandler: Handler = async (ctx) => {
+      const mw = v.cairnMiddleware(ctx);
+      const r = await mw.wrapStream({
+        doStream: async () => ({
+          stream: partsStream(PARTS),
+          request: { body: "prompt", headers: { authorization: `Bearer ${secret}` } },
+          response: { headers: { "x-req": "1" }, body: rawBody },
+        }),
+        params: {},
+        model: { modelId: "m-1" },
+      });
+      await drain(r.stream);
+      return "done";
+    };
+    const streamFrames = decodeFrames(await runTurn(streamHandler, cat(start(1), inputEntry(null)), 4));
+    const streamText = dec.decode(proposed(streamFrames));
+    assert.ok(!streamText.includes(secret), "wrapStream must not journal request");
+    assert.ok(!streamText.includes(rawBody), "wrapStream must not journal response.body");
+  },
+);
