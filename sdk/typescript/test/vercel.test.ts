@@ -842,3 +842,87 @@ test(
     assert.ok(urls.every((u) => u.startsWith("/api/chat-proxy/")), `every request must stay relative: ${urls}`);
   },
 );
+
+test("cairnTools durable option runs durable ctx.* orchestration outside ctx.run, supports approve, and handles TerminalError", async () => {
+  const { cairnTools } = await import("../src/vercel.ts");
+  const { TerminalError } = await import("../src/errors.ts");
+  const { driveRR, frame, Ledger, Runtime, describeJournal } = await import("./parallel-sim.ts");
+
+  // 1. Durable tool orchestrating ctx.all([ctx.call, ctx.call]) + approve gate across RR suspensions.
+  let subRuns = 0;
+  const h: Handler = async (ctx) => {
+    const tools = cairnTools(
+      ctx,
+      {
+        extractSources: {
+          execute: async (input: { urls: string[] }) => {
+            const [a, b] = await ctx.all([
+              ctx.call<string>("Crawler", "fetch", input.urls[0]),
+              ctx.call<string>("Crawler", "fetch", input.urls[1]),
+            ]);
+            const summary = await ctx.run("summarize", () => {
+              subRuns += 1;
+              return `${a}+${b}`;
+            });
+            return { items: [a, b], summary };
+          },
+        },
+        failDurable: {
+          execute: async () => {
+            await ctx.run("step-before-fail", () => "checked");
+            throw new TerminalError("source unreachable", 422);
+          },
+        },
+      },
+      { approve: ["extractSources"], durable: ["extractSources", "failDurable"] },
+    );
+    const extracted = await (tools.extractSources.execute as (i: unknown, o: unknown) => Promise<unknown>)(
+      { urls: ["u1", "u2"] },
+      { toolCallId: "tc-dur-1" },
+    );
+    let errMsg = "";
+    try {
+      await (tools.failDurable.execute as (i: unknown, o: unknown) => Promise<unknown>)({}, { toolCallId: "tc-dur-2" });
+    } catch (e) {
+      assert.ok(e instanceof TerminalError);
+      errMsg = e.message;
+    }
+    return { extracted, errMsg };
+  };
+
+  const ledger = new Ledger();
+  const rt = new Runtime(ledger);
+  rt.onCommand = (f, id) => {
+    if (f.type === MT.GET_PROMISE && id !== null) {
+      rt.queueCompletion(
+        id,
+        frame(
+          MT.GET_PROMISE_COMPLETION,
+          new Writer().uint32(1, id).message(5, new Writer().bytes(1, enc.encode(JSON.stringify({ approved: true })))).finish(),
+        ),
+      );
+    }
+  };
+  const d = await driveRR(h, ledger, () => 0.99, rt);
+  assert.deepEqual(ledger.violations, [], describeJournal(rt.journal));
+  assert.deepEqual(d.output, {
+    extracted: { items: ["c:u1", "c:u2"], summary: "c:u1+c:u2" },
+    errMsg: "source unreachable",
+  });
+  assert.equal(subRuns, 1, "inner ctx.run step runs exactly once across RR replays");
+  // Verify durable tools were NOT wrapped in `tool:extractSources` / `tool:failDurable` ctx.run commands.
+  const runNames = rt.journal
+    .filter((f) => f.type === MT.RUN)
+    .map((f) => {
+      let name = "";
+      eachField(f.payload, (field, wire, r) => {
+        if (field === 12 && wire === 2) name = r.string();
+        else r.skip(wire);
+        return true;
+      });
+      return name;
+    });
+  assert.ok(!runNames.includes("tool:extractSources"), `durable tool must not be wrapped in ctx.run: ${runNames}`);
+  assert.ok(!runNames.includes("tool:failDurable"), `durable tool must not be wrapped in ctx.run: ${runNames}`);
+  assert.ok(runNames.includes("summarize"), `inner durable step recorded: ${runNames}`);
+});
