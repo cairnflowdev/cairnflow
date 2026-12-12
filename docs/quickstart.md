@@ -13,9 +13,9 @@ Cairnflow is a self-contained build with no external dependencies: `cairnflow` (
 **A release archive** — Linux x86_64; the [releases page](https://github.com/cairnflowdev/cairnflow/releases) has Linux arm64 and macOS arm64 too:
 
 ```sh
-A=cairnflow-v0.1.0-beta.0-x86_64-unknown-linux-musl   # the archive, without .tar.gz
+A=cairnflow-v0.1.0-beta.1-x86_64-unknown-linux-musl   # the archive, without .tar.gz
 mkdir -p ~/.local/bin                                  # or any directory on your PATH
-curl -L "https://github.com/cairnflowdev/cairnflow/releases/download/v0.1.0-beta.0/$A.tar.gz" \
+curl -L "https://github.com/cairnflowdev/cairnflow/releases/download/v0.1.0-beta.1/$A.tar.gz" \
   | tar -xz -C ~/.local/bin --strip-components=1 "$A/cairnflow" "$A/cairn" "$A/cairn-ctl" "$A/cairn-query-worker"
 cairnflow --version
 ```
@@ -26,7 +26,7 @@ cairnflow --version
 docker run -d --name cairnflow -p 127.0.0.1:8080:8080 \
   --add-host=host.docker.internal:host-gateway \
   -v cairnflow-data:/var/lib/cairnflow \
-  ghcr.io/cairnflowdev/cairnflow:v0.1.0-beta.0 --no-auth
+  ghcr.io/cairnflowdev/cairnflow:v0.1.0-beta.1 --no-auth
 cairn() { docker exec cairnflow cairn "$@"; }   # the CLI is in the container: every `cairn …` below works as is
 ```
 

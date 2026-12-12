@@ -19,9 +19,8 @@ dependency outside the standard library.
 go get github.com/cairnflowdev/cairnflow/sdk/go
 ```
 
-Releases are tagged `sdk/go/vX.Y.Z` (a Go module in a subdirectory is tagged by its path). The
-first one is a beta, `v0.1.0-beta.0`: while it is the only version, the line above gives it. To ask
-for a beta explicitly, name it — `go get github.com/cairnflowdev/cairnflow/sdk/go@v0.1.0-beta.0` —
+Releases are tagged `sdk/go/vX.Y.Z` (a Go module in a subdirectory is tagged by its path). To ask
+for a beta explicitly, name it — `go get github.com/cairnflowdev/cairnflow/sdk/go@v0.1.0-beta.1` —
 because once a non-beta release exists, a plain `go get` takes that one and not a later beta. To
 work against a checkout (unreleased changes), point your module at it:
 
