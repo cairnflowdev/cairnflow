@@ -2464,3 +2464,292 @@ async fn queue_singleton_skip_independent_cleanup_and_inspection() -> Result<()>
     node.shutdown().await;
     r
 }
+
+/// RFC 0004 §6: Leader crash/restart mid-debounce preserves all pending keys in SlateDB
+/// (`Table::QueueDebounce` + `Table::QueueDebounceDue`) and fires on schedule after recovery
+/// (INV-3: zero pending debounce state in leader RAM).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queue_debounce_survives_leader_crash_and_restart() -> Result<()> {
+    let sdk = FakeSdk::builder()
+        .service("CrashDeb", "run", vec![Step::output("ok")])
+        .spawn()
+        .await?;
+    let bucket = common::bucket();
+    let http = Client::new();
+
+    // Phase 1: Start node 1, enqueue burst into a 900 ms debounce window, then shut down
+    // before the debounce deadline elapses.
+    let node1 = common::start_led(single_cfg(&bucket)).await?;
+    let url1 = node1.url();
+    let r1 = common::within(DEADLINE, "enqueue mid-debounce before crash", async {
+        common::register(&url1, &sdk.url).await?;
+        let (st, q) = call_json(http.put(format!("{url1}/queues/crash-deb")).json(&json!({
+            "target": { "service": "CrashDeb", "handler": "run" },
+            "debounceMs": 900,
+        })))
+        .await?;
+        ensure!(st == StatusCode::OK, "put crash-deb: {st} {q}");
+
+        let (st, _) = call_json(http.post(format!("{url1}/queues/crash-deb/messages")).json(
+            &json!({
+                "messages": [
+                    { "key": "doc-a", "body": { "seq": 1 } },
+                    { "key": "doc-a", "body": { "seq": 2 } },
+                    { "key": "doc-a", "body": { "seq": 3 } },
+                    { "key": "doc-b", "body": { "seq": 10 } },
+                    { "key": "doc-b", "body": { "seq": 20 } }
+                ]
+            }),
+        ))
+        .await?;
+        ensure!(st == StatusCode::OK);
+
+        let (_, qv) = call_json(http.get(format!("{url1}/queues/crash-deb"))).await?;
+        ensure!(
+            qv["pendingDebounceKeys"] == 2 && sdk.starts_count_of("CrashDeb", "run") == 0,
+            "expected 2 pending debounce keys before crash: {qv}"
+        );
+        Ok(())
+    })
+    .await;
+    node1.shutdown().await;
+    r1?;
+
+    // Phase 2: Boot a brand-new node on the same bucket and verify both pending debounce keys
+    // recover cleanly and fire on schedule with their winning payloads and coalesced counts.
+    let node2 = common::start_led(single_cfg(&bucket)).await?;
+    let url2 = node2.url();
+    let r2 = common::within(
+        DEADLINE,
+        "recover and fire debounced keys after restart",
+        async {
+            common::register(&url2, &sdk.url).await?;
+
+            wait_until(
+                "both recovered debounce keys fired",
+                Duration::from_secs(15),
+                || async {
+                    let (_, qv) = call_json(http.get(format!("{url2}/queues/crash-deb"))).await?;
+                    Ok(sdk.starts_count_of("CrashDeb", "run") == 2
+                        && qv["pendingDebounceKeys"] == 0
+                        && qv["backlog"] == 0
+                        && qv["backlogBytes"] == 0)
+                },
+            )
+            .await?;
+
+            let (_, invs) = call_json(http.get(format!("{url2}/invocations"))).await?;
+            let arr = invs.as_array().cloned().unwrap_or_default();
+            ensure!(
+                arr.len() == 2,
+                "expected 2 recovered invocations, got {}",
+                arr.len()
+            );
+            let mut saw_a = false;
+            let mut saw_b = false;
+            for inv in &arr {
+                let iid = inv["id"].as_str().unwrap();
+                let (_, j) =
+                    call_json(http.get(format!("{url2}/invocations/{iid}/journal"))).await?;
+                let text = decode_journal_payload(&j[0]);
+                if text.contains(r#"{"seq":3}"#) && text.contains("cairnflow-queue-coalesced") {
+                    saw_a = true;
+                } else if text.contains(r#"{"seq":20}"#)
+                    && text.contains("cairnflow-queue-coalesced")
+                {
+                    saw_b = true;
+                }
+            }
+            ensure!(
+                saw_a && saw_b,
+                "recovered journals did not contain winning payloads"
+            );
+            Ok(())
+        },
+    )
+    .await;
+    node2.shutdown().await;
+    r2?;
+
+    let ctl = Ctl::new(bucket_stores(&bucket));
+    let rep = ctl.verify(VerifyOptions::default()).await?;
+    ensure!(
+        rep.findings.is_empty(),
+        "cairn-ctl verify found unexpected issues after crash recovery: {:?}",
+        rep.findings
+    );
+    Ok(())
+}
+
+/// RFC 0004 §6: Range split while both pending debounce keys (`0x26`/`0x27`) and an active
+/// singleton slot (`0x28`) exist preserves all state on the owning child range, rebuilds
+/// `Index::QueueDue` cleanly, continues skipping duplicates for the live key, fires the
+/// pending debounce key on schedule, and passes `cairn-ctl verify` with zero findings.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queue_debounce_and_singleton_survive_range_split() -> Result<()> {
+    let sdk = FakeSdk::builder()
+        .service(
+            "SplitCoalesce",
+            "run",
+            vec![Step::Suspend, Step::output("done")],
+        )
+        .spawn()
+        .await?;
+    let bucket = common::bucket();
+    let node = common::start_led(single_cfg(&bucket)).await?;
+    let url = node.url();
+    let http = Client::new();
+
+    let r = common::within(
+        DEADLINE,
+        "range split mid-debounce and active singleton",
+        async {
+            common::register(&url, &sdk.url).await?;
+
+            // Create scoped queue with debounce + singletonMode: "skip".
+            let (st, q) = call_json(
+                http.put(format!("{url}/scope/sp/queues/coalesce-split"))
+                    .json(&json!({
+                        "target": { "service": "SplitCoalesce", "handler": "run" },
+                        "debounceMs": 150,
+                        "singletonMode": "skip",
+                    })),
+            )
+            .await?;
+            ensure!(st == StatusCode::OK, "put coalesce-split: {st} {q}");
+
+            // 1. Trigger k-live and wait until its invocation is running & holding QueueKeyInFlight.
+            let (st, _) = call_json(
+                http.post(format!("{url}/scope/sp/queues/coalesce-split/messages"))
+                    .json(&json!({ "messages": [{ "key": "k-live", "body": { "n": 1 } }] })),
+            )
+            .await?;
+            ensure!(st == StatusCode::OK);
+
+            wait_until(
+                "k-live holds singleton slot",
+                Duration::from_secs(10),
+                || async {
+                    let (_, sg) = call_json(http.get(format!(
+                        "{url}/scope/sp/queues/coalesce-split/singleton/k-live"
+                    )))
+                    .await?;
+                    Ok(sg["activeInvocationId"].is_string())
+                },
+            )
+            .await?;
+            let (_, sg_before) = call_json(http.get(format!(
+                "{url}/scope/sp/queues/coalesce-split/singleton/k-live"
+            )))
+            .await?;
+            let inv_live = sg_before["activeInvocationId"]
+                .as_str()
+                .unwrap()
+                .to_string();
+
+            // 2. Extend debounce window to 1_200 ms, enqueue k-deb (3 coalesced) + duplicate k-live,
+            //    then split range 0 while BOTH Table::QueueDebounce/QueueDebounceDue and
+            //    Table::QueueKeyInFlight are populated!
+            let (st, _) = call_json(
+                http.put(format!("{url}/scope/sp/queues/coalesce-split"))
+                    .json(&json!({
+                        "target": { "service": "SplitCoalesce", "handler": "run" },
+                        "debounceMs": 1_200,
+                        "singletonMode": "skip",
+                    })),
+            )
+            .await?;
+            ensure!(st == StatusCode::OK);
+
+            let (st, _) = call_json(
+                http.post(format!("{url}/scope/sp/queues/coalesce-split/messages"))
+                    .json(&json!({
+                        "messages": [
+                            { "key": "k-deb", "body": { "v": 1 } },
+                            { "key": "k-deb", "body": { "v": 2 } },
+                            { "key": "k-deb", "body": { "v": 3 } },
+                            { "key": "k-live", "body": { "n": 2 } }
+                        ]
+                    })),
+            )
+            .await?;
+            ensure!(st == StatusCode::OK);
+
+            let (st, sp) = call_json(http.post(format!("{url}/ranges/0/split"))).await?;
+            ensure!(st == StatusCode::OK, "split range 0: {st} {sp}");
+
+            // 3. After split: verify singleton slot for k-live is STILL intact on the child range!
+            let (st, sg_after) = call_json(http.get(format!(
+                "{url}/scope/sp/queues/coalesce-split/singleton/k-live"
+            )))
+            .await?;
+            ensure!(
+                st == StatusCode::OK && sg_after["activeInvocationId"] == inv_live,
+                "singleton slot lost across split: {st} {sg_after}"
+            );
+
+            // 4. Wait for both pending debounce entries to mature on the child range:
+            //    - duplicate k-live MUST be skipped (inv_live still running)
+            //    - k-deb MUST fire once (total invocations == 2: k-live + k-deb)
+            wait_until(
+                "k-deb fired and duplicate k-live skipped after split",
+                Duration::from_secs(15),
+                || async {
+                    let (_, qv) = call_json(
+                        http.get(format!("{url}/scope/sp/queues/coalesce-split")),
+                    )
+                    .await?;
+                    let (_, sg_deb) = call_json(http.get(format!(
+                        "{url}/scope/sp/queues/coalesce-split/singleton/k-deb"
+                    )))
+                    .await?;
+                    Ok(qv["pendingDebounceKeys"] == 0
+                        && qv["backlog"] == 0
+                        && sg_deb["activeInvocationId"].is_string())
+                },
+            )
+            .await?;
+
+            let (_, invs) = call_json(http.get(format!("{url}/invocations"))).await?;
+            ensure!(
+                invs.as_array().map(Vec::len) == Some(2),
+                "expected exactly 2 invocations (duplicate k-live must have been skipped), got {invs}"
+            );
+
+            // 5. Release k-live and verify its singleton slot clears cleanly on the child range!
+            let (st, _) = call_json(
+                http.post(format!("{url}/invocations/{inv_live}/signal"))
+                    .json(&json!({ "signal": HOLD_SIGNAL, "value": "go" })),
+            )
+            .await?;
+            ensure!(st.is_success());
+
+            wait_until(
+                "k-live singleton slot cleared on child range",
+                Duration::from_secs(10),
+                || async {
+                    let (_, sg) = call_json(http.get(format!(
+                        "{url}/scope/sp/queues/coalesce-split/singleton/k-live"
+                    )))
+                    .await?;
+                    Ok(sg["activeInvocationId"].is_null())
+                },
+            )
+            .await?;
+            Ok(())
+        },
+    )
+    .await;
+
+    node.shutdown().await;
+    r?;
+
+    let ctl = Ctl::new(bucket_stores(&bucket));
+    let rep = ctl.verify(VerifyOptions::default()).await?;
+    ensure!(
+        rep.findings.is_empty(),
+        "cairn-ctl verify found unexpected issues after split: {:?}",
+        rep.findings
+    );
+    Ok(())
+}
