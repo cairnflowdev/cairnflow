@@ -356,6 +356,18 @@ function sanitizeSseLeader(body: ReadableStream<Uint8Array>): ReadableStream<Uin
   );
 }
 
+function sanitizeJsonLeader(raw: string): string {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) && "leader" in parsed) {
+      return JSON.stringify({ ...(parsed as Record<string, unknown>), leader: null });
+    }
+  } catch {
+    // Not JSON; pass through unchanged.
+  }
+  return raw;
+}
+
 const FORWARDED_REQ_HEADERS = ["idempotency-key", "accept", "last-event-id", "content-type"] as const;
 const FORWARDED_RES_HEADERS = ["content-type", "x-cairn-invocation-id", "retry-after"] as const;
 
@@ -393,12 +405,12 @@ export function createChatProxy(opts: ChatProxyOptions): ChatProxyHandler {
     ...(opts.fetch === undefined ? {} : { fetch: opts.fetch }),
   });
 
-  /** Bounded FIFO map of `invocationId → chatId` seen by this proxy instance. */
-  const tracked = new Map<string, string>();
-  const remember = (id: unknown, chatId: string): void => {
+  /** Bounded FIFO map of `invocationId → { chatId, isActive }` seen by this proxy instance. */
+  const tracked = new Map<string, { readonly chatId: string; readonly isActive: boolean }>();
+  const remember = (id: unknown, chatId: string, isActive = false): void => {
     if (maxTracked === 0 || typeof id !== "string" || id.length === 0) return;
     if (tracked.has(id)) tracked.delete(id);
-    tracked.set(id, chatId);
+    tracked.set(id, { chatId, isActive });
     if (tracked.size > maxTracked) {
       const oldest = tracked.keys().next().value;
       if (oldest !== undefined) tracked.delete(oldest);
@@ -423,13 +435,16 @@ export function createChatProxy(opts: ChatProxyOptions): ChatProxyHandler {
     if (matched === "forbidden") return jsonResponse(403, { error: "route not allowed" });
 
     let ctx: ChatProxyContext = matched.ctx;
+    let trackedEntry: { readonly chatId: string; readonly isActive: boolean } | undefined;
+    let resolvedChatId: string | undefined;
     if (ctx.route === "stream" || ctx.route === "cancel" || ctx.route === "attach") {
-      let chatId = tracked.get(ctx.invocationId);
+      trackedEntry = tracked.get(ctx.invocationId);
+      let chatId = trackedEntry?.chatId;
       if (chatId === undefined && opts.resolveChatId !== undefined) {
         const resolved = await opts.resolveChatId(ctx.invocationId, request);
         if (typeof resolved === "string" && resolved.length > 0) {
           chatId = resolved;
-          remember(ctx.invocationId, chatId);
+          resolvedChatId = resolved;
         }
       }
       if (chatId !== undefined) ctx = { ...ctx, chatId };
@@ -439,6 +454,12 @@ export function createChatProxy(opts: ChatProxyOptions): ChatProxyHandler {
       const decision = await opts.authorize(request, ctx);
       if (decision instanceof Response) return decision;
       if (decision !== true) return jsonResponse(403, { error: "forbidden" });
+    }
+    if (
+      resolvedChatId !== undefined &&
+      (ctx.route === "stream" || ctx.route === "cancel" || ctx.route === "attach")
+    ) {
+      remember(ctx.invocationId, resolvedChatId);
     }
 
     const reqHeaders: Record<string, string> = {};
@@ -452,12 +473,20 @@ export function createChatProxy(opts: ChatProxyOptions): ChatProxyHandler {
     }
 
     const body = method === "GET" ? undefined : await request.text();
-    const { res } = await transport.request(matched.upstreamPath, {
-      method,
-      headers: reqHeaders,
-      ...(body === undefined ? {} : { body }),
-      ...(request.signal ? { signal: request.signal } : {}),
-    });
+    let res: Response;
+    try {
+      res = (
+        await transport.request(matched.upstreamPath, {
+          method,
+          headers: reqHeaders,
+          ...(body === undefined ? {} : { body }),
+          ...(request.signal ? { signal: request.signal } : {}),
+        })
+      ).res;
+    } catch (e) {
+      if (request.signal?.aborted) throw e;
+      return jsonResponse(502, { error: "upstream unavailable" });
+    }
 
     const resHeaders = new Headers();
     for (const h of FORWARDED_RES_HEADERS) {
@@ -475,22 +504,44 @@ export function createChatProxy(opts: ChatProxyOptions): ChatProxyHandler {
       return new Response(streamBody, { status: res.status, headers: resHeaders });
     }
 
-    // Non-SSE response: record any invocation IDs for future `stream`/`cancel`/`attach` authorization.
-    if (ctx.route === "send" || ctx.route === "active" || ctx.route === "messages") {
+    // Non-SSE response: record invocation IDs for future `stream`/`cancel`/`attach` authorization
+    // and sanitize `leader` on `503` JSON bodies when `sanitizeLeader` is enabled.
+    const needsBodyInspect =
+      ctx.route === "send" ||
+      ctx.route === "active" ||
+      ctx.route === "messages" ||
+      (ctx.route === "attach" && trackedEntry?.isActive === true) ||
+      (sanitizeLeader && res.status === 503);
+
+    if (needsBodyInspect) {
       const headerId = res.headers.get("x-cairn-invocation-id");
-      if (headerId !== null) remember(headerId, ctx.chatId);
       const raw = await res.text();
-      try {
-        const parsed = JSON.parse(raw) as { id?: unknown; status?: unknown; output?: unknown };
-        if (typeof parsed.id === "string") remember(parsed.id, ctx.chatId);
-        if (ctx.route === "active" && parsed.status === "completed" && typeof parsed.output === "string") {
-          const activeId: unknown = JSON.parse(parsed.output);
-          if (typeof activeId === "string") remember(activeId, ctx.chatId);
+      if (ctx.route === "send" || ctx.route === "active" || ctx.route === "messages") {
+        const isActiveRoute = ctx.route === "active";
+        if (headerId !== null) remember(headerId, ctx.chatId, isActiveRoute);
+        try {
+          const parsed = JSON.parse(raw) as { id?: unknown; status?: unknown; output?: unknown };
+          if (typeof parsed.id === "string") remember(parsed.id, ctx.chatId, isActiveRoute);
+          if (isActiveRoute && parsed.status === "completed" && typeof parsed.output === "string") {
+            const activeId: unknown = JSON.parse(parsed.output);
+            if (typeof activeId === "string") remember(activeId, ctx.chatId, false);
+          }
+        } catch {
+          // Non-JSON error body; forward as-is.
         }
-      } catch {
-        // Non-JSON error body; forward as-is.
+      } else if (ctx.route === "attach" && trackedEntry?.isActive === true) {
+        try {
+          const parsed = JSON.parse(raw) as { status?: unknown; output?: unknown };
+          if (parsed.status === "completed" && typeof parsed.output === "string") {
+            const activeId: unknown = JSON.parse(parsed.output);
+            if (typeof activeId === "string") remember(activeId, trackedEntry.chatId, false);
+          }
+        } catch {
+          // Non-JSON error body; forward as-is.
+        }
       }
-      return new Response(raw, { status: res.status, headers: resHeaders });
+      const out = sanitizeLeader && res.status === 503 ? sanitizeJsonLeader(raw) : raw;
+      return new Response(out, { status: res.status, headers: resHeaders });
     }
 
     return new Response(res.body, { status: res.status, headers: resHeaders });

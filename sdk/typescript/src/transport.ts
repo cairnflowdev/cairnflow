@@ -181,9 +181,10 @@ export class Transport {
         res = await this.doFetch(`${at}${path}`, { ...init, headers });
       } catch (e) {
         if (signal?.aborted) throw e;
-        if (!this.urls.includes(at)) {
-          // A followed node did not answer: back off and return to the current seed
-          // — it learns the new leader when the old lease expires.
+        if (followed || !this.urls.includes(at)) {
+          // A followed leader (even if also listed in `this.urls`) did not answer:
+          // mark it dead for this call, back off, and return to the current seed —
+          // it learns the new leader when the old lease expires.
           dead.add(at);
           at = this.urls[seedIdx]!;
           followed = false;
@@ -192,7 +193,10 @@ export class Transport {
           continue;
         }
         if (this.urls.length > 1) {
+          dead.add(at);
           deadSeeds.add(at);
+          const cur = this.urls.indexOf(at);
+          if (cur >= 0) seedIdx = cur;
           const alt = nextSeed();
           if (alt !== null && !last) {
             resent = true;
@@ -238,7 +242,15 @@ export class Transport {
         if (last) return { res, node: at, resent };
         await res.body?.cancel();
         await this.wait(backoffMs(attempt), started, signal);
-        if (this.urls.length > 1) seedIdx = (seedIdx + 1) % this.urls.length;
+        if (this.urls.length > 1) {
+          for (let step = 1; step <= this.urls.length; step++) {
+            const idx = (seedIdx + step) % this.urls.length;
+            if (!dead.has(this.urls[idx]!)) {
+              seedIdx = idx;
+              break;
+            }
+          }
+        }
         at = this.urls[seedIdx]!;
         followed = false;
         continue;

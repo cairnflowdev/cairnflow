@@ -283,6 +283,12 @@ test("end-to-end: cairnChatTransport talking through createChatProxy (send, stre
         headers: { "content-type": "application/json" },
       });
     }
+    if (req.url.includes("/invoke/Chat/active?key=chat-1")) {
+      return new Response(JSON.stringify({ status: "completed", id: "a1", output: JSON.stringify(ID) }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
     if (req.method === "POST" && req.url.includes("/promises/Chat/chat-1/approve-tc1/resolve")) {
       const completed = !resolvedOnce;
       resolvedOnce = true;
@@ -345,7 +351,6 @@ test("end-to-end: cairnChatTransport talking through createChatProxy (send, stre
 
 test(
   "createChatProxy sanitizes leader on non-SSE 503 JSON responses and returns 502 on upstream network errors",
-  { skip: "red until proxy 503 JSON leader sanitization and 502 error fix" },
   async () => {
     const up503 = mockUpstream(
       () =>
@@ -388,7 +393,6 @@ test(
 
 test(
   "createChatProxy tracks the active send invocation ID resolved via cold-start active -> 202 -> attach",
-  { skip: "red until proxy cold-start active->attach tracking fix" },
   async () => {
     const ACTIVE_ID = "aa".repeat(24);
     const SEND_ID = "bb".repeat(24);
