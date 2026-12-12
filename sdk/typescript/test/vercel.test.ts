@@ -973,3 +973,52 @@ test(
     assert.ok(!streamText.includes(rawBody), "wrapStream must not journal response.body");
   },
 );
+
+test(
+  "cairnChatTransport evicts finished invocation IDs and cancel(chatId) falls back to active when a cached ID already finished",
+  { skip: "red until stale invocation ID eviction fix" },
+  async () => {
+    const ID1 = "11".repeat(24);
+    const ID2 = "22".repeat(24);
+    const calls: string[] = [];
+    const server = http.createServer((req, res) => {
+      req.resume();
+      const u = req.url ?? "";
+      calls.push(`${req.method} ${u}`);
+      if (req.method === "POST" && u.startsWith("/invoke/Chat/send/send")) {
+        res.writeHead(202, { "content-type": "application/json", "x-cairn-invocation-id": ID1 });
+        res.end(JSON.stringify({ status: "waiting", id: ID1 }));
+      } else if (req.method === "GET" && u.startsWith(`/invocations/${ID1}/streams/ui`)) {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end(`${sse(CHUNKS)}event: end\ndata: {"next":${CHUNKS.length}}\n\n`);
+      } else if (req.method === "POST" && u.startsWith("/invoke/Chat/active")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ status: "completed", id: "act", output: JSON.stringify(ID2) }));
+      } else if (req.method === "POST" && u.startsWith(`/invocations/${ID1}/cancel`)) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ id: ID1, cancelled: false, status: "completed" }));
+      } else if (req.method === "POST" && u.startsWith(`/invocations/${ID2}/cancel`)) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ id: ID2, cancelled: true, status: "running" }));
+      } else res.writeHead(404).end();
+    });
+    const baseUrl = await listen(server);
+    const { cairnChatTransport } = await import("../src/client.ts");
+    const t = cairnChatTransport({ baseUrl, service: "Chat" });
+    // Turn 1 finishes cleanly ⇒ ID1 is evicted from `ids`.
+    await drain(
+      await t.sendMessages({
+        chatId: "c1",
+        messages: [{ id: "u1", role: "user", parts: [] }],
+        abortSignal: undefined,
+        trigger: "submit-message",
+        messageId: undefined,
+      }),
+    );
+    calls.length = 0;
+    // Turn 2 started elsewhere: cancel("c1") must look up `active` and cancel ID2 (not stale ID1).
+    assert.equal(await t.cancel("c1"), true);
+    assert.ok(calls.includes(`POST /invocations/${ID2}/cancel?mode=signal`), `${calls}`);
+    assert.ok(!calls.includes(`POST /invocations/${ID1}/cancel?mode=signal`), `${calls}`);
+  },
+);

@@ -179,3 +179,28 @@ test(
     assert.deepEqual(f.calls, ["http://node-a:8080/x", "http://node-b:8080/x", "http://node-b:8080/y"]);
   },
 );
+
+test(
+  "multi-node urls: dead followed 503 leader that is also in urls falls back to the healthy seed and is not re-followed",
+  { skip: "red until followed-leader-in-urls failover fix" },
+  async () => {
+    const f = fake([
+      json(503, { error: "not leader", leader: "http://node-b:8080" }),
+      new TypeError("ECONNREFUSED node-b"),
+      json(503, { error: "not leader", leader: "http://node-b:8080" }),
+      json(200, { ok: 1 }),
+    ]);
+    const t = new Transport({
+      urls: ["http://node-a:8080", "http://node-b:8080"],
+      retryNetwork: false,
+      fetch: f.fetch,
+    });
+    assert.equal((await t.request("/x")).res.status, 200);
+    assert.deepEqual(f.calls, [
+      "http://node-a:8080/x",
+      "http://node-b:8080/x",
+      "http://node-a:8080/x",
+      "http://node-a:8080/x",
+    ]);
+  },
+);

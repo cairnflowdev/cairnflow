@@ -342,3 +342,89 @@ test("end-to-end: cairnChatTransport talking through createChatProxy (send, stre
   await transport.approve("chat-1", "approve-tc1", { approved: true });
   assert.equal(await transport.cancel("chat-1"), true);
 });
+
+test(
+  "createChatProxy sanitizes leader on non-SSE 503 JSON responses and returns 502 on upstream network errors",
+  { skip: "red until proxy 503 JSON leader sanitization and 502 error fix" },
+  async () => {
+    const up503 = mockUpstream(
+      () =>
+        new Response(JSON.stringify({ error: "not leader", leader: "http://cairn-internal-b:8080" }), {
+          status: 503,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+    const proxy503 = createChatProxy({
+      url: "http://cairn-internal-a:8080",
+      service: "Chat",
+      maxAttempts: 1,
+      fetch: up503.fetch,
+    });
+    for (const req of [
+      new Request("https://app.test/api/cairn/invoke/Chat/send/send?key=c1", { method: "POST", body: "{}" }),
+      new Request(`https://app.test/api/cairn/invocations/${ID}/streams/ui`),
+    ]) {
+      const res = await proxy503(req);
+      assert.equal(res.status, 503);
+      const body = await res.json();
+      assert.equal((body as { leader: unknown }).leader, null, `internal leader leaked: ${JSON.stringify(body)}`);
+    }
+
+    const upDown = mockUpstream(() => new TypeError("connect ECONNREFUSED cairn-internal-a:8080"));
+    const proxyDown = createChatProxy({
+      url: "http://cairn-internal-a:8080",
+      service: "Chat",
+      maxAttempts: 1,
+      fetch: upDown.fetch,
+    });
+    const res502 = await proxyDown(
+      new Request("https://app.test/api/cairn/invoke/Chat/messages?key=c1", { method: "POST", body: "null" }),
+    );
+    assert.equal(res502.status, 502);
+    const errText = await res502.text();
+    assert.ok(!errText.includes("cairn-internal-a"), `upstream host leaked in 502: ${errText}`);
+  },
+);
+
+test(
+  "createChatProxy tracks the active send invocation ID resolved via cold-start active -> 202 -> attach",
+  { skip: "red until proxy cold-start active->attach tracking fix" },
+  async () => {
+    const ACTIVE_ID = "aa".repeat(24);
+    const SEND_ID = "bb".repeat(24);
+    const up = mockUpstream((req) => {
+      if (req.url.includes("/invoke/Chat/active?key=chat-1")) {
+        return new Response(JSON.stringify({ status: "waiting", id: ACTIVE_ID }), {
+          status: 202,
+          headers: { "content-type": "application/json", "x-cairn-invocation-id": ACTIVE_ID },
+        });
+      }
+      if (req.url.includes(`/invocations/${ACTIVE_ID}/attach`)) {
+        return new Response(JSON.stringify({ status: "completed", id: ACTIVE_ID, output: JSON.stringify(SEND_ID) }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (req.url.includes(`/invocations/${SEND_ID}/cancel`)) {
+        return new Response(JSON.stringify({ id: SEND_ID, cancelled: true, status: "running" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const proxy = createChatProxy({
+      url: "http://cairn-1:8080",
+      service: "Chat",
+      authorize: (_req, ctx) => ctx.chatId === "chat-1",
+      fetch: up.fetch,
+    });
+    const browserFetch = ((input: string | URL | Request, init?: RequestInit) =>
+      proxy(new Request(new URL(String(input), "https://app.test"), init))) as typeof fetch;
+
+    const transport = cairnChatTransport({ baseUrl: "/api/cairn", service: "Chat", fetch: browserFetch });
+    // Cold reload: cancel() asks active (202) -> attaches ACTIVE_ID -> gets SEND_ID -> cancels SEND_ID.
+    assert.equal(await transport.cancel("chat-1"), true);
+  },
+);
