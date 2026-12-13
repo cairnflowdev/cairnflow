@@ -228,6 +228,10 @@ struct Sim {
     /// `Core::nack`, and that one waits, then asks again with the same `seq`. Off in the
     /// default swarm (keeps the draw sequence of the old seeds).
     nacks: bool,
+    /// Enables **adopt** (`Core::withdraw` / `Core::give_back` followed by immediate re-request
+    /// for the same invocation) and **admin cancel on waiting tickets** (cancelling a parked
+    /// `/send` or `/resume` waiter without holding `InvGuard`). Off in the default swarm.
+    adopts: bool,
 }
 
 impl Drop for Sim {
@@ -297,6 +301,7 @@ impl Sim {
             wasted: 0,
             suspended: HashSet::default(),
             nacks: false,
+            adopts: false,
         };
         // Becoming leader: attach the node, the range's share, the current rules (like `serve`).
         sim.rules = sim.draw_rules();
@@ -350,6 +355,13 @@ fn run_seed_with_nacks(seed: u64) -> Result<(), String> {
     sim.run().map_err(|e| sim.report(&e))
 }
 
+fn run_seed_with_adopts(seed: u64) -> Result<(), String> {
+    let mut sim = Sim::new(seed);
+    sim.nacks = true;
+    sim.adopts = true;
+    sim.run().map_err(|e| sim.report(&e))
+}
+
 fn env_u64(name: &str) -> Option<u64> {
     std::env::var(name).ok().and_then(|v| v.parse().ok())
 }
@@ -394,6 +406,26 @@ fn swarm_with_nacks_keeps_seq_order() {
     let seeds = env_u64("CAIRN_FLOW_SIM_SEEDS").unwrap_or(DEFAULT_SEEDS);
     let red: Vec<u64> = (1..=seeds)
         .filter(|&s| match run_seed_with_nacks(s) {
+            Ok(()) => false,
+            Err(e) => {
+                eprintln!("{e}");
+                true
+            }
+        })
+        .take(3)
+        .collect();
+    assert!(red.is_empty(), "red seeds (≤ 3 first): {red:?}");
+}
+
+/// **Adopt + admin-cancel on waiting tickets**: exercises adopting both `St::Waiting` and
+/// unbegun `St::Granted` entries (withdrawing/giving back and re-requesting for the same
+/// invocation) as well as admin-cancelling parked waiting tickets (matching `/send` and
+/// `/resume` releasing `InvGuard` into the runner).
+#[test]
+fn swarm_with_adopts_and_waiting_admin_cancel_holds_invariants() {
+    let seeds = env_u64("CAIRN_FLOW_SIM_SEEDS").unwrap_or(DEFAULT_SEEDS);
+    let red: Vec<u64> = (1..=seeds)
+        .filter(|&s| match run_seed_with_adopts(s) {
             Ok(()) => false,
             Err(e) => {
                 eprintln!("{e}");

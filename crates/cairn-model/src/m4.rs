@@ -1554,9 +1554,13 @@ impl Model for M4 {
                     if self.grantable(s, task.inv) {
                         out.push(Action::Grant(t));
                     }
-                    // Throttle (the wait slice ran out because of the budget): only
-                    // the earlier shell — background turns no longer wait in the task (a parked ticket never gives up).
-                    if task.runner && s.throttles > 0 {
+                    // Throttle (the wait slice ran out because of the budget):
+                    // - earlier shell (`permit_wait_in_task`): background turns waited in task;
+                    // - current shell: cooperative cancel (`Action::Signal`, carrying
+                    //   `WakeKind::Signal`) still waits in task under `acquire_turn_background`
+                    //   and can hit `Event::Throttled`.
+                    if (task.runner || task.turn.wake == Some(WakeKind::Signal)) && s.throttles > 0
+                    {
                         out.push(Action::Throttle(t));
                     }
                 }
