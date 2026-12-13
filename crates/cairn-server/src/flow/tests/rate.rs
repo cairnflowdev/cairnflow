@@ -368,7 +368,6 @@ async fn starvation_flag_does_not_outlive_its_permit_waiter() {
 /// should settle anchored at the turn's start time so tokens accrued while the turn was
 /// running are not discarded by `tat.max(t_end)`.
 #[test]
-#[ignore = "red until GCRA settlement anchors at turn start_at"]
 fn long_turn_settlement_credits_tokens_accrued_during_turn() {
     let mut rm = ResourceManager::new(10);
     rm.set_rules(tenant_rate("a", 10, 10));
@@ -411,7 +410,6 @@ fn long_turn_settlement_credits_tokens_accrued_during_turn() {
 /// When S is suspended via `set_refused`, `Demand` must be detached so S's low `vt` stops
 /// pinning `min_vt` and another range can borrow free slots. Unsuspending reattaches demand.
 #[tokio::test]
-#[ignore = "red until Core::set_refused updates Pending::demand"]
 async fn suspending_waiting_tenant_detaches_demand_so_other_range_can_borrow() {
     let budget = crate::engine_pool::TurnBudget::new(3);
     let _l1 = budget.lead();

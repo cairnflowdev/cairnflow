@@ -1796,3 +1796,78 @@ async fn named_signal_while_busy_commits_audit_and_void_payload() -> Result<()> 
     node.node.shutdown().await;
     r
 }
+
+/// **Mid-BIDI suspension still bills SDK work:** when a real h2c `BIDI_STREAM` handler has
+/// opened the stream and executed `Run` work, suspending the tenant stops the stream at the
+/// step boundary (`Step::Refused { called_sdk: true }`). The turn must still record
+/// `turn_finished` and CU instead of skipping metering and refunding the upfront 1 CU.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mid_bidi_suspension_still_bills_sdk_work_cu() -> Result<()> {
+    let (entered_tx, mut entered_rx) = mpsc::unbounded_channel();
+    let bidi_gate = Arc::new(Semaphore::new(0));
+    let sdk = BidiSdk::spawn(entered_tx, Arc::clone(&bidi_gate), 50).await?;
+
+    let bucket = common::bucket();
+    let node = start_authed_node(&bucket, "bidi-bill", Duration::from_millis(150)).await?;
+    let url = node.node.url();
+
+    let r = within(TEST_DEADLINE, "mid-bidi suspension billing", async {
+        let admin = As::admin(&url);
+        let acme = As::tenant(&url, "acme", "admin").await?;
+        let (code, v) = acme.post("/deployments", json!({ "uri": sdk.url })).await?;
+        ensure!(code == StatusCode::OK, "register: {code} {v}");
+
+        let (code, v) = acme
+            .post("/invoke/BidiChat/work/send?key=bill", json!({}))
+            .await?;
+        ensure!(code.is_success(), "send: {code} {v}");
+        let chat_id = v["id"].as_str().unwrap_or_default().to_string();
+
+        // Wait until the h2c BIDI stream is open inside the handler (blocked on gate).
+        let seen = entered_rx
+            .recv()
+            .await
+            .ok_or_else(|| anyhow!("BIDI stream never opened"))?;
+        ensure!(seen == chat_id, "unexpected id {seen}");
+
+        // Suspend tenant while the BIDI stream is live, then release the gate so the SDK
+        // sends `ProposeRunCompletion` and the server stops at the step boundary.
+        let (code, v) = admin
+            .put("/admin/tenants/acme/state", json!({ "state": "suspended" }))
+            .await?;
+        ensure!(code.is_success(), "suspend acme: {code} {v}");
+        bidi_gate.add_permits(4);
+
+        // Wait for the 1s stats collector to flush the shard into `/stats/handlers`.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let (code, stats) = admin.get("/stats/handlers?window=5m").await?;
+            ensure!(code.is_success(), "stats: {code} {stats}");
+            let (turns, cu) = stats["handlers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|r| r["tenant"] == "acme" && r["service"] == "BidiChat")
+                .fold((0u64, 0u64), |(t, c), r| {
+                    (
+                        t + r["turns"].as_u64().unwrap_or(0),
+                        c + r["cu"].as_u64().unwrap_or(0),
+                    )
+                });
+            if turns >= 1 && cu >= 1 {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(anyhow!(
+                    "mid-BIDI suspended turn was not billed within 5s: turns={turns}, cu={cu}, stats={stats}"
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Ok(())
+    })
+    .await;
+
+    node.node.shutdown().await;
+    r
+}

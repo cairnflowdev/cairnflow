@@ -81,6 +81,7 @@ impl Provisional {
             meter: self.meter,
             rated: self.rated,
             cool: self.cool,
+            started_at: now,
             live: true,
             unstarted: None,
         }
@@ -112,6 +113,9 @@ pub struct Permit {
     meter: Arc<TenantMeter>,
     rated: Vec<Counter>,
     pub(super) cool: Option<CoolKey>,
+    /// When the upfront 1 CU was charged — settlement anchors here so tokens accrued during a
+    /// long turn count toward that turn's CU instead of being discarded by `tat.max(now)`.
+    started_at: Instant,
     pub(super) live: bool,
     /// `Some` from the moment the asker receives the permit until [`Self::begin`] — the path
     /// that returns the slot if the permit is dropped before the turn starts.
@@ -416,12 +420,16 @@ impl ResourceManager {
 
     /// Settlement after the turn: the real turn cost `cu`, 1 was charged up front. `cu = 0`
     /// (the turn never reached the SDK) ⇒ refund 1.
-    pub(super) fn settle(&self, permit: &Permit, cu: u64, now: Instant) {
+    ///
+    /// Anchored at `permit.started_at` so tokens accrued while a long turn was running count
+    /// toward that turn's CU rather than being discarded by `tat.max(now)`.
+    pub(super) fn settle(&self, permit: &Permit, cu: u64, _now: Instant) {
         let extra = cu as i64 - 1;
-        permit.meter.charge(extra, 0, now);
+        let at = permit.started_at;
+        permit.meter.charge(extra, 0, at);
         for c in &permit.rated {
             if let Some(b) = self.buckets.borrow().get(c) {
-                b.charge(extra, &self.fair, now);
+                b.charge(extra, &self.fair, at);
             }
         }
     }

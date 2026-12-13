@@ -339,14 +339,15 @@ pub(super) async fn drive_one(
         let turn_ok = matches!(
             driven,
             Ok(Step::Again
-                | Step::Refused
+                | Step::Refused { .. }
                 | Step::Done(InvokeOutcome::Completed(_) | InvokeOutcome::Waiting))
         );
         rt.end(engine, ctx, turn_ok).await;
         let step = driven?;
         // The SDK was not called ⇒ not a handler turn: no time counted, no CU.
-        // The next round runs preflight, and the core suspends the run.
-        if matches!(step, Step::Refused) {
+        // When `called_sdk` is true (mid-BIDI suspension at a step boundary), the SDK ran
+        // real work before stopping, so bill time and CU before looping back to preflight.
+        if matches!(step, Step::Refused { called_sdk: false }) {
             continue;
         }
         let took = started.elapsed();
@@ -364,8 +365,8 @@ pub(super) async fn drive_one(
             // turn so it sees it. On `BIDI_STREAM` this is already done inside
             // `drive_bidi` without opening a new connection — this branch is
             // only the path of
-            Step::Again => continue,
-            Step::Refused => unreachable!("handled by `continue` above"),
+            Step::Again | Step::Refused { called_sdk: true } => continue,
+            Step::Refused { called_sdk: false } => unreachable!("handled by `continue` above"),
         }
     }
     Err(ActorError::Invoke(invoker::InvokeError::Transport(
@@ -637,9 +638,12 @@ pub(super) enum Step {
     Done(InvokeOutcome),
     Again,
     /// The turn's tenant is refused slots right before a call out to the
-    /// endpoint: no call. `drive_one` reruns preflight, and the core suspends
-    /// the run until the suspended tenant's reschedule tick ([`refused_now`]).
-    Refused,
+    /// endpoint (or at a mid-BIDI step boundary). `called_sdk` is `false` when no
+    /// request/stream was sent (no time or CU billed), and `true` when the BIDI
+    /// stream already ran SDK work before stopping at the step boundary.
+    Refused {
+        called_sdk: bool,
+    },
 }
 
 /// Whether the turn's tenant is being refused slots **right now** — asked
@@ -920,7 +924,7 @@ pub(super) async fn drive_rr(
             ));
         };
         let Some(reply) = reply else {
-            return Ok(Step::Refused);
+            return Ok(Step::Refused { called_sdk: false });
         };
         // A miss on a full turn (`at == 0`) does not take this branch: it is an SDK error.
         let Err(invoker::InvokeError::ReplayMiss { held }) = reply else {
@@ -1133,7 +1137,7 @@ pub(super) async fn drive_bidi(
         return Ok(sdk_timed_out(ctx, engine.partition(), &id, "BIDI_STREAM"));
     };
     let Some(session) = session else {
-        return Ok(Step::Refused);
+        return Ok(Step::Refused { called_sdk: false });
     };
     let mut session = session?;
 
@@ -1306,7 +1310,7 @@ pub(super) async fn drive_bidi(
                 return Ok(sdk_timed_out(ctx, engine.partition(), &id, "BIDI_STREAM"));
             };
             let Some(sent) = sent else {
-                return Ok(Step::Refused);
+                return Ok(Step::Refused { called_sdk: true });
             };
             sent?;
             if inv.outcome().is_some() {
@@ -1316,7 +1320,7 @@ pub(super) async fn drive_bidi(
 
         match settle_turn(&inv) {
             Step::Done(o) => return Ok(Step::Done(o)),
-            Step::Refused => unreachable!("settle_turn does not ask for the tenant state"),
+            Step::Refused { .. } => unreachable!("settle_turn does not ask for the tenant state"),
             // Resolvable locally: rebuild the machine, **keep** the stream. The
             // SDK is waiting for a frame at the other end and will rerun the
             // handler itself when the notification arrives — it does not need,
@@ -1358,7 +1362,7 @@ pub(super) async fn drive_bidi(
                     return Ok(sdk_timed_out(ctx, engine.partition(), &id, "BIDI_STREAM"));
                 };
                 let Some(sent) = sent else {
-                    return Ok(Step::Refused);
+                    return Ok(Step::Refused { called_sdk: true });
                 };
                 sent?;
             }
