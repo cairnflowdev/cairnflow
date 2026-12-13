@@ -618,11 +618,10 @@ impl<T> Core<T> {
         }
     }
 
-    /// The rule book just changed — see [`Scheduler::set_rules`].
-    pub(crate) fn set_rules(&mut self, book: RuleBook, now: Instant) -> Actions<T> {
-        if !self.rm.set_rules(book) {
-            return self.take();
-        }
+    /// Re-evaluates every waiting queue after rules or suspended tenants change: detaches
+    /// `demand` for suspended tenants (so they do not pin `min_vt` and block borrowing on
+    /// other ranges), reattaches `demand` for active tenants, clears `blocked_on`, and rearms.
+    fn refresh_waiting_queues(&mut self, now: Instant) {
         let keys: Vec<QueueKey> = self.queues.keys().cloned().collect();
         self.rm.waiters.clear();
         for k in keys {
@@ -645,28 +644,28 @@ impl<T> Core<T> {
         }
         self.dispatch(now);
         self.fed_unless_waiting();
+    }
+
+    /// The rule book just changed — see [`Scheduler::set_rules`].
+    pub(crate) fn set_rules(&mut self, book: RuleBook, now: Instant) -> Actions<T> {
+        if !self.rm.set_rules(book) {
+            return self.take();
+        }
+        self.refresh_waiting_queues(now);
         self.take()
     }
 
     /// The suspended tenant set just changed — see [`Scheduler::set_refused`]. Like
-    /// [`Self::set_rules`]: put **every** waiting queue back into the eligibility loop and
-    /// let `poll_acquire` filter — on suspension, those waiting elsewhere (VO lock, turn
-    /// cap) move to waiting on `Tenant`; on unsuspension, the `Tenant` waiters are asked
-    /// again. The set changes a few times a day.
+    /// [`Self::set_rules`]: put **every** waiting queue back into the eligibility loop,
+    /// detach/reattach `demand` per tenant refusal state, and let `poll_acquire` filter —
+    /// on suspension, those waiting elsewhere (VO lock, turn cap) move to waiting on
+    /// `Tenant`; on unsuspension, the `Tenant` waiters are asked again. The set changes a
+    /// few times a day.
     pub(crate) fn set_refused(&mut self, refused: HashSet<TenantId>, now: Instant) -> Actions<T> {
         if !self.rm.set_refused(refused) {
             return self.take();
         }
-        let keys: Vec<QueueKey> = self.queues.keys().cloned().collect();
-        self.rm.waiters.clear();
-        for k in keys {
-            if let Some(q) = self.queues.get_mut(&k) {
-                q.blocked_on = None;
-            }
-            self.rearm(&k);
-        }
-        self.dispatch(now);
-        self.fed_unless_waiting();
+        self.refresh_waiting_queues(now);
         self.take()
     }
 

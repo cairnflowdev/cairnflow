@@ -128,8 +128,9 @@ impl Gcra {
         }
     }
 
-    /// Take `cu` CU (negative = refund). A refund does not push the balance above `burst`.
-    fn charge(&self, cu: i64, now: u64) {
+    /// Take `cu` CU (negative = refund) anchored at `at`. A refund does not push the balance
+    /// above `burst`.
+    fn charge(&self, cu: i64, at: u64) {
         let i = self.interval_ns.load(Ordering::Acquire);
         if i == 0 || cu == 0 {
             return;
@@ -138,9 +139,10 @@ impl Gcra {
             .tat
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |tat| {
                 Some(if cu > 0 {
-                    tat.max(now).saturating_add(cu as u64 * i)
-                } else if tat > now {
-                    tat.saturating_sub(cu.unsigned_abs() * i).max(now)
+                    tat.max(at).saturating_add((cu as u64).saturating_mul(i))
+                } else if tat > at {
+                    tat.saturating_sub(cu.unsigned_abs().saturating_mul(i))
+                        .max(at)
                 } else {
                     tat
                 })

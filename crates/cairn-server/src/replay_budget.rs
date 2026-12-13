@@ -58,6 +58,10 @@ pub static NODE: ReplayBudget = ReplayBudget::new(DEFAULT_REPLAY_RAM_BUDGET);
 pub struct ReplayBudget {
     cap: AtomicU64,
     used: AtomicU64,
+    /// Bytes held by non-small turns: checked against `cap` (with the `0 => always admit`
+    /// rule) so continuous small turns that bypass `cap` cannot starve a large/oversized
+    /// journal while no other large turn holds budget.
+    large_used: AtomicU64,
     /// Turns rescheduled because the budget ran out (metric).
     throttled: AtomicU64,
     /// Bytes held per tenant slot ([`slot_of`]), small turns excluded.
@@ -98,6 +102,7 @@ impl ReplayBudget {
         Self {
             cap: AtomicU64::new(cap),
             used: AtomicU64::new(0),
+            large_used: AtomicU64::new(0),
             throttled: AtomicU64::new(0),
             tenants: [const { AtomicU64::new(0) }; TENANT_SLOTS],
         }
@@ -132,6 +137,7 @@ impl ReplayBudget {
             return Some(ReplayHold {
                 budget: self,
                 bytes,
+                large: false,
                 slot: None,
             });
         }
@@ -140,24 +146,28 @@ impl ReplayBudget {
             self.throttled.fetch_add(1, Ordering::Relaxed);
             return None;
         }
-        if !add_within(&self.used, bytes, cap) {
+        if !add_within(&self.large_used, bytes, cap) {
             self.tenants[slot].fetch_sub(bytes, Ordering::AcqRel);
             self.throttled.fetch_add(1, Ordering::Relaxed);
             return None;
         }
+        self.used.fetch_add(bytes, Ordering::AcqRel);
         Some(ReplayHold {
             budget: self,
             bytes,
+            large: true,
             slot: Some(slot),
         })
     }
 
     /// Hold `bytes` without a tenant (node limit only). `None` = not enough room.
     pub fn try_hold(&self, bytes: u64) -> Option<ReplayHold<'_>> {
-        if add_within(&self.used, bytes, self.cap()) {
+        if add_within(&self.large_used, bytes, self.cap()) {
+            self.used.fetch_add(bytes, Ordering::AcqRel);
             Some(ReplayHold {
                 budget: self,
                 bytes,
+                large: true,
                 slot: None,
             })
         } else {
@@ -172,6 +182,8 @@ impl ReplayBudget {
 pub struct ReplayHold<'a> {
     budget: &'a ReplayBudget,
     bytes: u64,
+    /// Whether this hold was counted in `large_used`.
+    large: bool,
     /// The tenant slot added to (not a small turn).
     slot: Option<usize>,
 }
@@ -179,6 +191,11 @@ pub struct ReplayHold<'a> {
 impl Drop for ReplayHold<'_> {
     fn drop(&mut self) {
         self.budget.used.fetch_sub(self.bytes, Ordering::AcqRel);
+        if self.large {
+            self.budget
+                .large_used
+                .fetch_sub(self.bytes, Ordering::AcqRel);
+        }
         if let Some(slot) = self.slot {
             self.budget.tenants[slot].fetch_sub(self.bytes, Ordering::AcqRel);
         }
@@ -272,7 +289,6 @@ mod tests {
     /// starves a large or oversized journal (`bytes > cap`) from running when no other large
     /// turn holds budget.
     #[test]
-    #[ignore = "red until ReplayBudget tracks large_used separately from small-turn bypass"]
     fn small_turns_do_not_starve_oversized_journal() {
         let b = ReplayBudget::new(8 * MIB);
         let _small = b
