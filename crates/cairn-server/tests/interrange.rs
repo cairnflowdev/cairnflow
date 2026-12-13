@@ -1450,3 +1450,116 @@ async fn oversized_cross_range_call_does_not_block_the_queue() -> Result<()> {
     node.shutdown().await;
     result
 }
+
+/// **Catalog-parked `StartCall` preserves per-callee ordering:** a cross-range `Cancel` arriving while the callee's
+/// `StartCall` is parked waiting for the deployment registry (`!knows_service`) must not
+/// overtake `StartCall`, see `status == None`, and delete the `Cancel` row.
+///
+/// Order:
+/// 1. Start a lone 1-range node; `Missing/work` is NOT registered yet.
+/// 2. Deliver `InterPartition::StartCall` for `callee` (`Missing/work`) to `/internal/inbound`
+///    and let the drainer park it as `Park::Catalog`.
+/// 3. Deliver `InterPartition::Cancel` for `callee` to `/internal/inbound` while `Missing` is
+///    still unregistered.
+/// 4. Register `Missing/work` and nudge the drainer (`/admin/tick`).
+///
+/// Before the fix: `Park::Catalog` does not hold `callee` in `busy`, so `Cancel(callee)`
+/// runs before `StartCall`, sees `status == None`, drops the inbound row, and once
+/// `Missing/work` is registered `callee` runs to `completed`.
+/// Must see: `callee` transitions to `failed` (cancelled), never `completed`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "red until catalog-parked StartCall holds callee in busy"]
+async fn cancel_does_not_overtake_catalog_parked_start_call() -> Result<()> {
+    let _serial = SERIAL.lock().await;
+    let node = common::start_single_process(1).await?;
+
+    let missing_sdk = FakeSdk::builder()
+        .object("Missing", "work", vec![Step::output("should-not-complete")])
+        .spawn()
+        .await?;
+
+    let url = node.url();
+    let result = common::within(
+        TEST_DEADLINE,
+        "catalog-parked start_call vs cancel",
+        async {
+            let callee = [0x42u8; cairn_store::ID_LEN];
+            let parent = [0x11u8; cairn_store::ID_LEN];
+            let callee_hex = cairn_store::id_hex(&callee);
+
+            // 1. Send StartCall for unregistered service `Missing/work` directly to inbound.
+            let start = cairn_engine::InterPartition::StartCall(cairn_engine::StartCall {
+                callee,
+                service: "Missing".into(),
+                handler: "work".into(),
+                object_key: "k1".into(),
+                parameter: bytes::Bytes::from_static(b"{}"),
+                reply_to: None,
+                idempotency_key: None,
+                scope: None,
+                limit_key: None,
+                tenant: None,
+                sender: (parent, 1),
+                schedule: None,
+                queue: None,
+                lineage: Box::default(),
+            });
+            let r =
+                common::post_internal(&node, "/internal/inbound", start.encode().to_vec()).await?;
+            ensure!(r.status().is_success(), "inbound StartCall: {}", r.status());
+            // Let the drainer process the inbound pass and park StartCall as Park::Catalog.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+
+            // 2. Send Cancel for the same callee while `Missing` is still unregistered.
+            let cancel = cairn_engine::InterPartition::Cancel(cairn_engine::DeliverCancel {
+                target: callee,
+                parent,
+                id_completion: 1,
+            });
+            let r =
+                common::post_internal(&node, "/internal/inbound", cancel.encode().to_vec()).await?;
+            ensure!(r.status().is_success(), "inbound Cancel: {}", r.status());
+            // Let the drainer process the inbound pass (old code overtakes StartCall and drops Cancel).
+            tokio::time::sleep(Duration::from_millis(300)).await;
+
+            // 3. Register Missing/work and trigger a drainer pass so observe_catalog bumps catalog_gen.
+            common::register(&url, &missing_sdk.url).await?;
+            let r = reqwest::Client::new()
+                .post(format!("{url}/admin/tick"))
+                .send()
+                .await?;
+            ensure!(r.status().is_success(), "tick: {}", r.status());
+
+            // 4. Wait until `callee` reaches a terminal status.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            let child_status = loop {
+                let resp = reqwest::get(format!("{url}/invocations/{callee_hex}")).await?;
+                if resp.status().is_success() {
+                    let v: serde_json::Value = resp.json().await?;
+                    if let Some(st) = v["status"].as_str() {
+                        if matches!(st, "completed" | "failed" | "cancelled") {
+                            break st.to_string();
+                        }
+                    }
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(anyhow!(
+                        "Missing/work invocation {callee_hex} never reached a terminal status"
+                    ));
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            };
+
+            ensure!(
+                child_status == "failed",
+                "expected cancelled child to end failed, got {child_status:?} \
+             (missing_sdk starts = {})",
+                missing_sdk.starts_len()
+            );
+            Ok(())
+        },
+    )
+    .await;
+    node.shutdown().await;
+    result
+}

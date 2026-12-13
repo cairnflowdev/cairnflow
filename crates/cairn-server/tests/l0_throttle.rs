@@ -452,3 +452,89 @@ async fn l0_throttle_sheds_new_work_but_not_in_flight() -> Result<()> {
     gate.open();
     Ok(())
 }
+
+/// **Background L0 throttling does not latch `sticky_dispatch`:** a background path outside
+/// `drain_loop` (schedule firing / manual trigger) that hits L0 throttling must not latch
+/// `sticky_dispatch` so that subsequent triggers remain permanently throttled after L0
+/// drops back to 0 without an intervening `drain_loop` pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "red until background L0 throttling stops latching sticky_dispatch"]
+async fn background_throttle_does_not_latch_sticky_dispatch() -> Result<()> {
+    let (node, store) = faulty_node(1, |cfg| {
+        cfg.limits.l0_throttle.cooldown = Duration::ZERO;
+        // Keep the background throttle tick from kicking `drain_loop` (which would mask
+        // the leaked `sticky_dispatch` by calling `begin_pass()`).
+        cfg.limits.l0_throttle.defer_retry = Duration::from_secs(60);
+    })
+    .await?;
+    let sdk = FakeSdk::builder()
+        .object(OBJ, "plain", vec![Step::output("ok")])
+        .service("Report", "build", vec![Step::output("ok")])
+        .spawn()
+        .await?;
+    let url = node.url();
+    common::register(&url, &sdk.url).await?;
+
+    let client = reqwest::Client::new();
+    let put = client
+        .put(format!("{url}/schedules/nightly"))
+        .json(&serde_json::json!({
+            "everyMs": 60_000,
+            "target": { "service": "Report", "handler": "build" }
+        }))
+        .send()
+        .await?;
+    ensure!(put.status().is_success(), "PUT schedule: {}", put.status());
+
+    // Stall compaction and build L0 to 7 (reject_ratio = 0.9).
+    let gate = stall_compaction(&store);
+    build_l0(&node, 7).await?;
+
+    // Trigger schedule until L0 sheds it once (on old code this latches `sticky_dispatch`).
+    let mut shed_once = false;
+    for i in 0..50 {
+        let r = client
+            .post(format!("{url}/schedules/nightly/trigger"))
+            .header("idempotency-key", format!("shed-{i}"))
+            .send()
+            .await?;
+        if r.status() == 429 {
+            shed_once = true;
+            break;
+        }
+    }
+    ensure!(
+        shed_once,
+        "expected at least one 429 schedule trigger under L0=7"
+    );
+
+    // Reopen compaction and wait for L0 to drop below soft (5) so L0 is completely healthy.
+    gate.open();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if l0_views(&node, 0).await? < 5 {
+            break;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "L0 did not compact below soft after opening gate (still {})",
+            l0_views(&node, 0).await?
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // With L0 healthy (reject_ratio == 0), triggering the schedule must succeed immediately
+    // even though no `drain_loop` pass ran in between.
+    let r = client
+        .post(format!("{url}/schedules/nightly/trigger"))
+        .header("idempotency-key", "after-recovery")
+        .send()
+        .await?;
+    let code = r.status();
+    let body = r.text().await?;
+    ensure!(
+        code.is_success(),
+        "schedule trigger stayed throttled after L0 recovered (leaked sticky_dispatch): {code} {body}"
+    );
+    Ok(())
+}
