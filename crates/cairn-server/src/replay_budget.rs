@@ -267,4 +267,26 @@ mod tests {
         let _s = tight.try_hold_for("b", 128 * 1024).expect("≤ cap/64");
         assert!(tight.try_hold_for("b", 256 * 1024).is_none(), "> cap/64");
     }
+
+    /// Continuous small turns (which bypass the cap) must not keep `used > 0` in a way that
+    /// starves a large or oversized journal (`bytes > cap`) from running when no other large
+    /// turn holds budget.
+    #[test]
+    #[ignore = "red until ReplayBudget tracks large_used separately from small-turn bypass"]
+    fn small_turns_do_not_starve_oversized_journal() {
+        let b = ReplayBudget::new(8 * MIB);
+        let _small = b
+            .try_hold_for("a", 128 * 1024)
+            .expect("small turn <= cap/64");
+        let big = b
+            .try_hold_for("b", 16 * MIB)
+            .expect("oversized journal starved by concurrent small turn");
+        assert!(
+            b.try_hold_for("c", 16 * MIB).is_none(),
+            "a second concurrent oversized turn must still be refused"
+        );
+        drop(big);
+        drop(_small);
+        assert_eq!(b.used(), 0);
+    }
 }

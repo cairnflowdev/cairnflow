@@ -1266,3 +1266,88 @@ async fn node_does_not_start_before_reading_tenants() -> Result<()> {
     }
     Ok(())
 }
+
+/// **Mid-BIDI suspension still bills SDK work:** when a `BIDI_STREAM` handler has already
+/// opened the stream and executed a step (`Step::Run`), suspending the tenant stops the
+/// stream at the step boundary (`Step::Refused`) — the turn must still record `turn_finished`
+/// and CU instead of skipping metering and refunding the upfront 1 CU.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "red until mid-BIDI Step::Refused records turn_finished and CU"]
+async fn mid_bidi_suspension_still_bills_sdk_work_cu() -> Result<()> {
+    let _serial = SERIAL.lock().await;
+    let sdk = FakeSdk::builder()
+        .gated_service(
+            "Work",
+            "steps",
+            vec![
+                Step::Run("s1".into()),
+                Step::Run("s2".into()),
+                Step::output("ok"),
+            ],
+        )
+        .spawn()
+        .await?;
+    let bucket = common::bucket();
+    let node = authed(&bucket, "n1").await?;
+    let url = node.node.url();
+    within(TEST_DEADLINE, "mid-bidi suspension billing", async {
+        let admin = As::admin(&url);
+        let acme = As::tenant(&url, "acme", "admin").await?;
+        acme.register(&sdk.url).await?;
+
+        let (code, v) = acme.post("/invoke/Work/steps/send", json!("go")).await?;
+        ensure!(code.is_success(), "send: {code} {v}");
+        let id = v["id"].as_str().unwrap_or_default().to_string();
+
+        // Wait until the BIDI stream is open inside the handler (blocked on gate).
+        let t0 = std::time::Instant::now();
+        while sdk.starts_len() == 0 {
+            ensure!(t0.elapsed() < Duration::from_secs(10), "SDK never started");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Suspend tenant while the BIDI stream is live, then release the gate so the SDK
+        // emits `Run("s1")` and the server stops at the step boundary (`Step::Refused`).
+        set_state(&admin, "acme", "suspended").await?;
+        sdk.gate().release(1);
+
+        // Wait until journal entry 1 (`Run("s1")`) is persisted and the turn ends.
+        let t1 = std::time::Instant::now();
+        loop {
+            let (_, j) = acme.get(&format!("/invocations/{id}/journal")).await?;
+            let len = j.as_array().map(Vec::len).unwrap_or(0);
+            if len >= 2 {
+                break;
+            }
+            ensure!(
+                t1.elapsed() < Duration::from_secs(10),
+                "Run entry never persisted: {j}"
+            );
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let (code, stats) = admin.get("/stats/handlers?window=5m").await?;
+        ensure!(code.is_success(), "stats: {code} {stats}");
+        let acme_turns: u64 = stats["handlers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|r| r["tenant"] == "acme" && r["service"] == "Work")
+            .map(|r| r["turns"].as_u64().unwrap_or(0))
+            .sum();
+        let acme_cu: u64 = stats["handlers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|r| r["tenant"] == "acme" && r["service"] == "Work")
+            .map(|r| r["cu"].as_u64().unwrap_or(0))
+            .sum();
+        ensure!(
+            acme_turns >= 1 && acme_cu >= 1,
+            "mid-BIDI suspended turn was not billed: turns={acme_turns}, cu={acme_cu}, stats={stats}"
+        );
+        Ok(())
+    })
+    .await
+}

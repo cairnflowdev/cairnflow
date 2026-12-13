@@ -362,3 +362,106 @@ async fn starvation_flag_does_not_outlive_its_permit_waiter() {
     drop(s_wait);
     assert!(x.usage_is_empty() && y.usage_is_empty());
 }
+
+/// **Long turn settlement credits tokens accrued during the turn:**
+/// On a 10 CU/s, burst 10 bucket, a 35-second turn consuming 350 CU (exact sustainable rate)
+/// should settle anchored at the turn's start time so tokens accrued while the turn was
+/// running are not discarded by `tat.max(t_end)`.
+#[test]
+#[ignore = "red until GCRA settlement anchors at turn start_at"]
+fn long_turn_settlement_credits_tokens_accrued_during_turn() {
+    let mut rm = ResourceManager::new(10);
+    rm.set_rules(tenant_rate("a", 10, 10));
+    let t0 = Instant::now();
+    let AcquireOutcome::Acquired(prov) = rm.poll_acquire(&of_tenant("a", "x"), &id(1), None, t0)
+    else {
+        panic!("blocked with a full bucket");
+    };
+    let mut p = prov.secure(&mut rm, t0);
+    let t_end = t0 + Duration::from_secs(35);
+    rm.settle(&p, 350, t_end);
+    rm.release_all(&mut p);
+
+    // At t = 35s, 350 CU spent over 35s at 10 CU/s leaves zero debt — the next turn must
+    // be admitted immediately (not blocked for ~34s).
+    let wait = rm.rate_wait(&RateKey::Tenant(TenantId::new("a").unwrap()), t_end);
+    assert_eq!(
+        wait,
+        Duration::ZERO,
+        "long turn double-penalized: next turn blocked for {wait:?} after exact-rate 35s turn"
+    );
+    assert!(matches!(
+        rm.poll_acquire(&of_tenant("a", "y"), &id(2), None, t_end),
+        AcquireOutcome::Acquired(_)
+    ));
+
+    // Overflow safety: huge CU settlement must saturate instead of panicking in debug mode.
+    let AcquireOutcome::Acquired(prov2) =
+        rm.poll_acquire(&of_tenant("a", "z"), &id(3), None, t_end)
+    else {
+        panic!("expected acquired");
+    };
+    let mut p2 = prov2.secure(&mut rm, t_end);
+    rm.settle(&p2, i64::MAX as u64, t_end);
+    rm.release_all(&mut p2);
+}
+
+/// **Suspending an already-waiting tenant detaches its `demand`:**
+/// Range Y has a ticket for tenant S waiting on `Turns` (holding `Demand` on S's meter).
+/// When S is suspended via `set_refused`, `Demand` must be detached so S's low `vt` stops
+/// pinning `min_vt` and another range can borrow free slots. Unsuspending reattaches demand.
+#[tokio::test]
+#[ignore = "red until Core::set_refused updates Pending::demand"]
+async fn suspending_waiting_tenant_detaches_demand_so_other_range_can_borrow() {
+    let budget = crate::engine_pool::TurnBudget::new(3);
+    let _l1 = budget.lead();
+    let _l2 = budget.lead();
+    let x = Scheduler::new(budget.share());
+    x.attach_node_budget(&budget);
+    let y = Scheduler::new(budget.share());
+    y.attach_node_budget(&budget);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+
+    // Push A's vt far ahead of S (S stays at vt = 0).
+    let warm = x.acquire(&of_tenant("a", "warm"), id(1), 1).await;
+    x.settle(&warm, 1_000);
+    x.release_all(warm);
+
+    // Fill all 3 node slots with A so S blocks on `Turns` (attaching S's `Demand`).
+    let mut held = Vec::new();
+    for n in 2..=4u8 {
+        held.push(
+            x.acquire(&of_tenant("a", &format!("x{n}")), id(n), u64::from(n))
+                .await,
+        );
+    }
+    let sq = of_tenant("s", "s0");
+    let mut s_wait = Box::pin(y.acquire(&sq, id(9), 9));
+    assert!(s_wait.as_mut().poll(&mut cx).is_pending(), "node full");
+    assert_eq!(y.blocked_on(&sq), Some(ResourceKind::Turns));
+
+    // Suspend S while its ticket is already waiting.
+    let s_tenant = TenantId::new("s").unwrap();
+    y.set_refused([s_tenant.clone()].into_iter().collect());
+    assert_eq!(y.blocked_on(&sq), Some(ResourceKind::Tenant(s_tenant)));
+
+    // Release two of A's slots (so X holds 1 = guaranteed share, and 2 slots are free to
+    // borrow) and recompute node-wide `min_vt`.
+    for _ in 0..2 {
+        x.release_all(held.pop().unwrap());
+    }
+    budget.tenants().sweep(Instant::now(), false);
+
+    // X (tenant A, high vt) must be able to borrow a free slot because suspended S has no
+    // active demand pinning `min_vt`.
+    let aq = of_tenant("a", "borrow");
+    let pa = tokio::time::timeout(Duration::from_millis(100), x.acquire(&aq, id(10), 10))
+        .await
+        .expect("A blocked from borrowing because suspended S's demand still pinned min_vt");
+    x.release_all(pa);
+    for p in held {
+        x.release_all(p);
+    }
+    drop(s_wait);
+    assert!(x.usage_is_empty() && y.usage_is_empty());
+}
