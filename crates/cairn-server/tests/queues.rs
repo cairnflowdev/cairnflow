@@ -3336,3 +3336,66 @@ async fn queue_singleton_cancel_vo_exclusive_and_debounced_composition() -> Resu
     );
     Ok(())
 }
+
+/// **Queue feeder exponential backoff:** a queue repeatedly hitting `HoldInRam` (e.g.
+/// target service not deployed yet) must back off exponentially (`1s -> 2s -> 4s`) instead
+/// of resetting to `1s` on every retry because `deferred.retain` deleted expired entries
+/// before reading `prev`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "red until queue_feeder_loop retains backoff history across retries"]
+async fn held_queue_exponentially_backs_off_instead_of_resetting() -> Result<()> {
+    let bucket = Arc::new(InMemory::new());
+    let sdk = FakeSdk::builder()
+        .service("NotDeployed", "handle", vec![Step::output("ok")])
+        .spawn()
+        .await?;
+    let without_handler = FakeSdk::builder()
+        .service("NotDeployed", "other", vec![Step::output("ok")])
+        .spawn()
+        .await?;
+    let node = common::start_led(single_cfg(&bucket)).await?;
+    let url = node.url();
+    let http = Client::new();
+
+    let r = common::within(DEADLINE, "queue exponential backoff", async {
+        // Register the service to create the queue, then replace its deployment with one
+        // lacking `handle` so every fire attempt hits `QueueFireOutcome::HoldInRam`.
+        common::register(&url, &sdk.url).await?;
+        let (st, v) = call_json(http.put(format!("{url}/queues/missing-svc")).json(&json!({
+            "target": { "service": "NotDeployed", "handler": "handle" }
+        })))
+        .await?;
+        ensure!(st.is_success(), "PUT queue: {st} {v}");
+        common::register(&url, &without_handler.url).await?;
+
+        let before = common::metric(&url, "cairnflow_queue_fires_total{outcome=\"held\"}")
+            .await
+            .unwrap_or(0);
+
+        // Enqueue one item so the feeder immediately attempts to fire and gets `HoldInRam`.
+        let (st, v) = call_json(
+            http.post(format!("{url}/queues/missing-svc/messages"))
+                .json(&json!({ "messages": [{ "body": { "n": 1 } }] })),
+        )
+        .await?;
+        ensure!(st.is_success(), "enqueue: {st} {v}");
+
+        // Over 4.5s:
+        // - Exponential backoff (1s -> 2s -> 4s): attempts at t=0s, 1s, 3s (next at 7s) => 3 held.
+        // - Broken 1s reset: attempts at t=0s, 1s, 2s, 3s, 4s => 5 held.
+        tokio::time::sleep(Duration::from_millis(4_500)).await;
+        let after = common::metric(&url, "cairnflow_queue_fires_total{outcome=\"held\"}")
+            .await
+            .unwrap_or(0);
+        let held = after.saturating_sub(before);
+        ensure!(
+            (2..=3).contains(&held),
+            "expected 2..=3 held attempts in 4.5s with exponential backoff (1s, 2s, 4s), got {held}"
+        );
+        Ok(())
+    })
+    .await;
+
+    node.shutdown().await;
+    r
+}

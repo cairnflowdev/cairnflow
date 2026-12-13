@@ -967,3 +967,214 @@ async fn schedule_list_spends_the_read_budget() -> Result<()> {
     node.shutdown().await;
     r
 }
+
+/// **Same-range schedules wait for deployment:** a same-range schedule targeting a service
+/// not yet in the deployment registry must stay held (`Outcome::Held`) without advancing
+/// `next_at` or creating a `deployment: None` run that permanently fails 404. Once the
+/// deployment registers, the next tick fires that exact mark to completion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "red until Source::Schedule checks deployment/handler"]
+async fn unregistered_schedule_holds_until_deployment_arrives() -> Result<()> {
+    let sdk = FakeSdk::builder()
+        .service("Report", "build", vec![Step::output("ok")])
+        .spawn()
+        .await?;
+    let without_handler = FakeSdk::builder()
+        .service("Report", "other", vec![Step::output("other")])
+        .spawn()
+        .await?;
+    let sdk_redeploy = FakeSdk::builder()
+        .service("Report", "build", vec![Step::output("ok")])
+        .spawn()
+        .await?;
+    let node = common::start_led(common::solo_config(1)).await?;
+    let url = node.url();
+    let r = common::within(
+        Duration::from_secs(60),
+        "unregistered schedule holds",
+        async {
+            // Register, create the schedule, then replace the deployment with one lacking the
+            // target handler so the handler is absent when the schedule becomes due.
+            common::register(&url, &sdk.url).await?;
+            let ScheduleAnswer::Put { view: v, .. } = op(
+                &node,
+                ScheduleOp::Put(Box::new(put("early", "Report", "build", ""))),
+            )
+            .await?
+            else {
+                bail!("PUT schedule");
+            };
+            common::register(&url, &without_handler.url).await?;
+            let at = v.row.next_at;
+            tick(&url, at).await?;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+
+            let after_hold = view(&node, v.id).await?;
+            ensure!(
+                after_hold.row.next_at == at && after_hold.row.fired == 0,
+                "unregistered schedule advanced next_at or fired: {after_hold:?}"
+            );
+            let run = id_hex(&cairn_store::schedule_run_id(&v.id, at));
+            let st = reqwest::get(format!("{url}/invocations/{run}"))
+                .await?
+                .status();
+            ensure!(
+                st == 404,
+                "unregistered schedule must not create a run before deployment: {st}"
+            );
+
+            // Now re-deploy Report/build and tick at the same mark: the held mark fires cleanly.
+            common::register(&url, &sdk_redeploy.url).await?;
+            tick(&url, at).await?;
+            common::wait_status(&url, &run, "completed").await?;
+            let after_fire = view(&node, v.id).await?;
+            ensure!(
+                after_fire.row.fired == 1 && after_fire.row.next_at == at + MINUTE,
+                "schedule should fire once after registration: {after_fire:?}"
+            );
+            Ok(())
+        },
+    )
+    .await;
+    node.shutdown().await;
+    r
+}
+
+/// **Schedule due scan advances past held heads:** 32 held schedules at the head of
+/// `Index::ScheduleDue` must not starve a 33rd healthy due schedule behind them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "red until fire_due paginates past held schedules with a cursor"]
+async fn held_schedules_at_head_do_not_starve_later_due_schedules() -> Result<()> {
+    let sdk = FakeSdk::builder()
+        .service("Report", "build", vec![Step::output("ok")])
+        .spawn()
+        .await?;
+    let missing_sdk = FakeSdk::builder()
+        .service("Missing", "noop", vec![Step::output("ok")])
+        .spawn()
+        .await?;
+    let missing_without_noop = FakeSdk::builder()
+        .service("Missing", "other", vec![Step::output("ok")])
+        .spawn()
+        .await?;
+    let node = common::start_led(common::solo_config(1)).await?;
+    let url = node.url();
+    let r = common::within(Duration::from_secs(60), "schedule fire_due cursor", async {
+        common::register(&url, &sdk.url).await?;
+        common::register(&url, &missing_sdk.url).await?;
+
+        // 32 schedules targeting `Missing/noop` (then supersede `Missing` with a deployment
+        // lacking `noop`, so all 32 stay held at the head of `Index::ScheduleDue`).
+        let mut head_due = 0u64;
+        for i in 0..32 {
+            let ScheduleAnswer::Put { view: v, .. } = op(
+                &node,
+                ScheduleOp::Put(Box::new(put(
+                    &format!("stuck-{i:02}"),
+                    "Missing",
+                    "noop",
+                    "",
+                ))),
+            )
+            .await?
+            else {
+                bail!("PUT stuck-{i}");
+            };
+            head_due = head_due.max(v.due);
+        }
+        common::register(&url, &missing_without_noop.url).await?;
+
+        // 33rd schedule targeting the registered service with a strictly later due time
+        // so it sorts strictly after the 32 stuck rows in `Index::ScheduleDue`.
+        let mut good_def = put("healthy", "Report", "build", "");
+        good_def.spec = SpecRow::Every(2 * MINUTE);
+        let ScheduleAnswer::Put { view: good, .. } =
+            op(&node, ScheduleOp::Put(Box::new(good_def))).await?
+        else {
+            bail!("PUT healthy");
+        };
+        let fire_at = good.due.max(head_due + MINUTE);
+
+        // One tick at `fire_at` must scan past the 32 held schedules and fire `healthy`.
+        tick(&url, fire_at).await?;
+        let good_at = good.row.next_at;
+        let run = id_hex(&cairn_store::schedule_run_id(&good.id, good_at));
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            common::wait_status(&url, &run, "completed"),
+        )
+        .await
+        .map_err(|_| anyhow!("healthy schedule starved behind 32 held schedules"))??;
+        Ok(())
+    })
+    .await;
+    node.shutdown().await;
+    r
+}
+
+/// **Cross-range manual trigger idempotency:** retrying `POST /schedules/{name}/trigger`
+/// with the same `Idempotency-Key` on a keyed (cross-range) schedule must return
+/// `created: false` and must not double-count `fired` or duplicate `last`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "red until cross-range manual schedule trigger deduplicates retries"]
+async fn cross_range_manual_trigger_is_idempotent() -> Result<()> {
+    use reqwest::Method;
+    let sdk = FakeSdk::builder()
+        .object("Cart", "sweep", vec![Step::output("swept")])
+        .spawn()
+        .await?;
+    let node = common::start_led(common::solo_config(4)).await?;
+    let url = node.url();
+    let r = common::within(
+        Duration::from_secs(60),
+        "cross-range trigger idempotency",
+        async {
+            common::register(&url, &sdk.url).await?;
+            let (code, v) = call(
+                Method::PUT,
+                format!("{url}/schedules/sweep"),
+                Some(serde_json::json!({
+                    "everyMs": 60_000,
+                    "target": { "service": "Cart", "handler": "sweep", "key": "u1" }
+                })),
+                &[],
+            )
+            .await?;
+            ensure!(code == 200, "PUT schedule: {code} {v}");
+
+            let (c1, t1) = call(
+                Method::POST,
+                format!("{url}/schedules/sweep/trigger"),
+                None,
+                &[("idempotency-key", "k-cross")],
+            )
+            .await?;
+            ensure!(
+                c1 == 200 && t1["created"] == true,
+                "first trigger: {c1} {t1}"
+            );
+
+            let (c2, t2) = call(
+                Method::POST,
+                format!("{url}/schedules/sweep/trigger"),
+                None,
+                &[("idempotency-key", "k-cross")],
+            )
+            .await?;
+            ensure!(
+                c2 == 200 && t2["id"] == t1["id"] && t2["created"] == false,
+                "second trigger must be idempotent (created=false): {c2} {t2}"
+            );
+
+            let (_, g) = call(Method::GET, format!("{url}/schedules/sweep"), None, &[]).await?;
+            ensure!(
+                g["fired"] == 1 && g["last"].as_array().map(Vec::len) == Some(1),
+                "retry double-counted fired or duplicated last: {g}"
+            );
+            Ok(())
+        },
+    )
+    .await;
+    node.shutdown().await;
+    r
+}
