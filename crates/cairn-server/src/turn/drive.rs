@@ -120,6 +120,52 @@ pub async fn drive<'c>(
     out
 }
 
+/// Like [`drive`], but caps the slot wait at `grace`: if the slot is not free within `grace`
+/// (VO lock, concurrency cap, rate limit, turn cap, or suspended tenant), releases `guard`
+/// and hands the invocation to `ctx.runner` (parking a `Ticket` without holding `InvGuard`).
+///
+/// Used by `POST /invocations/{id}/resume` so uncontested resumes still report the real
+/// outcome synchronously while contested resumes never hold `InvGuard` indefinitely or stall
+/// for `PERMIT_WAIT_CAP`.
+pub(super) async fn drive_or_handoff<'c>(
+    engine: &mut Lease,
+    ctx: &Ctx<'c>,
+    id: InvocationId,
+    guard: &mut Option<InvGuard<'c>>,
+    turn: lc::Turn,
+    grace: std::time::Duration,
+    duty: &mut WakeDuty,
+) -> Result<InvokeOutcome> {
+    debug_assert_eq!(duty.id(), id, "wake duty belongs to this invocation");
+    let turn = life::carrying(turn, None);
+    if turn.planned.is_some() {
+        duty.ack();
+    }
+    let (out, trace) = crate::stats::traced(async {
+        debug_assert!(guard.is_some(), "drive requires this invocation's own lock");
+        let (slot, pending) =
+            match Box::pin(gate_before_permit(engine, ctx, id, None, turn, duty)).await? {
+                Gate::Done(outcome) => return Ok(outcome),
+                Gate::Queued(slot, pending) => (slot, pending),
+            };
+        let Some(permit) = acquire_turn(engine, ctx, &slot, id, Some(grace)).await else {
+            drop(guard.take());
+            ctx.runner.queue(id);
+            duty.ack();
+            return Ok(InvokeOutcome::Waiting);
+        };
+        Box::pin(
+            drive_with_permit(engine, ctx, id, permit, pending, turn, duty)
+                .instrument(crate::otel::run_span(&id)),
+        )
+        .await
+    })
+    .await;
+    ack_unless_lost(&turn, &out, duty);
+    after_run(engine, ctx, id, &out, &trace).await;
+    out
+}
+
 /// An error that does not drop the wake-up (write authority lost — [`marks_rescue`]) ends
 /// the wake-up duty: the next term's `recover` takes care of it.
 fn ack_unless_lost<T>(turn: &lc::Turn, out: &Result<T>, duty: &mut WakeDuty) {
@@ -510,13 +556,13 @@ pub(super) async fn drive_client_untraced<'c>(
                 },
                 &durable,
             );
-            match acquire_turn(engine, ctx, &slot, id, None).await {
-                Some(p) => p,
-                // `None` cannot be reached with a cap of `None`; but if it were, the
-                // invocation would still be durable and still in the queue — nobody runs it,
-                // so the wake-up duty falls unacked.
-                None => return Ok(InvokeOutcome::Waiting),
-            }
+            // The caller already received its `202`/`429`: release `InvGuard` and hand off
+            // to `ctx.runner` so the queued invocation parks a `Ticket` without blocking
+            // admin `cancel`/`migrate`/`restart` while waiting on a VO lock or budget cap.
+            drop(guard.take());
+            ctx.runner.queue(id);
+            duty.ack();
+            return Ok(InvokeOutcome::Waiting);
         }
     };
     // Its own box: see `drive_untraced`.

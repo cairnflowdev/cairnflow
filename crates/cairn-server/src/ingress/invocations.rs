@@ -772,7 +772,9 @@ pub(super) async fn cancel(
         let Some(status) = status else {
             return Err(ApiError(StatusCode::NOT_FOUND, "no such invocation".into()));
         };
-        crate::metrics::Metrics::bump(&st.metrics.cancelled);
+        if status.is_terminal() {
+            crate::metrics::Metrics::bump(&st.metrics.cancelled);
+        }
         return Ok(Json(CancelResponse {
             id,
             cancelled: status.is_terminal(),

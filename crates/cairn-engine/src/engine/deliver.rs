@@ -103,18 +103,25 @@ impl<S: RangeStore> Engine<S> {
     /// Feeds a signal into an invocation — the counterpart of [`Self::deliver`]
     /// for [`Event::Signal`]. The source row is deleted in the same commit as
     /// the journal entry it produced; a duplicate (the machine has already seen
-    /// this identity) leaves the commit with only the deletion.
+    /// this identity) leaves the commit with only the deletion and does **not**
+    /// stage a wake (`suspended -> running`) or consume the staged signal audit.
     pub async fn deliver_signal(
         &mut self,
         inv: &mut Invocation,
         signal: cairn_protocol::pb::SignalNotificationMessage,
         source: Source,
     ) -> Result<Vec<Message>> {
+        let duplicate = signal
+            .signal_id
+            .as_ref()
+            .is_some_and(|id| inv.machine.has_seen_signal(id));
         self.stage_source_removal(&source, inv, 0);
-        self.stage_wake(inv).await?;
-        // The audit row of an external signal travels with `step`'s first
-        // batch — the batch that writes the signal's entry.
-        self.audit_signal_armed = true;
+        if !duplicate {
+            self.stage_wake(inv).await?;
+            // The audit row of an external signal travels with `step`'s first
+            // batch — the batch that writes the signal's entry.
+            self.audit_signal_armed = true;
+        }
         let msgs = self.step(inv, Event::Signal(signal)).await;
         self.audit_signal_armed = false;
         self.clear_staged_removals();
