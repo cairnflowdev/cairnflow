@@ -1000,3 +1000,120 @@ async fn forwarded_mutation_keeps_client_ip_in_audit() -> Result<()> {
     }
     r
 }
+
+/// **Forwarded signal (`x-cairn-forward: leader`) targeting a busy, rate-throttled
+/// invocation on another node returns immediately and is never dropped.**
+///
+/// Interleaving (mirrors the 2-node cross-range awakeable/signal topology):
+/// 1. Two-node cluster (`alpha`, `beta`), 2 ranges, `queue_wait = 150 ms`, scope
+///    `sandbox` has `rate = 2` CU/s, `burst = 1`.
+/// 2. `Hold/run` (`scope=sandbox`, gated) runs on `beta`'s range (`pb`), stalls 450 ms
+///    before suspending (pushing the rate bucket negative past `queue_wait`), then waits
+///    for `HOLD_SIGNAL`.
+/// 3. While `Hold/run` is still running (held behind the SDK gate on `beta`), client
+///    posts `POST /invocations/{id}/signal` (and a forwarded `/awakeables/{awk}/resolve`)
+///    to `alpha` with `x-cairn-forward: leader`.
+/// 4. Release the gate on `Hold/run`.
+///
+/// Must see: both forwarded calls answer `200` right away with
+/// `x-cairn-forwarded-by: beta` (without blocking on `beta`'s running turn or
+/// `queue_wait`), survive the post-turn rate debt, and `Hold/run` completes `"done"`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn forwarded_signal_on_busy_throttled_leader_returns_immediately() -> Result<()> {
+    let (_bucket, _net, nodes) = net_cluster_tweaked(&["alpha", "beta"], 2, TTL, false, |cfg| {
+        cfg.limits.queue_wait = Some(Duration::from_millis(150));
+    })
+    .await?;
+    let refs: Vec<&ClusterNode> = nodes.iter().collect();
+    let r = common::within(
+        Duration::from_secs(120),
+        "forwarded signal while running + rate debt",
+        async {
+            balanced_two(&refs).await?;
+            let sdk = FakeSdk::builder()
+                .gated_object(
+                    "Hold",
+                    "run",
+                    vec![Step::Stall(450), Step::Suspend, Step::output("done")],
+                )
+                .spawn()
+                .await?;
+            for n in &nodes {
+                register(n, &sdk.url, None).await?;
+            }
+            let alpha = nodes[0].node.url();
+            let (code, body, _) = post(
+                format!("{alpha}/rules"),
+                &[],
+                json!({ "pattern": "sandbox", "rate": 2, "burst": 1 }),
+            )
+            .await?;
+            ensure!(code == StatusCode::OK, "POST /rules: {code} {body}");
+
+            let (code, body, by) = post(
+                format!("{alpha}/scope/sandbox/invoke/Hold/run/send?key=busy-fwd"),
+                &[FORWARD],
+                json!("x"),
+            )
+            .await?;
+            ensure!(code.is_success(), "send: {code} {body} {by:?}");
+            let id = id_of(&body)?;
+            // Pick whichever node does NOT lead `id`'s range so our signal/awakeable
+            // requests are guaranteed to cross a forwarding hop to the leader.
+            let (non_leader, leader_name) = if by.as_deref() == Some("beta") {
+                (nodes[0].node.url(), "beta")
+            } else {
+                (nodes[1].node.url(), "alpha")
+            };
+
+            // Wait until Hold/run is actively running inside the SDK on its leader.
+            let t0 = Instant::now();
+            while sdk.starts_of("Hold", "run").is_empty() {
+                ensure!(
+                    t0.elapsed() < Duration::from_secs(10),
+                    "Hold/run did not enter SDK"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+
+            // Forward both a named signal and an awakeable resolve via the non-leader while Hold/run is busy.
+            let awk = format!("awk_{id}{:08x}", 17u32);
+            let (r_sig, r_awk) = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::join!(
+                    post(
+                        format!("{non_leader}/invocations/{id}/signal"),
+                        &[FORWARD],
+                        json!({ "signal": HOLD_SIGNAL }),
+                    ),
+                    post(
+                        format!("{non_leader}/awakeables/{awk}/resolve"),
+                        &[FORWARD],
+                        json!("fwd-ok"),
+                    ),
+                )
+            })
+            .await
+            .map_err(|_| anyhow!("forwarded signals blocked while target was running"))?;
+            let (c1, b1, by1) = r_sig?;
+            let (c2, b2, by2) = r_awk?;
+            ensure!(
+                c1 == StatusCode::OK && by1.as_deref() == Some(leader_name),
+                "forwarded signal: {c1} {b1} {by1:?} (expected {leader_name})"
+            );
+            ensure!(
+                c2 == StatusCode::OK && by2.as_deref() == Some(leader_name),
+                "forwarded awakeable: {c2} {b2} {by2:?} (expected {leader_name})"
+            );
+
+            // Release both turn 1 (stalls 450 ms, drains rate bucket, suspends) and turn 2.
+            sdk.gate().release(4);
+            wait_completed(&refs, &id, "done").await?;
+            Ok(())
+        },
+    )
+    .await;
+    for n in nodes {
+        n.node.shutdown().await;
+    }
+    r
+}

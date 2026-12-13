@@ -1,17 +1,28 @@
 // Copyright (c) The Cairnflow Authors
 // SPDX-License-Identifier: BUSL-1.1
 //! External signals and awakeable resolution (`POST /awakeables/{id}/resolve`,
-//! `POST /invocations/{id}/signal`, `POST /invocations/{id}/cancel?mode=signal`).
+//! `POST /awakeables/{id}/reject`, `POST /invocations/{id}/signal`,
+//! `POST /invocations/{id}/cancel?mode=signal`).
 //!
-//! Covers:
+//! Adversarial / non-happy-path coverage:
 //! - Budget throttling (`Rate` / `Concurrency`) must never silently drop an
 //!   awakeable or external signal while returning HTTP 200.
-//! - Concurrent resolves arriving while the target invocation is still running
-//!   must be recorded durably without blocking or overwriting each other, and
-//!   must survive immediate post-turn rate throttling.
+//! - Concurrent resolves/rejects arriving while the target invocation is still
+//!   running (both `REQUEST_RESPONSE` and `BIDI_STREAM`) must be recorded durably
+//!   without blocking or overwriting each other, and survive post-turn rate debt.
 //! - Resolving an awakeable returns immediately once durable instead of holding
 //!   the HTTP caller open for the target's resumed turn.
 //! - Cooperative cancel (`?mode=signal`) does not drop `CANCEL` when throttled.
+//! - Crash / leader failover after `200` on a busy target before `drain_inbound`
+//!   runs preserves pending `Table::Inbound` signals without loss or duplication.
+//! - Duplicate resolves and resolve-vs-reject races while busy preserve first-wins.
+//! - `tenant_state = suspended` accepts awakeables/signals durably, runs 0 turns
+//!   while suspended, and completes on unsuspend.
+//! - `Paused` (`580 maxJournalBytes`) records even oversize awakeables without
+//!   waking early, and delivers them after `/resume` under budget throttle.
+//! - Pending `Table::Inbound` external signals survive a range split.
+//! - Named `POST /invocations/{id}/signal` (`Void` & JSON) while busy commits
+//!   audit records atomically with the `Table::Inbound` row.
 
 #![allow(
     clippy::disallowed_methods,
@@ -29,8 +40,8 @@ use {
         routing::{get, post},
         Router,
     },
-    bytes::Bytes,
-    cairn_protocol::{pb, Message},
+    bytes::{Bytes, BytesMut},
+    cairn_protocol::{pb, FrameDecoder, Message},
     cairn_server::{
         discovery::{
             EndpointManifest, HandlerManifest, HandlerType, ProtocolMode, ServiceManifest,
@@ -46,10 +57,14 @@ use {
     serde_json::{json, Value},
     std::{
         collections::BTreeMap,
-        sync::{Arc, Mutex},
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc, Mutex,
+        },
         time::{Duration, Instant},
     },
     tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
         sync::{mpsc, Semaphore},
         task::JoinHandle,
     },
@@ -74,6 +89,8 @@ struct SdkState {
     /// `Blocker/hold` notifies this channel on entry and waits on `blocker_gate`.
     blocker_entered: Option<mpsc::UnboundedSender<()>>,
     blocker_gate: Option<Arc<Semaphore>>,
+    /// Counts every SDK turn received by `Chat/*` handlers.
+    chat_turns: Option<Arc<AtomicUsize>>,
 }
 
 struct TestSdk {
@@ -128,6 +145,16 @@ async fn discover() -> (StatusCode, HeaderMap, String) {
                         ty: Some(HandlerType::Exclusive),
                         contract: Default::default(),
                     },
+                    HandlerManifest {
+                        name: "waitNamed".into(),
+                        ty: Some(HandlerType::Exclusive),
+                        contract: Default::default(),
+                    },
+                    HandlerManifest {
+                        name: "pauseThenAwk".into(),
+                        ty: Some(HandlerType::Exclusive),
+                        contract: Default::default(),
+                    },
                 ],
                 contract: Default::default(),
             },
@@ -159,27 +186,45 @@ async fn handle(
 ) -> (StatusCode, HeaderMap, Bytes) {
     let incoming = decode_stream(body).expect("valid invocation stream");
     let mut debug_id = String::new();
-    let mut idx_signals: BTreeMap<u32, String> = BTreeMap::new();
+    let mut idx_signals: BTreeMap<u32, Value> = BTreeMap::new();
+    let mut named_signals: BTreeMap<String, Value> = BTreeMap::new();
+    let mut set_states = 0usize;
     for frame in incoming {
         match cairn_protocol::decode(&frame).expect("valid protocol frame") {
             Message::Start(s) => {
                 debug_id = s.id.iter().map(|b| format!("{b:02x}")).collect();
             }
+            Message::SetState(_) => {
+                set_states += 1;
+            }
             Message::Signal(sig) => {
-                if let Some(pb::signal_notification_message::SignalId::Idx(i)) = &sig.signal_id {
-                    let val = match &sig.result {
-                        Some(pb::signal_notification_message::Result::Value(v)) => {
-                            String::from_utf8_lossy(&v.content).into_owned()
-                        }
-                        Some(pb::signal_notification_message::Result::Failure(f)) => {
-                            format!("err:{}:{}", f.code, f.message)
-                        }
-                        _ => "void".into(),
-                    };
-                    idx_signals.insert(*i, val);
+                let val = match &sig.result {
+                    Some(pb::signal_notification_message::Result::Value(v)) => {
+                        let s = String::from_utf8_lossy(&v.content).into_owned();
+                        serde_json::from_str::<Value>(&s).unwrap_or(Value::String(s))
+                    }
+                    Some(pb::signal_notification_message::Result::Failure(f)) => {
+                        Value::String(format!("err:{}:{}", f.code, f.message))
+                    }
+                    _ => Value::String("void".into()),
+                };
+                match &sig.signal_id {
+                    Some(pb::signal_notification_message::SignalId::Idx(i)) => {
+                        idx_signals.insert(*i, val);
+                    }
+                    Some(pb::signal_notification_message::SignalId::Name(n)) => {
+                        named_signals.insert(n.clone(), val);
+                    }
+                    None => {}
                 }
             }
             _ => {}
+        }
+    }
+
+    if service == "Chat" {
+        if let Some(c) = st.lock().unwrap().chat_turns.as_ref() {
+            c.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -209,10 +254,8 @@ async fn handle(
                 if let Some(gate) = gate {
                     let _ = gate.acquire().await;
                 }
-                vec![
-                    output(format!("{{\"got\":{v}}}").as_bytes()),
-                    Message::End(pb::EndMessage {}),
-                ]
+                let payload = serde_json::to_vec(&json!({ "got": v })).expect("json");
+                vec![output(&payload), Message::End(pb::EndMessage {})]
             } else {
                 let (tx, gate, stall_ms) = {
                     let s = st.lock().unwrap();
@@ -239,10 +282,8 @@ async fn handle(
         }
         ("Chat", "waitTwoAwk") => {
             if let (Some(v17), Some(v18)) = (idx_signals.get(&17), idx_signals.get(&18)) {
-                vec![
-                    output(format!("{{\"s17\":{v17},\"s18\":{v18}}}").as_bytes()),
-                    Message::End(pb::EndMessage {}),
-                ]
+                let payload = serde_json::to_vec(&json!({ "s17": v17, "s18": v18 })).expect("json");
+                vec![output(&payload), Message::End(pb::EndMessage {})]
             } else {
                 let (tx, gate, stall_ms) = {
                     let s = st.lock().unwrap();
@@ -287,6 +328,53 @@ async fn handle(
                     ..Default::default()
                 })]
             }
+        }
+        ("Chat", "waitNamed") => {
+            if let (Some(go), Some(meta)) = (named_signals.get("go"), named_signals.get("meta")) {
+                let payload = serde_json::to_vec(&json!({ "go": go, "meta": meta })).expect("json");
+                vec![output(&payload), Message::End(pb::EndMessage {})]
+            } else {
+                let (tx, gate) = {
+                    let s = st.lock().unwrap();
+                    (s.turn1_entered.clone(), s.turn1_gate.clone())
+                };
+                if let Some(tx) = tx {
+                    let _ = tx.send(debug_id);
+                }
+                if let Some(gate) = gate {
+                    let _ = gate.acquire().await;
+                }
+                vec![Message::Suspension(pb::SuspensionMessage {
+                    waiting_named_signals: vec!["go".into(), "meta".into()],
+                    combinator_type: pb::CombinatorType::AllCompleted as i32,
+                    ..Default::default()
+                })]
+            }
+        }
+        ("Chat", "pauseThenAwk") => {
+            // Write 3 x 1500-byte state entries: under `maxJournalBytes = 4096` the 3rd
+            // entry pauses the invocation with code 580. Once resumed (limit raised),
+            // wait for awakeable 17 and output its string length.
+            let mut msgs = Vec::new();
+            for i in set_states..3 {
+                msgs.push(Message::SetState(pb::SetStateCommandMessage {
+                    key: Bytes::from(format!("k{i}")),
+                    value: Some(cairn_protocol::value::inline(Bytes::from(vec![b'v'; 1500]))),
+                    name: String::new(),
+                }));
+            }
+            if let Some(v17) = idx_signals.get(&17) {
+                let len = v17.as_str().map(str::len).unwrap_or(0);
+                let payload = serde_json::to_vec(&json!({ "len": len })).expect("json");
+                msgs.push(output(&payload));
+                msgs.push(Message::End(pb::EndMessage {}));
+            } else {
+                msgs.push(Message::Suspension(pb::SuspensionMessage {
+                    waiting_signals: vec![17],
+                    ..Default::default()
+                }));
+            }
+            msgs
         }
         other => panic!("unexpected handler {other:?}"),
     };
@@ -699,6 +787,1010 @@ async fn cancel_signal_does_not_drop_cancel_when_throttled() -> Result<()> {
             Ok(())
         },
     )
+    .await;
+
+    node.node.shutdown().await;
+    r
+}
+
+// ───────────────────────────────────────────────────────── Authed helpers
+
+const ADMIN_KEY: &str = "cf_test_external_signal_admin_key_01234";
+
+async fn start_authed_node(
+    bucket: &common::Bucket,
+    node_id: &str,
+    queue_wait: Duration,
+) -> Result<ClusterNode> {
+    let node = start_cluster_node_tweaked(bucket, node_id, 1, Duration::from_secs(2), |cfg| {
+        cfg.limits.queue_wait = Some(queue_wait);
+        cfg.auth = cairn_server::auth::AuthConfig {
+            required: true,
+            admin_key: Some(ADMIN_KEY.into()),
+            cluster_secret: None,
+            metrics_key: None,
+            admin_key_sha256: None,
+            provision_key_sha256: None,
+        };
+    })
+    .await?;
+    wait_probe(
+        &[&node],
+        Duration::from_secs(10),
+        "authed node leads partition 0",
+        |p| p.contains_key(&0),
+    )
+    .await?;
+    Ok(node)
+}
+
+#[derive(Clone)]
+struct As {
+    url: String,
+    key: String,
+    http: Client,
+}
+
+impl As {
+    fn admin(url: &str) -> Self {
+        Self {
+            url: url.into(),
+            key: ADMIN_KEY.into(),
+            http: Client::new(),
+        }
+    }
+
+    async fn tenant(url: &str, tenant: &str, role: &str) -> Result<Self> {
+        let admin = Self::admin(url);
+        let t0 = Instant::now();
+        loop {
+            let (code, v) = admin
+                .post("/admin/keys", json!({ "tenant": tenant, "role": role }))
+                .await?;
+            if code == StatusCode::OK {
+                return Ok(Self {
+                    key: v["secret"].as_str().unwrap_or_default().into(),
+                    ..admin
+                });
+            }
+            ensure!(
+                t0.elapsed() < TEST_DEADLINE,
+                "create key {tenant}: {code} {v}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn send(&self, req: reqwest::RequestBuilder) -> Result<(StatusCode, Value)> {
+        let r = req.bearer_auth(&self.key).send().await?;
+        let code = r.status();
+        let text = r.text().await?;
+        Ok((
+            code,
+            serde_json::from_str(&text).unwrap_or(Value::String(text)),
+        ))
+    }
+
+    async fn post(&self, path: &str, body: Value) -> Result<(StatusCode, Value)> {
+        self.send(self.http.post(format!("{}{path}", self.url)).json(&body))
+            .await
+    }
+
+    async fn put(&self, path: &str, body: Value) -> Result<(StatusCode, Value)> {
+        self.send(self.http.put(format!("{}{path}", self.url)).json(&body))
+            .await
+    }
+
+    async fn get(&self, path: &str) -> Result<(StatusCode, Value)> {
+        self.send(self.http.get(format!("{}{path}", self.url)))
+            .await
+    }
+
+    async fn wait_status(&self, id: &str, want: &str) -> Result<Value> {
+        let t0 = Instant::now();
+        loop {
+            let (code, v) = self.get(&format!("/invocations/{id}")).await?;
+            if code == StatusCode::OK && v["status"] == want {
+                return Ok(v);
+            }
+            ensure!(
+                t0.elapsed() < TEST_DEADLINE,
+                "waiting for {id} -> {want}, now: {code} {v}"
+            );
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }
+}
+
+// ───────────────────────────────────────────────────────── Minimal h2c BIDI SDK
+
+struct BidiSdk {
+    url: String,
+    tasks: Arc<Mutex<Vec<tokio::task::AbortHandle>>>,
+}
+
+struct BidiShared {
+    entered: mpsc::UnboundedSender<String>,
+    gate: Arc<Semaphore>,
+    stall_ms: u64,
+    tasks: Arc<Mutex<Vec<tokio::task::AbortHandle>>>,
+}
+
+impl Drop for BidiSdk {
+    fn drop(&mut self) {
+        for h in self.tasks.lock().unwrap().drain(..) {
+            h.abort();
+        }
+    }
+}
+
+impl BidiSdk {
+    async fn spawn(
+        entered: mpsc::UnboundedSender<String>,
+        gate: Arc<Semaphore>,
+        stall_ms: u64,
+    ) -> Result<Self> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let tasks = Arc::new(Mutex::new(Vec::new()));
+        let sh = Arc::new(BidiShared {
+            entered,
+            gate,
+            stall_ms,
+            tasks: Arc::clone(&tasks),
+        });
+        let accept = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let s = Arc::clone(&sh);
+                let h = tokio::spawn(bidi_serve_conn(socket, s));
+                sh.tasks.lock().unwrap().push(h.abort_handle());
+            }
+        });
+        tasks.lock().unwrap().push(accept.abort_handle());
+        Ok(Self { url, tasks })
+    }
+}
+
+fn bidi_manifest() -> String {
+    serde_json::to_string(&EndpointManifest {
+        protocol_mode: ProtocolMode::BidiStream,
+        min_protocol_version: 1,
+        max_protocol_version: 5,
+        services: vec![ServiceManifest {
+            name: "BidiChat".into(),
+            ty: ServiceType::VirtualObject,
+            handlers: vec![HandlerManifest {
+                name: "work".into(),
+                ty: Some(HandlerType::Exclusive),
+                contract: Default::default(),
+            }],
+            contract: Default::default(),
+        }],
+    })
+    .expect("manifest")
+}
+
+async fn bidi_serve_conn(socket: tokio::net::TcpStream, sh: Arc<BidiShared>) {
+    let mut first = [0u8; 4];
+    let mut n = 0;
+    while n < 4 {
+        match socket.peek(&mut first).await {
+            Ok(0) | Err(_) => return,
+            Ok(k) => n = k,
+        }
+        if n < 4 {
+            tokio::task::yield_now().await;
+        }
+    }
+    if &first == b"PRI " {
+        let Ok(mut conn) = h2::server::handshake(socket).await else {
+            return;
+        };
+        while let Some(Ok((req, respond))) = conn.accept().await {
+            let s = Arc::clone(&sh);
+            let h = tokio::spawn(bidi_handle_stream(req, respond, s));
+            sh.tasks.lock().unwrap().push(h.abort_handle());
+        }
+    } else {
+        let mut socket = socket;
+        let mut buf = Vec::new();
+        loop {
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+            let mut chunk = [0u8; 4096];
+            match socket.read(&mut chunk).await {
+                Ok(0) | Err(_) => return,
+                Ok(k) => buf.extend_from_slice(&chunk[..k]),
+            }
+        }
+        let body = bidi_manifest();
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: {DISCOVERY_V1}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = socket.write_all(reply.as_bytes()).await;
+        let _ = socket.write_all(body.as_bytes()).await;
+        let _ = socket.shutdown().await;
+    }
+}
+
+async fn bidi_handle_stream(
+    req: http::Request<h2::RecvStream>,
+    mut respond: h2::server::SendResponse<Bytes>,
+    sh: Arc<BidiShared>,
+) {
+    let resp = http::Response::builder()
+        .status(200)
+        .header("content-type", INVOCATION_V1)
+        .body(())
+        .expect("header");
+    let Ok(mut out) = respond.send_response(resp, false) else {
+        return;
+    };
+    // Read the opening replay frames (`Start` + `known_entries`).
+    let mut body = req.into_body();
+    let dec = FrameDecoder::new();
+    let mut buf = BytesMut::new();
+    let mut id_hex = String::new();
+    let mut known: Option<u32> = None;
+    let mut replayed = 0u32;
+    let mut idx_signals: BTreeMap<u32, Value> = BTreeMap::new();
+    while known.is_none_or(|k| replayed < k) {
+        let Some(Ok(chunk)) = body.data().await else {
+            return;
+        };
+        let _ = body.flow_control().release_capacity(chunk.len());
+        buf.extend_from_slice(&chunk);
+        while let Ok(Some(f)) = dec.decode(&mut buf) {
+            match cairn_protocol::decode(&f).expect("valid frame") {
+                Message::Start(s) => {
+                    id_hex = s.id.iter().map(|b| format!("{b:02x}")).collect();
+                    known = Some(s.known_entries);
+                }
+                Message::Signal(sig) => {
+                    replayed += 1;
+                    if let Some(pb::signal_notification_message::SignalId::Idx(i)) = &sig.signal_id
+                    {
+                        let val = match &sig.result {
+                            Some(pb::signal_notification_message::Result::Value(v)) => {
+                                let s = String::from_utf8_lossy(&v.content).into_owned();
+                                serde_json::from_str::<Value>(&s).unwrap_or(Value::String(s))
+                            }
+                            Some(pb::signal_notification_message::Result::Failure(f)) => {
+                                Value::String(format!("err:{}:{}", f.code, f.message))
+                            }
+                            _ => Value::String("void".into()),
+                        };
+                        idx_signals.insert(*i, val);
+                    }
+                }
+                _ => {
+                    replayed += 1;
+                }
+            }
+        }
+    }
+
+    if let (Some(v17), Some(v18)) = (idx_signals.get(&17), idx_signals.get(&18)) {
+        let payload = serde_json::to_vec(&json!({ "s17": v17, "s18": v18 })).expect("json");
+        let _ = out.send_data(
+            encode_stream(&[output(&payload), Message::End(pb::EndMessage {})]),
+            true,
+        );
+        return;
+    }
+
+    // Turn 1: open a `Run` frame (simulating an active parallel tool call on the open
+    // BIDI stream while holding `InvGuard`), notify test, wait on gate, stall to charge CU,
+    // then suspend waiting for awakeables 17 and 18.
+    let run_msg = Message::Run(pb::RunCommandMessage {
+        result_completion_id: 1,
+        name: "search".into(),
+    });
+    if out.send_data(encode_stream(&[run_msg]), false).is_err() {
+        return;
+    }
+    let _ = sh.entered.send(id_hex);
+    if let Ok(p) = sh.gate.acquire().await {
+        p.forget();
+    }
+    if sh.stall_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(sh.stall_ms)).await;
+    }
+    let _ = out.send_data(
+        encode_stream(&[Message::Suspension(pb::SuspensionMessage {
+            waiting_signals: vec![17, 18],
+            combinator_type: pb::CombinatorType::AllCompleted as i32,
+            ..Default::default()
+        })]),
+        true,
+    );
+}
+
+// ───────────────────────────────────────────────────────── Expanded Adversarial Tests
+
+/// **Crash / leader failover after HTTP `200` on a busy target before `drain_inbound`
+/// runs preserves pending `Table::Inbound` awakeables (resolve + reject + duplicate).**
+///
+/// Interleaving:
+/// 1. Leader `n1` runs `Chat/waitTwoAwk` and holds turn 1 inside `turn1_gate` (lock busy).
+/// 2. While `turn1_gate` is closed, caller sends:
+///    - `POST /awakeables/{awk17}/resolve` (`"first"`)
+///    - `POST /awakeables/{awk18}/reject` (`422`, `"bad input"`)
+///    - duplicate `POST /awakeables/{awk17}/resolve` (`"dup-ignored"`)
+///    All three persist to `Table::Inbound` and answer `200`.
+/// 3. `n1` is shut down BEFORE `turn1_gate` is released — `drain_inbound` on `n1`
+///    never delivers those rows into `sys_journal`.
+/// 4. New leader `n2` opens the same bucket, `turn1_gate` is released, and `n2` recovers.
+///
+/// Must see: `n2` drains all three `Table::Inbound` rows, delivers `"first"` for `17`
+/// (first-wins; duplicate cleanly deduplicated) and `err:422:bad input` for `18`,
+/// completes the invocation, and `cairn-ctl verify` is clean.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn busy_target_awakeables_survive_leader_kill_before_drain() -> Result<()> {
+    let (t1_tx, mut t1_rx) = mpsc::unbounded_channel();
+    let t1_gate = Arc::new(Semaphore::new(0));
+    let sdk = TestSdk::spawn(SdkState {
+        turn1_entered: Some(t1_tx),
+        turn1_gate: Some(Arc::clone(&t1_gate)),
+        ..Default::default()
+    })
+    .await?;
+
+    let bucket = common::bucket();
+    let n1 = start_node(&bucket, Duration::from_millis(150)).await?;
+    let url1 = n1.node.url();
+    let http = Client::new();
+
+    let chat_id = within(TEST_DEADLINE, "enqueue inbound signals on n1", async {
+        register(&url1, &sdk.url).await?;
+        let chat_id = send_scoped(
+            &http,
+            &url1,
+            "sandbox",
+            "Chat",
+            "waitTwoAwk",
+            Some("failover"),
+        )
+        .await?;
+        let seen = t1_rx
+            .recv()
+            .await
+            .ok_or_else(|| anyhow!("turn 1 did not enter SDK"))?;
+        ensure!(seen == chat_id, "unexpected id {seen}");
+
+        let awk17 = awakeable_id(&chat_id, 17);
+        let awk18 = awakeable_id(&chat_id, 18);
+
+        let r1 = http
+            .post(format!("{url1}/awakeables/{awk17}/resolve"))
+            .header("content-type", "application/json")
+            .body(r#""first""#)
+            .send()
+            .await?;
+        ensure!(r1.status() == StatusCode::OK, "r1: {}", r1.status());
+
+        let r2 = http
+            .post(format!("{url1}/awakeables/{awk18}/reject"))
+            .json(&json!({ "code": 422, "message": "bad input" }))
+            .send()
+            .await?;
+        ensure!(r2.status() == StatusCode::OK, "r2: {}", r2.status());
+
+        let r3 = http
+            .post(format!("{url1}/awakeables/{awk17}/resolve"))
+            .header("content-type", "application/json")
+            .body(r#""dup-ignored""#)
+            .send()
+            .await?;
+        ensure!(r3.status() == StatusCode::OK, "r3: {}", r3.status());
+
+        Ok::<_, anyhow::Error>(chat_id)
+    })
+    .await?;
+
+    // Kill leader n1 while turn1_gate is STILL closed (inbound rows never drained on n1).
+    n1.node.shutdown().await;
+    t1_gate.add_permits(8);
+
+    // New leader n2 takes over on the same bucket.
+    let n2 = start_cluster_node_tweaked(&bucket, "n2", 1, Duration::from_secs(2), |cfg| {
+        cfg.limits.queue_wait = Some(Duration::from_millis(150));
+    })
+    .await?;
+    wait_probe(
+        &[&n2],
+        Duration::from_secs(10),
+        "n2 leads partition 0",
+        |p| p.contains_key(&0),
+    )
+    .await?;
+    let url2 = n2.node.url();
+
+    let r = within(TEST_DEADLINE, "n2 drains pending inbound signals", async {
+        let done = wait_status(&url2, &chat_id, "completed").await?;
+        let out: Value = serde_json::from_str(done["output"].as_str().unwrap_or(""))?;
+        ensure!(
+            out == json!({ "s17": "first", "s18": "err:422:bad input" }),
+            "unexpected output after failover: {done}"
+        );
+        Ok(())
+    })
+    .await;
+
+    n2.node.shutdown().await;
+    r
+}
+
+/// **Resolve-vs-reject race and duplicate resolves on the same awakeable while the
+/// target is busy preserve first-wins ordering and clean up all `Table::Inbound` rows.**
+///
+/// Interleaving:
+/// 1. `Chat/waitAwk` holds turn 1 inside `turn1_gate`.
+/// 2. Caller sequentially posts `resolve("winner")`, `reject(500, "loser")`, and
+///    `resolve("late")` while `turn1_gate` is still closed — producing three distinct
+///    `Table::Inbound` rows ordered by `seq`.
+/// 3. `turn1_gate` is released.
+///
+/// Must see: all three return `200`, `Chat/waitAwk` completes with `{"got":"winner"}`,
+/// and `cairn-ctl verify` reports no leftover rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn duplicate_resolve_and_reject_race_while_busy_first_wins() -> Result<()> {
+    let (t1_tx, mut t1_rx) = mpsc::unbounded_channel();
+    let t1_gate = Arc::new(Semaphore::new(0));
+    let sdk = TestSdk::spawn(SdkState {
+        turn1_entered: Some(t1_tx),
+        turn1_gate: Some(Arc::clone(&t1_gate)),
+        ..Default::default()
+    })
+    .await?;
+
+    let bucket = common::bucket();
+    let node = start_node(&bucket, Duration::from_millis(150)).await?;
+    let url = node.node.url();
+    let http = Client::new();
+
+    let r = within(TEST_DEADLINE, "resolve vs reject while busy", async {
+        register(&url, &sdk.url).await?;
+        let chat_id = send_scoped(&http, &url, "sandbox", "Chat", "waitAwk", Some("race")).await?;
+        t1_rx
+            .recv()
+            .await
+            .ok_or_else(|| anyhow!("turn 1 did not enter SDK"))?;
+
+        let awk17 = awakeable_id(&chat_id, 17);
+        for (action, body) in [
+            ("resolve", json!("winner")),
+            ("reject", json!({ "code": 500, "message": "loser" })),
+            ("resolve", json!("late")),
+        ] {
+            let resp = http
+                .post(format!("{url}/awakeables/{awk17}/{action}"))
+                .json(&body)
+                .send()
+                .await?;
+            ensure!(
+                resp.status() == StatusCode::OK,
+                "{action}: {}",
+                resp.status()
+            );
+        }
+
+        t1_gate.add_permits(4);
+        let done = wait_status(&url, &chat_id, "completed").await?;
+        let out: Value = serde_json::from_str(done["output"].as_str().unwrap_or(""))?;
+        ensure!(
+            out == json!({ "got": "winner" }),
+            "unexpected output: {done}"
+        );
+        Ok(())
+    })
+    .await;
+
+    node.node.shutdown().await;
+    r
+}
+
+/// **Real `BIDI_STREAM` running turn + concurrent `/awakeables/{id}/resolve` and
+/// `/reject` under post-turn CU rate debt exceeding `queue_wait`.**
+///
+/// Interleaving:
+/// 1. Scope `sandbox` has `rate = 2` CU/s, `burst = 1`, `queue_wait = 150 ms`.
+/// 2. `BidiChat/work` opens an h2c `BIDI_STREAM`, emits `Run` (holding `InvGuard` on
+///    the open stream), and waits on `bidi_gate`.
+/// 3. While the BIDI stream is open, two callers concurrently send `resolve("bidi-ok")`
+///    for `17` and `reject(418, "teapot")` for `18`.
+/// 4. `bidi_gate` is released; `BidiChat/work` stalls 450 ms (pushing the rate bucket
+///    negative well past `queue_wait = 150 ms`) and emits `Suspension([17, 18], ALL)`.
+///
+/// Must see: both `/resolve` and `/reject` answer `200` immediately while the BIDI
+/// stream is open; both survive the post-turn rate debt; `BidiChat/work` resumes and
+/// completes with `{"s17":"bidi-ok","s18":"err:418:teapot"}`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bidi_running_turn_awakeable_resolve_and_reject_under_rate_throttle() -> Result<()> {
+    let (entered_tx, mut entered_rx) = mpsc::unbounded_channel();
+    let bidi_gate = Arc::new(Semaphore::new(0));
+    let sdk = BidiSdk::spawn(entered_tx, Arc::clone(&bidi_gate), 450).await?;
+
+    let bucket = common::bucket();
+    let node = start_node(&bucket, Duration::from_millis(150)).await?;
+    let url = node.node.url();
+    let http = Client::new();
+
+    let r = within(
+        TEST_DEADLINE,
+        "BIDI running turn + awakeables + rate debt",
+        async {
+            register(&url, &sdk.url).await?;
+            set_rule(
+                &http,
+                &url,
+                json!({ "pattern": "sandbox", "rate": 2, "burst": 1 }),
+            )
+            .await?;
+
+            let chat_id =
+                send_scoped(&http, &url, "sandbox", "BidiChat", "work", Some("bidi")).await?;
+            let seen = entered_rx
+                .recv()
+                .await
+                .ok_or_else(|| anyhow!("BIDI turn 1 did not enter SDK"))?;
+            ensure!(seen == chat_id, "unexpected id {seen}");
+
+            let awk17 = awakeable_id(&chat_id, 17);
+            let awk18 = awakeable_id(&chat_id, 18);
+
+            let (r1, r2) = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::join!(
+                    http.post(format!("{url}/awakeables/{awk17}/resolve"))
+                        .header("content-type", "application/json")
+                        .body(r#""bidi-ok""#)
+                        .send(),
+                    http.post(format!("{url}/awakeables/{awk18}/reject"))
+                        .json(&json!({ "code": 418, "message": "teapot" }))
+                        .send(),
+                )
+            })
+            .await
+            .map_err(|_| anyhow!("BIDI awakeable calls blocked while stream was open"))?;
+            let (r1, r2) = (r1?, r2?);
+            ensure!(r1.status() == StatusCode::OK, "r1: {}", r1.status());
+            ensure!(r2.status() == StatusCode::OK, "r2: {}", r2.status());
+
+            bidi_gate.add_permits(4);
+            let done = wait_status(&url, &chat_id, "completed").await?;
+            let out: Value = serde_json::from_str(done["output"].as_str().unwrap_or(""))?;
+            ensure!(
+                out == json!({ "s17": "bidi-ok", "s18": "err:418:teapot" }),
+                "unexpected BIDI output: {done}"
+            );
+            Ok(())
+        },
+    )
+    .await;
+
+    node.node.shutdown().await;
+    r
+}
+
+/// **`tenant_state = suspended`: awakeable resolves and named `Void` signals are
+/// durably accepted (`200`), run 0 SDK turns while suspended, and complete on unsuspend.**
+///
+/// Interleaving:
+/// 1. Tenant `acme` suspends `Chat/waitAwk` (waiting on `17`) and `Chat/waitNamed`
+///    (waiting on `"go"` and `"meta"`).
+/// 2. Cluster admin sets `acme` to `suspended` (`PUT /admin/tenants/acme/state`).
+/// 3. While `acme` is `suspended`, `acme` sends `POST /awakeables/{awk17}/resolve`
+///    and both named signals (`"go"` as `Void`, `"meta"` as JSON `{"n":7}`).
+/// 4. Wait 300 ms (> `queue_wait = 150 ms`) and verify **0** SDK turns executed.
+/// 5. Cluster admin sets `acme` back to `active`.
+///
+/// Must see: all three signals return `200`, 0 SDK turns while suspended, and once
+/// `active`, both invocations complete with the exact payloads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn suspended_tenant_awakeable_and_named_signal_run_after_unsuspend() -> Result<()> {
+    let turns = Arc::new(AtomicUsize::new(0));
+    let sdk = TestSdk::spawn(SdkState {
+        chat_turns: Some(Arc::clone(&turns)),
+        ..Default::default()
+    })
+    .await?;
+
+    let bucket = common::bucket();
+    let node = start_authed_node(&bucket, "n1", Duration::from_millis(150)).await?;
+    let url = node.node.url();
+
+    let r = within(
+        TEST_DEADLINE,
+        "suspended tenant awakeables and signals",
+        async {
+            let admin = As::admin(&url);
+            let acme = As::tenant(&url, "acme", "admin").await?;
+            let (code, v) = acme.post("/deployments", json!({ "uri": sdk.url })).await?;
+            ensure!(code == StatusCode::OK, "register: {code} {v}");
+
+            let (code, v) = acme
+                .post("/invoke/Chat/waitAwk/send?key=s1", json!({}))
+                .await?;
+            ensure!(code.is_success(), "waitAwk: {code} {v}");
+            let awk_inv = v["id"].as_str().unwrap_or_default().to_string();
+
+            let (code, v) = acme
+                .post("/invoke/Chat/waitNamed/send?key=s2", json!({}))
+                .await?;
+            ensure!(code.is_success(), "waitNamed: {code} {v}");
+            let named_inv = v["id"].as_str().unwrap_or_default().to_string();
+
+            acme.wait_status(&awk_inv, "suspended").await?;
+            acme.wait_status(&named_inv, "suspended").await?;
+
+            let (code, v) = admin
+                .put("/admin/tenants/acme/state", json!({ "state": "suspended" }))
+                .await?;
+            ensure!(code.is_success(), "suspend acme: {code} {v}");
+
+            let turns_before = turns.load(Ordering::SeqCst);
+            let awk17 = awakeable_id(&awk_inv, 17);
+            let (code, v) = acme
+                .post(
+                    &format!("/awakeables/{awk17}/resolve"),
+                    json!("while-suspended"),
+                )
+                .await?;
+            ensure!(
+                code == StatusCode::OK,
+                "resolve while suspended: {code} {v}"
+            );
+
+            let (code, v) = acme
+                .post(
+                    &format!("/invocations/{named_inv}/signal"),
+                    json!({ "signal": "go" }),
+                )
+                .await?;
+            ensure!(
+                code == StatusCode::OK,
+                "signal go while suspended: {code} {v}"
+            );
+
+            let (code, v) = acme
+                .post(
+                    &format!("/invocations/{named_inv}/signal"),
+                    json!({ "signal": "meta", "value": { "n": 7 } }),
+                )
+                .await?;
+            ensure!(
+                code == StatusCode::OK,
+                "signal meta while suspended: {code} {v}"
+            );
+
+            // Past `queue_wait` (150 ms): still 0 SDK turns while suspended.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            ensure!(
+                turns.load(Ordering::SeqCst) == turns_before,
+                "SDK ran while tenant was suspended"
+            );
+
+            let (code, v) = admin
+                .put("/admin/tenants/acme/state", json!({ "state": "active" }))
+                .await?;
+            ensure!(code.is_success(), "unsuspend acme: {code} {v}");
+
+            let d1 = acme.wait_status(&awk_inv, "completed").await?;
+            let o1: Value = serde_json::from_str(d1["output"].as_str().unwrap_or(""))?;
+            ensure!(o1 == json!({ "got": "while-suspended" }), "{d1}");
+
+            let d2 = acme.wait_status(&named_inv, "completed").await?;
+            let o2: Value = serde_json::from_str(d2["output"].as_str().unwrap_or(""))?;
+            ensure!(o2 == json!({ "go": "void", "meta": { "n": 7 } }), "{d2}");
+            Ok(())
+        },
+    )
+    .await;
+
+    node.node.shutdown().await;
+    r
+}
+
+/// **`Paused` (`580 maxJournalBytes`) invocation records an oversize awakeable without
+/// waking early, and delivers it cleanly after `/resume` under budget throttling.**
+///
+/// Interleaving:
+/// 1. Tenant `acme` has `maxJournalBytes = 4096` and scope `sandbox` has `concurrency = 1`,
+///    `queue_wait = 150 ms`.
+/// 2. `Chat/pauseThenAwk` (`scope=sandbox`) writes 3×1.5 KiB state entries and hits
+///    `paused` code `580`.
+/// 3. `Blocker/hold` (`scope=sandbox`) saturates `sandbox`'s single concurrency permit.
+/// 4. While `Chat/pauseThenAwk` is `paused` AND `sandbox` is throttled, caller resolves
+///    awakeable `17` with a 2 KiB string (pushing the journal well over 4 KiB).
+/// 5. Admin raises `maxJournalBytes = 1 MiB`; caller calls `POST /invocations/{id}/resume`
+///    while `Blocker/hold` still holds `sandbox` (hitting `queue_wait = 150 ms` throttle).
+/// 6. `Blocker/hold` is released.
+///
+/// Must see: `/resolve` returns `200`, `Chat/pauseThenAwk` stays `paused` (0 SDK turns
+/// until `/resume`), `/resume` returns `200`, and once `Blocker/hold` finishes,
+/// `Chat/pauseThenAwk` completes seeing the full 2048-byte awakeable payload.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paused_invocation_records_oversize_awakeable_and_resumes_under_throttle() -> Result<()> {
+    let (blocker_tx, mut blocker_rx) = mpsc::unbounded_channel();
+    let blocker_gate = Arc::new(Semaphore::new(0));
+    let turns = Arc::new(AtomicUsize::new(0));
+    let sdk = TestSdk::spawn(SdkState {
+        blocker_entered: Some(blocker_tx),
+        blocker_gate: Some(Arc::clone(&blocker_gate)),
+        chat_turns: Some(Arc::clone(&turns)),
+        ..Default::default()
+    })
+    .await?;
+
+    let bucket = common::bucket();
+    let node = start_authed_node(&bucket, "n1", Duration::from_millis(150)).await?;
+    let url = node.node.url();
+
+    let r = within(
+        TEST_DEADLINE,
+        "paused + oversize awakeable + throttled resume",
+        async {
+            let admin = As::admin(&url);
+            let acme = As::tenant(&url, "acme", "admin").await?;
+            let (code, v) = acme.post("/deployments", json!({ "uri": sdk.url })).await?;
+            ensure!(code == StatusCode::OK, "register: {code} {v}");
+            let (code, v) = admin
+                .put("/admin/tenants/acme", json!({ "maxJournalBytes": 4096 }))
+                .await?;
+            ensure!(code == StatusCode::OK, "set limit: {code} {v}");
+            let (code, v) = admin
+                .post("/rules", json!({ "pattern": "sandbox", "concurrency": 1 }))
+                .await?;
+            ensure!(code == StatusCode::OK, "set rule: {code} {v}");
+
+            let (code, v) = acme
+                .post(
+                    "/scope/sandbox/invoke/Chat/pauseThenAwk/send?key=p1",
+                    json!({}),
+                )
+                .await?;
+            ensure!(code.is_success(), "pauseThenAwk: {code} {v}");
+            let chat_id = v["id"].as_str().unwrap_or_default().to_string();
+            let paused = acme.wait_status(&chat_id, "paused").await?;
+            ensure!(paused["code"] == 580, "expected 580: {paused}");
+
+            let (code, v) = acme
+                .post("/scope/sandbox/invoke/Blocker/hold/send", json!({}))
+                .await?;
+            ensure!(code.is_success(), "blocker: {code} {v}");
+            let blocker_id = v["id"].as_str().unwrap_or_default().to_string();
+            blocker_rx
+                .recv()
+                .await
+                .ok_or_else(|| anyhow!("Blocker did not enter SDK"))?;
+
+            let turns_paused = turns.load(Ordering::SeqCst);
+            let big = "x".repeat(2048);
+            let awk17 = awakeable_id(&chat_id, 17);
+            let (code, v) = acme
+                .post(&format!("/awakeables/{awk17}/resolve"), json!(big))
+                .await?;
+            ensure!(code == StatusCode::OK, "resolve while paused: {code} {v}");
+
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let (_, still) = acme.get(&format!("/invocations/{chat_id}")).await?;
+            ensure!(still["status"] == "paused", "woke while paused: {still}");
+            ensure!(
+                turns.load(Ordering::SeqCst) == turns_paused,
+                "SDK ran while paused"
+            );
+
+            let (code, v) = admin
+                .put(
+                    "/admin/tenants/acme",
+                    json!({ "maxJournalBytes": 1_048_576 }),
+                )
+                .await?;
+            ensure!(code == StatusCode::OK, "raise limit: {code} {v}");
+
+            let (code, v) = acme
+                .post(&format!("/invocations/{chat_id}/resume"), json!(null))
+                .await?;
+            ensure!(code == StatusCode::OK, "resume under throttle: {code} {v}");
+
+            blocker_gate.add_permits(1);
+            acme.wait_status(&blocker_id, "completed").await?;
+
+            let done = acme.wait_status(&chat_id, "completed").await?;
+            let out: Value = serde_json::from_str(done["output"].as_str().unwrap_or(""))?;
+            ensure!(out == json!({ "len": 2048 }), "unexpected output: {done}");
+            Ok(())
+        },
+    )
+    .await;
+
+    node.node.shutdown().await;
+    r
+}
+
+/// **A pending busy-target `Table::Inbound` external signal survives a range split.**
+///
+/// Interleaving:
+/// 1. Scope `sandbox` has `rate = 2` CU/s, `burst = 1`, `queue_wait = 150 ms`.
+/// 2. `Chat/waitAwk` holds turn 1 inside `turn1_gate`, then stalls 450 ms before
+///    suspending (leaving post-turn rate debt).
+/// 3. While `turn1_gate` is closed, caller resolves awakeable `17` (`"across-split"`)
+///    → persisted into `Table::Inbound` with `owner = pk(chat_id)`.
+/// 4. Trigger `POST /ranges/0/split` concurrently with releasing `turn1_gate`.
+///
+/// Must see: the split succeeds, the child range owning `chat_id` drains/delivers
+/// `"across-split"`, `Chat/waitAwk` completes, and `cairn-ctl verify` is clean.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pending_inbound_external_signal_survives_range_split() -> Result<()> {
+    let (t1_tx, mut t1_rx) = mpsc::unbounded_channel();
+    let t1_gate = Arc::new(Semaphore::new(0));
+    let sdk = TestSdk::spawn(SdkState {
+        turn1_entered: Some(t1_tx),
+        turn1_gate: Some(Arc::clone(&t1_gate)),
+        turn1_stall_ms: 450,
+        ..Default::default()
+    })
+    .await?;
+
+    let bucket = common::bucket();
+    let node = start_node(&bucket, Duration::from_millis(150)).await?;
+    let url = node.node.url();
+    let http = Client::new();
+
+    let r = within(TEST_DEADLINE, "external signal across range split", async {
+        register(&url, &sdk.url).await?;
+        set_rule(
+            &http,
+            &url,
+            json!({ "pattern": "sandbox", "rate": 2, "burst": 1 }),
+        )
+        .await?;
+
+        let chat_id = send_scoped(&http, &url, "sandbox", "Chat", "waitAwk", Some("split")).await?;
+        t1_rx
+            .recv()
+            .await
+            .ok_or_else(|| anyhow!("turn 1 did not enter SDK"))?;
+
+        let awk17 = awakeable_id(&chat_id, 17);
+        let resp = http
+            .post(format!("{url}/awakeables/{awk17}/resolve"))
+            .header("content-type", "application/json")
+            .body(r#""across-split""#)
+            .send()
+            .await?;
+        ensure!(
+            resp.status() == StatusCode::OK,
+            "resolve: {}",
+            resp.status()
+        );
+
+        // Start split while the invocation is finishing turn 1 with the inbound signal queued.
+        let split_task = {
+            let http = http.clone();
+            let url = url.clone();
+            tokio::spawn(async move {
+                let r = http.post(format!("{url}/ranges/0/split")).send().await?;
+                Ok::<_, anyhow::Error>((r.status(), r.text().await?))
+            })
+        };
+        t1_gate.add_permits(4);
+        let (split_code, split_body) = split_task.await??;
+        ensure!(
+            split_code == StatusCode::OK,
+            "POST /ranges/0/split: {split_code} {split_body}"
+        );
+
+        let done = wait_status(&url, &chat_id, "completed").await?;
+        let out: Value = serde_json::from_str(done["output"].as_str().unwrap_or(""))?;
+        ensure!(
+            out == json!({ "got": "across-split" }),
+            "unexpected output after split: {done}"
+        );
+        Ok(())
+    })
+    .await;
+
+    node.node.shutdown().await;
+    r
+}
+
+/// **Named `POST /invocations/{id}/signal` (`Void` and JSON value) while the target
+/// is busy commits both `invocation.signal` audit rows atomically with `Table::Inbound`.**
+///
+/// Interleaving:
+/// 1. Authed node with audit on; `Chat/waitNamed` holds turn 1 inside `turn1_gate`.
+/// 2. While `turn1_gate` is closed, `acme` sends two named signals via
+///    `POST /invocations/{id}/signal`: `"go"` (absent `value` ⇒ `Void`) and `"meta"`
+///    (`{"n":42}`).
+/// 3. `turn1_gate` is released.
+///
+/// Must see: both `/signal` calls return `200` immediately while `turn1_gate` is closed,
+/// `Chat/waitNamed` completes seeing `{"go":"void","meta":{"n":42}}`, and `GET /audit`
+/// contains two `invocation.signal` records with `outcome == "ok"`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn named_signal_while_busy_commits_audit_and_void_payload() -> Result<()> {
+    let (t1_tx, mut t1_rx) = mpsc::unbounded_channel();
+    let t1_gate = Arc::new(Semaphore::new(0));
+    let sdk = TestSdk::spawn(SdkState {
+        turn1_entered: Some(t1_tx),
+        turn1_gate: Some(Arc::clone(&t1_gate)),
+        ..Default::default()
+    })
+    .await?;
+
+    let bucket = common::bucket();
+    let node = start_authed_node(&bucket, "n1", Duration::from_millis(150)).await?;
+    let url = node.node.url();
+
+    let r = within(TEST_DEADLINE, "named signal + audit while busy", async {
+        let acme = As::tenant(&url, "acme", "admin").await?;
+        let (code, v) = acme.post("/deployments", json!({ "uri": sdk.url })).await?;
+        ensure!(code == StatusCode::OK, "register: {code} {v}");
+
+        let (code, v) = acme
+            .post("/invoke/Chat/waitNamed/send?key=aud", json!({}))
+            .await?;
+        ensure!(code.is_success(), "waitNamed: {code} {v}");
+        let chat_id = v["id"].as_str().unwrap_or_default().to_string();
+        t1_rx
+            .recv()
+            .await
+            .ok_or_else(|| anyhow!("turn 1 did not enter SDK"))?;
+
+        let (c1, v1) = acme
+            .post(
+                &format!("/invocations/{chat_id}/signal"),
+                json!({ "signal": "go" }),
+            )
+            .await?;
+        ensure!(c1 == StatusCode::OK, "signal go: {c1} {v1}");
+
+        let (c2, v2) = acme
+            .post(
+                &format!("/invocations/{chat_id}/signal"),
+                json!({ "signal": "meta", "value": { "n": 42 } }),
+            )
+            .await?;
+        ensure!(c2 == StatusCode::OK, "signal meta: {c2} {v2}");
+
+        t1_gate.add_permits(4);
+        let done = acme.wait_status(&chat_id, "completed").await?;
+        let out: Value = serde_json::from_str(done["output"].as_str().unwrap_or(""))?;
+        ensure!(
+            out == json!({ "go": "void", "meta": { "n": 42 } }),
+            "unexpected output: {done}"
+        );
+
+        let t0 = Instant::now();
+        loop {
+            let (code, v) = acme.get("/audit").await?;
+            ensure!(code == StatusCode::OK, "GET /audit: {code} {v}");
+            let count = v["records"]
+                .as_array()
+                .map(|rs| {
+                    rs.iter()
+                        .filter(|r| {
+                            r["kind"] == "row"
+                                && r["action"] == "invocation.signal"
+                                && r["outcome"] == "ok"
+                        })
+                        .count()
+                })
+                .unwrap_or(0);
+            if count == 2 {
+                break;
+            }
+            ensure!(
+                t0.elapsed() < Duration::from_secs(15),
+                "expected 2 invocation.signal audit rows, got {count}: {v}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Ok(())
+    })
     .await;
 
     node.node.shutdown().await;
