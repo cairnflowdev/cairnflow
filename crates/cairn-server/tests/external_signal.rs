@@ -376,7 +376,6 @@ fn awakeable_id(inv_id: &str, idx: u32) -> String {
 /// Before the fix: `/resolve` waited `queue_wait`, hit `throttled()`, dropped
 /// `Wake::Signal`, returned `200`, and `Chat/waitAwk` stayed `suspended` forever.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "red until durable external-signal delivery"]
 async fn awakeable_resolve_survives_budget_throttle_without_dropping_signal() -> Result<()> {
     let (blocker_tx, mut blocker_rx) = mpsc::unbounded_channel();
     let blocker_gate = Arc::new(Semaphore::new(0));
@@ -473,7 +472,6 @@ async fn awakeable_resolve_survives_budget_throttle_without_dropping_signal() ->
 /// `queue_wait` slices, hit `throttled()`, dropped both signals, returned `200`,
 /// and `Chat/waitTwoAwk` stayed `suspended` forever.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "red until durable external-signal delivery"]
 async fn concurrent_awakeable_resolves_while_target_running_do_not_block_or_drop() -> Result<()> {
     let (t1_tx, mut t1_rx) = mpsc::unbounded_channel();
     let t1_gate = Arc::new(Semaphore::new(0));
@@ -569,7 +567,6 @@ async fn concurrent_awakeable_resolves_while_target_running_do_not_block_or_drop
 /// `turn2_gate` (not waiting for turn 2 to complete); releasing `turn2_gate`
 /// afterwards lets `Chat/waitAwk` complete.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "red until durable external-signal delivery"]
 async fn awakeable_resolve_returns_immediately_without_waiting_for_resumed_turn() -> Result<()> {
     let (t2_tx, mut t2_rx) = mpsc::unbounded_channel();
     let t2_gate = Arc::new(Semaphore::new(0));
@@ -644,7 +641,6 @@ async fn awakeable_resolve_returns_immediately_without_waiting_for_resumed_turn(
 /// Before the fix: `throttled()` dropped `CANCEL` and `Chat/waitCancel` stayed
 /// `suspended` forever.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "red until durable external-signal delivery"]
 async fn cancel_signal_does_not_drop_cancel_when_throttled() -> Result<()> {
     let (blocker_tx, mut blocker_rx) = mpsc::unbounded_channel();
     let blocker_gate = Arc::new(Semaphore::new(0));

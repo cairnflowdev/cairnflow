@@ -220,6 +220,30 @@ impl<S: RangeStore> Engine<S> {
         Ok(())
     }
 
+    /// Enqueues an external signal (from HTTP `/awakeables/*` or
+    /// `/invocations/{id}/signal`) into `Table::Inbound` when the target
+    /// invocation's lock is busy.
+    ///
+    /// Each call gets a unique `(owner, InboundKind::Signal, target, seq as u32)`
+    /// key so concurrent awakeables or named signals arriving while the target is
+    /// mid-turn never overwrite one another, while `sender = target` keeps
+    /// `owner` in the target's range (split/merge safe) and lets `row_owner`
+    /// attribute the row to the target's tenant (purge safe). Any staged signal
+    /// audit row commits atomically with the inbound row.
+    pub async fn enqueue_external_signal(&mut self, mut ds: DeliverSignal) -> Result<()> {
+        let seq = self.next_message_seq().await?;
+        ds.sender = ds.target;
+        ds.entry_index = seq as u32;
+        let owner = partition_key_of(&ds.target);
+        let msg = InterPartition::Signal(ds);
+        let (kind, id, completion_id) = msg.inbound_key();
+        let mut muts = Mutations::new();
+        self.take_audit_for_signal(&id, &mut muts);
+        muts.push_inbound(owner, seq, kind, &id, completion_id, &msg.encode());
+        self.writer.commit(muts).await?;
+        Ok(())
+    }
+
     /// Unprocessed cross-partition messages, **from the cursor on**, in order of
     /// receipt. Stale index rows are cleaned up, not returned.
     pub async fn inbound_from(

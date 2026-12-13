@@ -29,23 +29,43 @@ pub async fn cancel_signal<'c>(
     // CANCEL into its own journal right away, and the delivery below — when the lock is
     // released — finds the identity already present.
     ctx.live.ask_cancel(&id);
-    external_signal(
-        engine,
-        ctx,
-        id,
-        cairn_engine::SignalId::Idx(pb::BuiltInSignal::Cancel as u32),
-        CompletionPayload::Void,
-        duty,
-    )
-    .await
+    let Some(status) = engine.status(&id).await? else {
+        duty.ack();
+        return Ok(None);
+    };
+    if status.is_terminal() {
+        duty.ack();
+        return Ok(Some(status));
+    }
+    let ds = cairn_engine::DeliverSignal {
+        target: id,
+        sender: id,
+        entry_index: 0,
+        signal: cairn_engine::SignalId::Idx(pb::BuiltInSignal::Cancel as u32),
+        result: CompletionPayload::Void,
+        tenant: cairn_engine::wire_tenant(engine.tenant_of(&id).await?.as_ref()),
+    };
+    deliver_signal_and_drive(engine, ctx, ds, Source::None, duty).await?;
+    // The end (if the SDK finishes within this turn) must reach the waiters immediately.
+    wait_spawned_signals(engine, ctx).await?;
+    sync_outbox_of(engine, ctx, id).await?;
+    engine.status(&id).await.map_err(Into::into)
 }
 
-/// Deliver a signal **from outside the system** to a waiting invocation.
+/// Deliver a signal **from outside the system** to an invocation.
 ///
-/// The door for an outside system to wake a workflow: a webhook, a callback, a human
-/// pressing an approve button. [`cancel_signal`] is now just the special case of this
-/// function with `Idx(CANCEL)` — it already was "send a signal from outside", only boxed
-/// into exactly one signal.
+/// The door for an outside system to wake a workflow: an awakeable resolve/reject,
+/// a webhook, a callback, a human pressing an approve button.
+///
+/// **Durable first, asynchronous resume**: never blocks on the target's running turn
+/// or synchronously executes the resumed SDK turn, and never drops the signal when
+/// the target's scope or tenant is throttled on budget:
+/// - If the target's invocation lock is free, writes the signal into the journal
+///   in place (atomically with `suspended → running` and the audit row) and hands
+///   the invocation to `ctx.runner` (parked as a `Ticket` if throttled).
+/// - If the target is mid-turn (lock busy), enqueues a durable `InboundKind::Signal`
+///   row in `Table::Inbound` (and marks the lock wanted so releasing it kicks the
+///   drainer immediately), then returns once the write is durable.
 ///
 /// Returns `None` = no such invocation; a terminal state = returned as is, treated as a
 /// no-op (delivering a notification to a finished invocation would run it again).
@@ -67,23 +87,49 @@ pub async fn external_signal<'c>(
     }
     let ds = cairn_engine::DeliverSignal {
         target: id,
-        // The sender is an outside system, not an invocation — sender/entry_index only
-        // serve as the queue key, and a direct delivery (`Source::None`) has no queue row.
-        // The real dedupe is in the machine: a signal identity already seen makes the later
-        // delivery a no-op — so webhook retries are safe.
         sender: id,
         entry_index: 0,
         signal,
         result: value,
-        // A human's signal: ingress has already checked the tenant (`ensure_visible`); this
-        // path does not go through the gate of `settle_signal_local`.
         tenant: cairn_engine::wire_tenant(engine.tenant_of(&id).await?.as_ref()),
     };
-    deliver_signal_and_drive(engine, ctx, ds, Source::None, duty).await?;
-    // The end (if the SDK finishes within this turn) must reach the waiters immediately.
-    wait_spawned_signals(engine, ctx).await?;
-    sync_outbox_of(engine, ctx, id).await?;
-    engine.status(&id).await.map_err(Into::into)
+    if let Some(guard) = ctx.locks.try_invocation(id) {
+        let audit = ctx.audit_begin_signal(engine, id).await;
+        let plan = arrived(engine, ctx, id, lc::WakeKind::Signal, None)
+            .await?
+            .plan;
+        if plan.wake == lc::WakeWrite::Discard {
+            audit_end(engine, ctx, audit, &id, "noop").await?;
+            drop(guard);
+            duty.ack();
+            return engine.status(&id).await.map_err(Into::into);
+        }
+        let mut inv = engine.load(id, params_for(&id)).await?;
+        engine.step(&mut inv, Event::Start).await?;
+        engine
+            .deliver_signal(
+                &mut inv,
+                cairn_engine::signal_notification(&ds),
+                Source::None,
+            )
+            .await?;
+        audit_end(engine, ctx, audit, &id, "noop").await?;
+        drop(guard);
+        if plan.ram.handout.is_some() {
+            ctx.runner.queue(id);
+        }
+        duty.ack();
+        return engine.status(&id).await.map_err(Into::into);
+    }
+    // Target is mid-turn (`try_invocation` already recorded `id` in `Locks::wanted` so
+    // releasing the turn's lock kicks the drainer): persist durably into `Table::Inbound`
+    // and return once durable, without blocking on the running turn.
+    let audit = ctx.audit_begin_signal(engine, id).await;
+    engine.enqueue_external_signal(ds).await?;
+    drop(audit);
+    ctx.drainer.nudge();
+    duty.ack();
+    Ok(Some(status))
 }
 
 /// Name of the outcome of a human command for its own audit record commit (an action that
