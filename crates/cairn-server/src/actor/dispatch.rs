@@ -522,23 +522,15 @@ async fn on_new(
             }
         }
         Reply::Submit(tx) => {
-            // Answer **right here** — the invocation is durable (`finish` itself forced it),
-            // so the id given to the client can be looked up. The running part happens
-            // behind the caller's back.
+            // Answer **right here** — the invocation is durable (`finish_held` itself forced it),
+            // so the id given to the client can be looked up. Release `InvGuard` and hand off
+            // to `ctx.runner` so queued `/send` waiters park a `Ticket` without blocking admin
+            // `cancel`/`migrate`/`restart`.
             sh.finish_held(tx, Ok(InvokeOutcome::Waiting), &mut engine)
                 .await;
-            // From here there is nobody left to report an error to. Log it and leave it to
-            // the reschedule-and-rerun path — the same place every other background path
-            // relies on.
-            if let Err(e) =
-                turn::finish_invocation(&mut engine, &ctx, id, &mut guard, &mut duty).await
-            {
-                if e.is_fenced() {
-                    sh.fenced.notify_one();
-                } else {
-                    tracing::warn!(error = %e, "first turn of /send failed, retrying");
-                }
-            }
+            drop(guard);
+            ctx.runner.queue(id);
+            duty.ack();
         }
     }
 }
@@ -855,8 +847,13 @@ async fn on_complete_promise(
         // **Wait, do not drain ourselves.** Draining here would create a second reader,
         // i.e. reopen exactly the class of bugs the single reader closes — see
         // [`crate::drainer`].
-        let deployments = sh.registry.snapshot();
-        turn::sync_outbox(&mut engine, &sh.ctx(&deployments)).await?;
+        if matches!(
+            outcome,
+            cairn_engine::PromiseOutcome::Completed { woken } if woken > 0
+        ) {
+            let deployments = sh.registry.snapshot();
+            turn::sync_outbox(&mut engine, &sh.ctx(&deployments)).await?;
+        }
         Ok(outcome)
     }
     .await;

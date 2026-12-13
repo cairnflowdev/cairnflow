@@ -28,12 +28,16 @@ pub async fn cancel_signal<'c>(
     // whole chain of RR turns resolved in place. Ring the bell first: the turn delivers
     // CANCEL into its own journal right away, and the delivery below — when the lock is
     // released — finds the identity already present.
-    ctx.live.ask_cancel(&id);
+    let rung = ctx.live.ask_cancel(&id);
     let Some(status) = engine.status(&id).await? else {
+        let audit = ctx.audit_begin_signal(engine, id).await;
+        audit_end(engine, ctx, audit, &id, "not_found").await?;
         duty.ack();
         return Ok(None);
     };
     if status.is_terminal() {
+        let audit = ctx.audit_begin_signal(engine, id).await;
+        audit_end(engine, ctx, audit, &id, if rung { "ok" } else { "noop" }).await?;
         duty.ack();
         return Ok(Some(status));
     }
@@ -45,7 +49,20 @@ pub async fn cancel_signal<'c>(
         result: CompletionPayload::Void,
         tenant: cairn_engine::wire_tenant(engine.tenant_of(&id).await?.as_ref()),
     };
-    deliver_signal_and_drive(engine, ctx, ds, Source::None, duty).await?;
+    match deliver_signal_and_drive(engine, ctx, ds, Source::None, rung, duty).await {
+        Ok(()) => {}
+        Err(e) if e.is_fenced() => return Err(e),
+        // `CANCEL` is already durable in `sys_journal`: with a dead/failing SDK the
+        // invocation stays non-terminal and the caller gets `200 { cancelled: false }`
+        // (matching the doc contract — hard cancel remains the escape hatch).
+        Err(e) => {
+            tracing::warn!(
+                invocation = %hex(&id),
+                error = %e,
+                "cooperative cancel turn failed; CANCEL is durable"
+            );
+        }
+    }
     // The end (if the SDK finishes within this turn) must reach the waiters immediately.
     wait_spawned_signals(engine, ctx).await?;
     sync_outbox_of(engine, ctx, id).await?;
@@ -78,10 +95,14 @@ pub async fn external_signal<'c>(
     duty: &mut WakeDuty,
 ) -> Result<Option<InvocationStatus>> {
     let Some(status) = engine.status(&id).await? else {
+        let audit = ctx.audit_begin_signal(engine, id).await;
+        audit_end(engine, ctx, audit, &id, "not_found").await?;
         duty.ack();
         return Ok(None);
     };
     if status.is_terminal() {
+        let audit = ctx.audit_begin_signal(engine, id).await;
+        audit_end(engine, ctx, audit, &id, "noop").await?;
         duty.ack();
         return Ok(Some(status));
     }
@@ -106,16 +127,17 @@ pub async fn external_signal<'c>(
         }
         let mut inv = engine.load(id, params_for(&id)).await?;
         engine.step(&mut inv, Event::Start).await?;
-        engine
+        let delivered = !engine
             .deliver_signal(
                 &mut inv,
                 cairn_engine::signal_notification(&ds),
                 Source::None,
             )
-            .await?;
+            .await?
+            .is_empty();
         audit_end(engine, ctx, audit, &id, "noop").await?;
         drop(guard);
-        if plan.ram.handout.is_some() {
+        if delivered && plan.ram.handout.is_some() {
             ctx.runner.queue(id);
         }
         duty.ack();
@@ -124,11 +146,14 @@ pub async fn external_signal<'c>(
     // Target is mid-turn (`try_invocation` already recorded `id` in `Locks::wanted` so
     // releasing the turn's lock kicks the drainer): persist durably into `Table::Inbound`
     // and return once durable, without blocking on the running turn.
+    // Ack our duty before the write: the running turn owns its own `WakeDuty`, so a
+    // transient store error here returns 5xx to the caller without striking `InfraStuck`
+    // on the healthy running target.
+    duty.ack();
     let audit = ctx.audit_begin_signal(engine, id).await;
     engine.enqueue_external_signal(ds).await?;
     drop(audit);
     ctx.drainer.nudge();
-    duty.ack();
     Ok(Some(status))
 }
 
@@ -168,8 +193,22 @@ pub async fn resume<'c>(
     };
     // Count again from zero (`Turn::reset`): an operator unstalling means "retry from the
     // new state", and carrying the failure count of the old world would make the new turn
-    // pay for an incident that has already been handled.
-    drive(engine, ctx, id, None, &mut guard, turn, duty).await?;
+    // pay for an incident that has already been handled. Cap the slot wait at `QUEUE_GRACE`
+    // so contested resumes release `InvGuard` and hand off to `ctx.runner` instead of
+    // stalling for `PERMIT_WAIT_CAP` or blocking hard `/cancel`.
+    match drive_or_handoff(engine, ctx, id, &mut guard, turn, QUEUE_GRACE, duty).await {
+        Ok(_) => {}
+        Err(e) if e.is_fenced() => return Err(e),
+        // `Paused -> Running` is already durable and `drive_or_handoff` left a retry or
+        // rescue mark: report `200 Resumed` rather than `500` (retrying would hit 409).
+        Err(e) => {
+            tracing::warn!(
+                invocation = %hex(&id),
+                error = %e,
+                "resumed turn failed; invocation stays running and will retry"
+            );
+        }
+    }
     drop(guard.take());
     wait_spawned_signals(engine, ctx).await?;
     sync_outbox_of(engine, ctx, id).await?;
@@ -199,12 +238,15 @@ pub async fn cancel<'c>(
     // round, the next one could start its turn while the cancelled one's entry is still in
     // the lock-holding stage, which recovery on becoming leader would read as "two holders
     // at once".
+    let before_outbox = engine.outbox_high_water().await?;
     let outcome = life::cancel(engine, ctx, id, "invocation cancelled via the admin API").await?;
     audit_end(engine, ctx, audit, &id, outcome_name(&outcome)).await?;
     if !matches!(outcome, cairn_engine::CancelOutcome::Cancelled) {
         return Ok(outcome);
     }
     drop(guard.take());
-    sync_outbox(engine, ctx).await?;
+    if engine.outbox_high_water().await? > before_outbox {
+        sync_outbox(engine, ctx).await?;
+    }
     Ok(outcome)
 }

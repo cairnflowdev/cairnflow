@@ -1892,7 +1892,6 @@ async fn mid_bidi_suspension_still_bills_sdk_work_cu() -> Result<()> {
 /// re-suspends waiting on 18, re-posting `/awakeables/{awk17}/resolve` must not transition
 /// `suspended -> running` or trigger a wasted SDK turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "red until deliver_signal skips wake on duplicate signal"]
 async fn duplicate_external_signal_does_not_wake_suspended_invocation() -> Result<()> {
     let turns = Arc::new(AtomicUsize::new(0));
     let sdk = TestSdk::spawn(SdkState {
@@ -1973,7 +1972,6 @@ async fn duplicate_external_signal_does_not_wake_suspended_invocation() -> Resul
 /// return `200` promptly (not stall for 10s), and release `InvGuard` so hard `/cancel`
 /// succeeds immediately while `Blocker/hold` is still running.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "red until turn::resume hands off to runner past QUEUE_GRACE"]
 async fn resume_behind_busy_cap_returns_promptly_and_allows_hard_cancel() -> Result<()> {
     let (blocker_tx, mut blocker_rx) = mpsc::unbounded_channel();
     let blocker_gate = Arc::new(Semaphore::new(0));
@@ -2050,7 +2048,6 @@ async fn resume_behind_busy_cap_returns_promptly_and_allows_hard_cancel() -> Res
 /// Once `paused -> running` is durably committed, an SDK transport failure must not make
 /// `/resume` return HTTP `500` (which fools operators into retrying and getting `409`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "red until turn::resume swallows post-commit non-fenced SDK errors"]
 async fn resume_with_dead_sdk_returns_200_not_500() -> Result<()> {
     let sdk = TestSdk::spawn(SdkState::default()).await?;
 
@@ -2088,7 +2085,6 @@ async fn resume_with_dead_sdk_returns_200_not_500() -> Result<()> {
 /// **`POST /invocations/{id}/cancel?mode=signal` with a dead SDK returns `200 { cancelled: false }`
 /// (not `500`), persists `CANCEL` in `sys_journal`, and does not bump `cancelled` metric.**
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "red until cancel_signal returns 200 on non-fenced SDK errors and only bumps metric on terminal"]
 async fn cancel_signal_with_dead_sdk_returns_200_not_500_and_does_not_bump_metric() -> Result<()> {
     let sdk = TestSdk::spawn(SdkState::default()).await?;
 
@@ -2152,7 +2148,6 @@ async fn cancel_signal_with_dead_sdk_returns_200_not_500_and_does_not_bump_metri
 /// **`/send` and post-grace `/invoke` queued behind a busy VO lock release `InvGuard`
 /// so hard `/cancel` answers immediately on the same leader (no restart required).**
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "red until /send and post-grace /invoke hand off to runner instead of holding InvGuard"]
 async fn send_and_invoke_queued_behind_vo_lock_can_be_cancelled_immediately() -> Result<()> {
     use common::fake_sdk::{FakeSdk, Step};
     let sdk = FakeSdk::builder()

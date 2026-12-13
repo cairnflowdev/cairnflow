@@ -930,6 +930,12 @@ impl InvocationMachine {
         fx
     }
 
+    /// Whether this invocation has already journaled a signal with `identity` (used by the
+    /// engine to skip waking a `suspended` invocation on duplicate signal delivery).
+    pub fn has_seen_signal(&self, identity: &pb::signal_notification_message::SignalId) -> bool {
+        self.signals_seen.contains(identity)
+    }
+
     /// A signal from outside. Journal it + send it down to the SDK; a duplicate
     /// is silently ignored — the source is at-least-once, so "already seen" is
     /// not an error.

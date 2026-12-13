@@ -25,6 +25,7 @@ pub(super) async fn deliver_signal_and_drive<'c>(
     ctx: &Ctx<'c>,
     ds: cairn_engine::DeliverSignal,
     source: Source,
+    rung_live_cancel: bool,
     duty: &mut WakeDuty,
 ) -> Result<()> {
     let mut guard = Some(ctx.locks.invocation(engine, ds.target).await);
@@ -35,7 +36,8 @@ pub(super) async fn deliver_signal_and_drive<'c>(
         None | Some(InvocationStatus::Completed(_)) | Some(InvocationStatus::Failed { .. })
     );
     if target_gone {
-        super::audit_end(engine, ctx, audit, &ds.target, "noop").await?;
+        let outcome = if rung_live_cancel { "ok" } else { "noop" };
+        super::audit_end(engine, ctx, audit, &ds.target, outcome).await?;
         match source {
             Source::SignalOutbox { key } => engine.drop_signal(key).await?,
             Source::Inbound { key } => engine.drop_inbound(key).await?,
@@ -52,7 +54,8 @@ pub(super) async fn deliver_signal_and_drive<'c>(
     engine
         .deliver_signal(&mut inv, cairn_engine::signal_notification(&ds), source)
         .await?;
-    super::audit_end(engine, ctx, audit, &ds.target, "noop").await?;
+    let fallback = if rung_live_cancel { "ok" } else { "noop" };
+    super::audit_end(engine, ctx, audit, &ds.target, fallback).await?;
     drive(
         engine,
         ctx,
@@ -106,11 +109,12 @@ pub(super) async fn settle_signal_local<'c>(
     };
     let mut inv = engine.load(ds.target, params_for(&ds.target)).await?;
     engine.step(&mut inv, Event::Start).await?;
-    engine
+    let delivered = !engine
         .deliver_signal(&mut inv, cairn_engine::signal_notification(&ds), source)
-        .await?;
+        .await?
+        .is_empty();
     drop(guard);
-    if plan.ram.handout.is_some() {
+    if delivered && plan.ram.handout.is_some() {
         ctx.runner.queue(ds.target);
     }
     Ok(())

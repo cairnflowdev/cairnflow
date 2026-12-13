@@ -161,6 +161,12 @@ pub async fn finish_invocation_notifying<'c>(
 ) -> Result<InvokeOutcome> {
     let outcome = drive_client(engine, ctx, id, guard, on_queued, duty).await?;
 
+    // Handed off to `ctx.runner` after `QUEUE_GRACE`: no turn ran yet and the caller already
+    // received its early `202`/`429`, so skip draining and status re-reads.
+    if guard.is_none() && matches!(outcome, InvokeOutcome::Waiting) {
+        return Ok(outcome);
+    }
+
     // The reschedule was already set by `drive`; all that is left here is answering the client.
     if let InvokeOutcome::Retry { .. } = outcome {
         return Ok(outcome);
