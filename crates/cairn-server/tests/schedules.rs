@@ -973,7 +973,6 @@ async fn schedule_list_spends_the_read_budget() -> Result<()> {
 /// `next_at` or creating a `deployment: None` run that permanently fails 404. Once the
 /// deployment registers, the next tick fires that exact mark to completion.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "red until Source::Schedule checks deployment/handler"]
 async fn unregistered_schedule_holds_until_deployment_arrives() -> Result<()> {
     let sdk = FakeSdk::builder()
         .service("Report", "build", vec![Step::output("ok")])
@@ -1043,7 +1042,6 @@ async fn unregistered_schedule_holds_until_deployment_arrives() -> Result<()> {
 /// **Schedule due scan advances past held heads:** 32 held schedules at the head of
 /// `Index::ScheduleDue` must not starve a 33rd healthy due schedule behind them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "red until fire_due paginates past held schedules with a cursor"]
 async fn held_schedules_at_head_do_not_starve_later_due_schedules() -> Result<()> {
     let sdk = FakeSdk::builder()
         .service("Report", "build", vec![Step::output("ok")])
@@ -1116,7 +1114,6 @@ async fn held_schedules_at_head_do_not_starve_later_due_schedules() -> Result<()
 /// with the same `Idempotency-Key` on a keyed (cross-range) schedule must return
 /// `created: false` and must not double-count `fired` or duplicate `last`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "red until cross-range manual schedule trigger deduplicates retries"]
 async fn cross_range_manual_trigger_is_idempotent() -> Result<()> {
     use reqwest::Method;
     let sdk = FakeSdk::builder()

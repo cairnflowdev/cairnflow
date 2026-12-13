@@ -1125,6 +1125,53 @@ async fn hint_sweep(sh: &Shared) {
     }
 }
 
+/// Per-queue exponential backoff for in-RAM deferrals (`HoldInRam` / transient fire errors).
+///
+/// Expired entries stay in the map across the due scan so a retry that holds again doubles
+/// the previous delay (`1s -> 2s -> 4s -> ... -> 30s`) instead of resetting to `1s`, and
+/// are pruned only *after* a complete due scan evicts queues that are no longer due.
+#[derive(Default)]
+struct QueueDeferrals {
+    entries: std::collections::BTreeMap<InvocationId, (tokio::time::Instant, Duration)>,
+}
+
+impl QueueDeferrals {
+    const INITIAL: Duration = Duration::from_secs(1);
+    const MAX: Duration = Duration::from_secs(30);
+
+    fn is_deferred(&self, id: &InvocationId, now: tokio::time::Instant) -> bool {
+        self.entries.get(id).is_some_and(|(until, _)| *until > now)
+    }
+
+    fn record_backoff(&mut self, id: InvocationId, now: tokio::time::Instant) -> Duration {
+        let prev = self.entries.get(&id).map(|(_, d)| *d);
+        let wait = prev.map_or(Self::INITIAL, |d| (d * 2).min(Self::MAX));
+        self.entries.insert(id, (now + wait, wait));
+        wait
+    }
+
+    fn remove(&mut self, id: &InvocationId) {
+        self.entries.remove(id);
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Evict expired entries after a full due scan: any queue that held again during the
+    /// scan already has `until > now`; entries still at `until <= now` are no longer due.
+    fn prune_expired(&mut self, now: tokio::time::Instant) {
+        self.entries.retain(|_, (until, _)| *until > now);
+    }
+
+    fn next_wake(&self, now: tokio::time::Instant) -> Option<tokio::time::Instant> {
+        self.entries
+            .values()
+            .filter_map(|(u, _)| (*u > now).then_some(*u))
+            .min()
+    }
+}
+
 /// Durable ingestion queue feeder loop (RFC 0001 §5.2): one per leader term, registered in
 /// `TermTasks`. Drains `Index::QueueDue`, drives crash-safe deletion reaping, enforces
 /// `FL-24` in-RAM deferral without head-of-line blocking across tenants, runs periodic
@@ -1136,8 +1183,6 @@ pub(super) async fn queue_feeder_loop(sh: Shared) {
         std::collections::BTreeMap,
     };
 
-    const DEFER_INITIAL: Duration = Duration::from_secs(1);
-    const DEFER_MAX: Duration = Duration::from_secs(30);
     const SCAN_PAGE: usize = 32;
     const MAX_FIRES_PER_PASS: usize = 64;
     const HOUSEKEEPING_EVERY: Duration = Duration::from_secs(60);
@@ -1145,7 +1190,7 @@ pub(super) async fn queue_feeder_loop(sh: Shared) {
     const RECONCILE_STUCK_AFTER: Duration = Duration::from_secs(60);
     const MAX_IDEMP_SCRUB_CHUNKS_PER_TICK: usize = 16;
 
-    let mut deferred: BTreeMap<InvocationId, (tokio::time::Instant, Duration)> = BTreeMap::new();
+    let mut deferred = QueueDeferrals::default();
     let mut reconcile_seen: BTreeMap<InvocationId, tokio::time::Instant> = BTreeMap::new();
     let mut maint_cursor: Option<(u64, InvocationId)> = None;
     let mut cycle_had_more = false;
@@ -1163,7 +1208,6 @@ pub(super) async fn queue_feeder_loop(sh: Shared) {
         let now = sh.clock.now();
         let now_ms = now.wall_ms();
         let now_mono = now.mono;
-        deferred.retain(|_, (until, _)| *until > now_mono);
 
         // Clear the cached wakeup deadline BEFORE scanning so any concurrent commit/resume/
         // completion during or after this scan re-arms `queue_wake` without a lost wakeup.
@@ -1177,6 +1221,7 @@ pub(super) async fn queue_feeder_loop(sh: Shared) {
         if queues_enabled {
             let mut cursor: Option<(u64, InvocationId)> = None;
             let mut fired_in_pass = 0usize;
+            let mut scan_complete = true;
 
             while fired_in_pass < MAX_FIRES_PER_PASS {
                 let due_batch = {
@@ -1190,6 +1235,7 @@ pub(super) async fn queue_feeder_loop(sh: Shared) {
                                 return;
                             }
                             tracing::warn!(error = %ae, "queue_feeder: due scan failed");
+                            scan_complete = false;
                             break;
                         }
                     }
@@ -1203,10 +1249,7 @@ pub(super) async fn queue_feeder_loop(sh: Shared) {
                 }
 
                 for (_, id, _) in due_batch {
-                    if deferred
-                        .get(&id)
-                        .is_some_and(|(until, _)| *until > now_mono)
-                    {
+                    if deferred.is_deferred(&id, now_mono) {
                         continue;
                     }
                     let outcome = {
@@ -1246,9 +1289,7 @@ pub(super) async fn queue_feeder_loop(sh: Shared) {
                             deferred.remove(&id);
                         }
                         Ok(QueueFireOutcome::HoldInRam) => {
-                            let prev = deferred.get(&id).map(|(_, d)| *d);
-                            let wait = prev.map_or(DEFER_INITIAL, |d| (d * 2).min(DEFER_MAX));
-                            deferred.insert(id, (now_mono + wait, wait));
+                            deferred.record_backoff(id, now_mono);
                             crate::metrics::queues::fire("held", 0);
                         }
                         Ok(QueueFireOutcome::RetryNow) => {
@@ -1268,19 +1309,24 @@ pub(super) async fn queue_feeder_loop(sh: Shared) {
                                 error = %e,
                                 "queue fire failed; backing off"
                             );
-                            let prev = deferred.get(&id).map(|(_, d)| *d);
-                            let wait = prev.map_or(DEFER_INITIAL, |d| (d * 2).min(DEFER_MAX));
-                            deferred.insert(id, (now_mono + wait, wait));
+                            deferred.record_backoff(id, now_mono);
                         }
                     }
                     if fired_in_pass >= MAX_FIRES_PER_PASS {
                         sh.queue_wake.wake_now();
+                        scan_complete = false;
                         break;
                     }
                 }
                 if !full_page {
                     break;
                 }
+            }
+            // Evict expired deferral entries only *after* a full due scan: any queue that
+            // was still due and backed off again now has `until > now_mono`, whereas queues
+            // deleted or no longer due still have `until <= now_mono` and are pruned here.
+            if scan_complete {
+                deferred.prune_expired(now_mono);
             }
 
             // Periodic bounded housekeeping: self-healing `QueueInFlight` reconciliation for
@@ -1411,7 +1457,7 @@ pub(super) async fn queue_feeder_loop(sh: Shared) {
         if let Some(due_ms) = sh.queue_wake.get() {
             wake = wake_at(wake, Some(due_ms), now_wait);
         }
-        if let Some(&earliest_defer) = deferred.values().map(|(u, _)| u).min() {
+        if let Some(earliest_defer) = deferred.next_wake(now_wait.mono) {
             wake = wake.min(earliest_defer);
         }
 
@@ -1552,5 +1598,41 @@ mod tests {
         assert_eq!(wake_at(tick, Some(49_000), now), mono);
         assert_eq!(wake_at(tick, Some(50_500), now), tick);
         assert_eq!(wake_at(tick, Some(u64::MAX), now), tick);
+    }
+
+    #[test]
+    fn queue_defer_backoff_grows_exponentially_across_expired_retries() {
+        use super::{Duration, QueueDeferrals};
+        let mut d = QueueDeferrals::default();
+        let q1 = [1u8; 24];
+        let q2 = [2u8; 24];
+        let mut now = tokio::time::Instant::now();
+
+        let mut waits = Vec::new();
+        for _ in 0..6 {
+            assert!(!d.is_deferred(&q1, now));
+            let w = d.record_backoff(q1, now);
+            waits.push(w);
+            assert!(d.is_deferred(&q1, now));
+            d.prune_expired(now);
+            assert_eq!(d.next_wake(now), Some(now + w));
+            now += w;
+        }
+        assert_eq!(
+            waits,
+            vec![
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+                Duration::from_secs(4),
+                Duration::from_secs(8),
+                Duration::from_secs(16),
+                Duration::from_secs(30),
+            ]
+        );
+        // An expired queue not touched during a full scan is evicted cleanly.
+        d.record_backoff(q2, now);
+        now += Duration::from_secs(2);
+        d.prune_expired(now);
+        assert!(d.next_wake(now).is_none());
     }
 }

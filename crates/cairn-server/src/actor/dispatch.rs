@@ -445,7 +445,7 @@ async fn on_new(
                 Ok(
                     A::Created { held: None, .. }
                     | A::Attached { .. }
-                    | A::NotYet
+                    | A::NotYet(_)
                     | A::Rejected(_)
                     | A::Admitted,
                 ) => {

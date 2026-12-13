@@ -1089,22 +1089,37 @@ impl<S: RangeStore> PartitionWriter<S> {
         Ok(out)
     }
 
-    /// Schedules due to fire, in due order: `(due, schedule id, schedule row)`. Stale
-    /// index rows (entity row absent or a different due time) go into `stale`.
+    /// Schedules due to fire at or before `now_ms`, scanning after optional cursor `after`
+    /// (exclusive), in due order: `(due, schedule id, schedule row)`. Stale index rows
+    /// (entity row absent or a different due time) go into `stale`.
     ///
     /// No durable scan floor: a range has few schedules, and this index is also the
-    /// schedule list (paused schedules at `u64::MAX`) — scan from the start and stop at
-    /// the first row not yet due.
-    pub async fn due_schedules(
+    /// schedule list (paused schedules at `u64::MAX`) — scan from `after` (or the start)
+    /// and stop at the first row not yet due.
+    pub async fn due_schedules_after(
         &self,
         now_ms: u64,
+        after: Option<(u64, InvocationId)>,
         limit: usize,
     ) -> Result<Hinted<(u64, InvocationId, bytes::Bytes)>> {
-        let bound = keyspace::ix_schedule_due_upper_bound(now_ms);
-        let mut s = self
-            .scan_prefix(&keyspace::index_prefix(Index::ScheduleDue), false)
-            .await?;
         let mut out = Hinted::default();
+        if limit == 0 {
+            return Ok(out);
+        }
+        let (ix_lo, ix_hi) = keyspace::index_bounds(Index::ScheduleDue);
+        let lo = match after {
+            Some((due, id)) => {
+                let mut k = keyspace::ix_schedule_due(due, &id);
+                k.push(0);
+                k
+            }
+            None => ix_lo,
+        };
+        if lo >= ix_hi {
+            return Ok(out);
+        }
+        let bound = keyspace::ix_schedule_due_upper_bound(now_ms);
+        let mut s = self.scan_range(lo, ix_hi, false).await?;
         while let Some(kv) = s.next().await? {
             if kv.key.as_ref() >= bound.as_slice() || out.rows.len() >= limit {
                 out.next_due = keyspace::parse_ix_schedule_due(&kv.key)
@@ -1128,6 +1143,15 @@ impl<S: RangeStore> PartitionWriter<S> {
             }
         }
         Ok(out)
+    }
+
+    /// Schedules due to fire, in due order: `(due, schedule id, schedule row)`.
+    pub async fn due_schedules(
+        &self,
+        now_ms: u64,
+        limit: usize,
+    ) -> Result<Hinted<(u64, InvocationId, bytes::Bytes)>> {
+        self.due_schedules_after(now_ms, None, limit).await
     }
 
     /// Schedule row `id`: `(next fire time, schedule row)`, or `None`.

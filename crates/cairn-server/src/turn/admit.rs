@@ -77,20 +77,21 @@ pub enum Source<'a> {
     /// A **same-range** firing of a server-side schedule: unkeyed target, deterministic id
     /// `(schedule, mark)` (`cairn_store::schedule_run_id`).
     ///
-    /// The L0 throttle (`Throttle::defer_dispatch`, like a local child call) applies
-    /// **before** the "already exists" check: when throttled that firing **creates
-    /// nothing yet** and the schedule row does not move — the background loop fires that
-    /// mark again on a later tick, it does not skip the mark. The id already exists (fired
-    /// again after a crash, or a duplicate manual firing) ⇒ nothing created. No lock (new
-    /// id, only the range's background loop creates it).
+    /// The non-sticky L0 throttle (`Throttle::defer_background`) and target deployment +
+    /// handler presence check apply **before** creating: when throttled or missing from the
+    /// deployment registry, that firing **creates nothing yet** and the schedule row does not
+    /// move — the background loop fires that mark again on a later tick, it does not skip the
+    /// mark. The id already exists (fired again after a crash, or a duplicate manual firing)
+    /// ⇒ nothing created. No lock (new id, only the range's background loop creates it).
     Schedule,
     /// A **same-range** firing of a durable ingestion queue (RFC 0001 Path A): either a
     /// scoped queue (`D-F1` guarantees `target_pk == queue_pk`) or an unscoped unkeyed queue
     /// (`queue_run_id`, `idempotency_key: None`).
     ///
-    /// Checks `tenant_refusal`, `l0.defer_dispatch`, target deployment + handler existence
-    /// (`NotYet` until deployed, §10.3), non-blocking invocation lock (`NotYet` if busy),
-    /// and deduplicates via workflow id, `holder_of`, or `status(id)`.
+    /// Checks `tenant_refusal`, target deployment + handler existence (`NotYet` until
+    /// deployed, §10.3), non-blocking invocation lock (`NotYet` if busy), and deduplicates via
+    /// workflow id, `holder_of`, or `status(id)`. L0 throttling (`Throttle::defer_background`)
+    /// is checked once at entry in `turn::queue` before any chunk reads or S3 GETs.
     Queue,
 }
 
@@ -136,6 +137,15 @@ pub struct Request<'a> {
     pub root_id: Option<InvocationId>,
 }
 
+/// Why [`Admission::NotYet`] deferred creation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitReason {
+    /// The invocation's lock is busy right now.
+    Lock,
+    /// The target service or handler is not yet in this node's deployment registry.
+    Catalog,
+}
+
 /// The answer of [`admit`].
 pub enum Admission<'c> {
     /// Just created and already queued — **one commit**. `held`: created directly in
@@ -158,7 +168,7 @@ pub enum Admission<'c> {
     /// Not decidable yet — the id lock is busy, or the service is not yet in the node's
     /// deployment registry (the `EXCLUSIVE` decision is fixed at creation, from the
     /// manifest). The row stays.
-    NotYet,
+    NotYet(WaitReason),
     /// The source asks for something that does not exist yet (`400`).
     Rejected(String),
     /// The tenant is `limited`/`suspended` or has hit `max-live=`: its **new** work is
@@ -202,7 +212,7 @@ pub async fn admit<'c>(
         }),
         Source::Ingress { shed } => admit_ingress(engine, ctx, shed, req).await,
         Source::Schedule => {
-            if ctx.l0.defer_dispatch() {
+            if ctx.l0.defer_background() {
                 return Ok(Admission::Shed);
             }
             if engine.status(&req.id).await?.is_some() {
@@ -211,24 +221,33 @@ pub async fn admit<'c>(
                     guard: None,
                 });
             }
-            create(engine, ctx, None, None, req, false).await
-        }
-        Source::Queue => {
-            if ctx.l0.defer_dispatch() {
-                return Ok(Admission::Shed);
-            }
-            // Hold until the target service and handler are deployed (RFC 0001 §10.3).
+            // Hold until the target service and handler are deployed (like `Source::Queue`
+            // and `Source::Inbound`): creating before the registry catches up would stamp
+            // `deployment: None`, advance `next_at`, and fail permanently with 404.
             let Some(dep) = deployment_for(ctx.deployments, req.target) else {
-                return Ok(Admission::NotYet);
+                return Ok(Admission::NotYet(WaitReason::Catalog));
             };
             if dep
                 .handler(&req.target.service, &req.target.handler)
                 .is_none()
             {
-                return Ok(Admission::NotYet);
+                return Ok(Admission::NotYet(WaitReason::Catalog));
+            }
+            create(engine, ctx, None, None, req, false).await
+        }
+        Source::Queue => {
+            // Hold until the target service and handler are deployed (RFC 0001 §10.3).
+            let Some(dep) = deployment_for(ctx.deployments, req.target) else {
+                return Ok(Admission::NotYet(WaitReason::Catalog));
+            };
+            if dep
+                .handler(&req.target.service, &req.target.handler)
+                .is_none()
+            {
+                return Ok(Admission::NotYet(WaitReason::Catalog));
             }
             let Some(g) = ctx.locks.try_invocation(req.id) else {
-                return Ok(Admission::NotYet);
+                return Ok(Admission::NotYet(WaitReason::Lock));
             };
             if workflow {
                 if engine.status(&req.id).await?.is_some() {
@@ -304,7 +323,7 @@ pub async fn admit<'c>(
             // sender can only compute the id, it cannot read whether it already exists.
             if workflow {
                 let Some(g) = try_lock(ctx, busy, req.id) else {
-                    return Ok(Admission::NotYet);
+                    return Ok(Admission::NotYet(WaitReason::Lock));
                 };
                 if engine.status(&req.id).await?.is_some() {
                     // The `573` row is produced by the callee (a shape that predates `admit`).
@@ -333,7 +352,7 @@ pub async fn admit<'c>(
             // the wrong spot) reaching two different drain turns would both see "not there"
             // and both ask for a place in the `EXCLUSIVE` queue.
             let Some(g) = try_lock(ctx, busy, req.id) else {
-                return Ok(Admission::NotYet);
+                return Ok(Admission::NotYet(WaitReason::Lock));
             };
             if engine.status(&req.id).await?.is_some() {
                 return Ok(Admission::Attached {
@@ -343,8 +362,11 @@ pub async fn admit<'c>(
             }
             // A service not yet in this node's registry is **not created yet**: creating
             // before the registry catches up would create *without* queueing by object key.
+            // Keep `req.id` in `busy` so later inbound messages for the same callee
+            // (`Cancel`, `Signal`) do not overtake `StartCall` while the service is unknown.
             if !knows_service(ctx.deployments, req.target, &req.target.service) {
-                return Ok(Admission::NotYet);
+                busy.insert(req.id);
+                return Ok(Admission::NotYet(WaitReason::Catalog));
             }
             create(engine, ctx, Some(g), reply_to.as_ref(), req, false).await
         }

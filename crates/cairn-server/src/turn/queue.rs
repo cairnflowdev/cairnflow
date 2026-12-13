@@ -409,7 +409,7 @@ pub async fn fire_one_queue(
     if engine.tenant_refusal(&tenant).is_some() {
         return Ok(QueueFireOutcome::HoldInRam);
     }
-    if ctx.l0.defer_dispatch() {
+    if ctx.l0.defer_background() {
         return Ok(QueueFireOutcome::HoldInRam);
     }
     let scope = match planned_row.scope.as_deref() {
@@ -599,9 +599,6 @@ pub async fn fire_one_queue(
             return Ok(QueueFireOutcome::RetryNow);
         }
         if engine.tenant_refusal(&tenant).is_some() {
-            return Ok(QueueFireOutcome::HoldInRam);
-        }
-        if ctx.l0.defer_dispatch() {
             return Ok(QueueFireOutcome::HoldInRam);
         }
         if fresh.0.max_in_flight > 0 && fresh.2.in_flight >= fresh.0.max_in_flight {
@@ -1080,7 +1077,7 @@ pub async fn fire_one_queue(
                     more_due_now: attached_due <= now_ms,
                 })
             }
-            Ok(A::Shed | A::NotYet | A::Refused(_)) => Ok(QueueFireOutcome::HoldInRam),
+            Ok(A::Shed | A::NotYet(_) | A::Refused(_)) => Ok(QueueFireOutcome::HoldInRam),
             Ok(A::Rejected(msg)) | Err(ActorError::Rejected(msg)) => {
                 fail_closed(engine, &id, msg, false, now_ms).await
             }
@@ -1168,7 +1165,7 @@ async fn fire_debounced_entry(
     if engine.tenant_refusal(&tenant).is_some() {
         return Ok(QueueFireOutcome::HoldInRam);
     }
-    if ctx.l0.defer_dispatch() {
+    if ctx.l0.defer_background() {
         return Ok(QueueFireOutcome::HoldInRam);
     }
     let scope = match row.scope.as_deref() {
@@ -1494,7 +1491,7 @@ async fn fire_debounced_entry(
                     more_due_now: attached_due <= now_ms,
                 })
             }
-            Ok(A::Shed | A::NotYet | A::Refused(_)) => Ok(QueueFireOutcome::HoldInRam),
+            Ok(A::Shed | A::NotYet(_) | A::Refused(_)) => Ok(QueueFireOutcome::HoldInRam),
             Ok(A::Rejected(msg)) | Err(ActorError::Rejected(msg)) => {
                 fail_closed(engine, &id, msg, false, now_ms).await
             }

@@ -1311,7 +1311,7 @@ async fn outbox_fire<'c>(
             engine.drop_outbox(row).await?;
             Ok(Gathered::Handled)
         }
-        A::Shed | A::NotYet => Ok(Gathered::Left),
+        A::Shed | A::NotYet(_) => Ok(Gathered::Left),
         A::Answered(_) | A::Rejected(_) | A::Refused(_) | A::Admitted => {
             unreachable!("a Call source never gets an ingress/restart reply")
         }
@@ -1640,7 +1640,7 @@ async fn outbox_queue_fire<'c>(
             engine.drop_outbox(row).await?;
             Ok(Gathered::Handled)
         }
-        A::Shed | A::NotYet => Ok(Gathered::Left),
+        A::Shed | A::NotYet(_) => Ok(Gathered::Left),
         A::Answered(_) | A::Rejected(_) | A::Refused(_) | A::Admitted => {
             unreachable!("a Call source never gets an ingress/restart reply")
         }

@@ -836,7 +836,10 @@ pub(crate) enum Park {
     Shed(InvocationId),
     /// The callee's service is not yet in the node's deployment registry: reread when the
     /// registry changes (the generation of [`Drainer::catalog_gen`] when the row stayed).
-    Catalog(u64),
+    /// Carries the callee id so later messages for the same callee (`Cancel`, `Signal`)
+    /// stay behind `StartCall` in `busy` instead of overtaking it while the service is
+    /// still unknown.
+    Catalog(u64, InvocationId),
 }
 
 /// Inbound (or signal) rows the drainer has read but **not yet seen disappear** — the
@@ -894,10 +897,20 @@ impl RowLedger {
         self.rows.values().any(|p| *p != Park::Again)
     }
 
+    /// Callees currently waiting on the deployment registry at generation `catalog`.
+    /// Callers insert these into `busy` before checking `Park::Lock` rows so later messages
+    /// for the same callee (`Cancel`, `Signal`) stay behind the uncreated `StartCall`.
+    pub(crate) fn catalog_parked(&self, catalog: u64) -> impl Iterator<Item = InvocationId> + '_ {
+        self.rows.values().filter_map(move |park| match *park {
+            Park::Catalog(gen, id) if gen == catalog => Some(id),
+            _ => None,
+        })
+    }
+
     /// Rows to consider in this turn, by `seq`: every [`Park::Again`] and [`Park::Shed`] (the
     /// caller skips throttled rows when the turn has deferred), rows waiting for a lock that
     /// `free` says may have been released, rows waiting for the deployment registry when the
-    /// generation differs from `catalog`. `free` is asked exactly once per invocation.
+    /// generation differs from `catalog`. `free` is asked at most once per invocation.
     pub(crate) fn due(
         &self,
         catalog: u64,
@@ -909,7 +922,7 @@ impl RowLedger {
             .filter(|(_, park)| match park {
                 Park::Again | Park::Shed(_) => true,
                 Park::Lock(id) => *asked.entry(*id).or_insert_with(|| free(*id)),
-                Park::Catalog(gen) => *gen != catalog,
+                Park::Catalog(gen, _) => *gen != catalog,
             })
             .map(|(seq, park)| (*seq, *park))
             .collect()
@@ -1306,7 +1319,7 @@ mod tests {
     /// `Catalog` when the deployment registry generation has changed; the list is by `seq`.
     #[test]
     fn inbound_ledger_reloads_by_reason() {
-        let (a, b) = (nth_id(1), nth_id(2));
+        let (a, b, c) = (nth_id(1), nth_id(2), nth_id(3));
         let mut s = RowLedger::default();
         assert!(!s.has_parked());
         s.note(1, Park::Again);
@@ -1316,20 +1329,27 @@ mod tests {
         );
         s.note(2, Park::Lock(a));
         s.note(3, Park::Shed(b));
-        s.note(4, Park::Catalog(7));
+        s.note(4, Park::Catalog(7, c));
         s.note(5, Park::Lock(a));
+        s.note(6, Park::Lock(c));
         assert!(s.has_parked());
+        let parked_cat: Vec<InvocationId> = s.catalog_parked(7).collect();
+        assert_eq!(parked_cat, vec![c], "catalog-parked callee reported");
         let mut asked = Vec::new();
         let due = s.due(7, |id| {
+            if parked_cat.contains(&id) {
+                return false;
+            }
             asked.push(id);
             false
         });
         assert_eq!(asked, vec![a], "the lock asked once per id");
         assert_eq!(due, vec![(1, Park::Again), (3, Park::Shed(b))]);
+        assert!(s.catalog_parked(8).next().is_none());
         let due = s.due(8, |_| true);
         assert_eq!(
             due.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
-            vec![1, 2, 3, 4, 5]
+            vec![1, 2, 3, 4, 5, 6]
         );
         s.forget(2);
         assert!(!s.contains(2) && s.contains(5));
