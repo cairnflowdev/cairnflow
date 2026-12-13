@@ -63,15 +63,19 @@ impl<S: RangeStore> Engine<S> {
         Ok(())
     }
 
-    /// Schedules due at `now_ms`, at most `limit`: `(deadline, id, row)`.
-    /// Stale index rows are cleaned up; unreadable rows are skipped (they stay
-    /// — a newer binary can read them) with a `warn` line.
-    pub async fn due_schedules(
+    /// Schedules due at `now_ms`, scanning after optional cursor `after` (exclusive), at
+    /// most `limit`: `(deadline, id, row)`. Stale index rows are cleaned up; unreadable
+    /// rows are skipped (they stay — a newer binary can read them) with a `warn` line.
+    pub async fn due_schedules_after(
         &mut self,
         now_ms: u64,
+        after: Option<(u64, InvocationId)>,
         limit: usize,
     ) -> Result<Vec<(u64, InvocationId, ScheduleRow)>> {
-        let got = self.writer.due_schedules(now_ms, limit).await?;
+        let got = self
+            .writer
+            .due_schedules_after(now_ms, after, limit)
+            .await?;
         self.next_due.offer_scanned(got.next_due);
         self.forget_stale(got.stale).await?;
         let mut out = Vec::with_capacity(got.rows.len());
@@ -86,6 +90,15 @@ impl<S: RangeStore> Engine<S> {
             }
         }
         Ok(out)
+    }
+
+    /// Schedules due at `now_ms`, at most `limit`: `(deadline, id, row)`.
+    pub async fn due_schedules(
+        &mut self,
+        now_ms: u64,
+        limit: usize,
+    ) -> Result<Vec<(u64, InvocationId, ScheduleRow)>> {
+        self.due_schedules_after(now_ms, None, limit).await
     }
 
     /// Every schedule of the range (by index), at most `limit`: `(deadline,

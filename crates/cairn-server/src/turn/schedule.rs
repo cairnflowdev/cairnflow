@@ -44,31 +44,62 @@ enum Outcome {
     Refused,
 }
 
-/// Fires every schedule due at `now_ms`. The `schedules/table` gate off ⇒ does nothing.
+/// Fires schedules due at `now_ms`, up to [`MAX_FIRES_PER_TICK`] handled per tick.
+/// Scans with a cursor so held or broken schedules at the head of `Index::ScheduleDue`
+/// cannot starve later due schedules. The `schedules/table` gate off ⇒ does nothing.
 pub(super) async fn fire_due(engine: &mut Lease, ctx: &Ctx<'_>, now_ms: u64) -> Result<usize> {
     if !engine.schedules() {
         return Ok(0);
     }
-    let due = engine.due_schedules(now_ms, MAX_FIRES_PER_TICK).await?;
+    const MAX_SCANNED_PER_TICK: usize = MAX_FIRES_PER_TICK * 8;
     let mut fired = 0;
-    for (due_ms, id, row) in due {
-        match fire_one(engine, ctx, now_ms, due_ms, id, row).await {
-            Ok(Outcome::Fired) => {
-                fired += 1;
-                crate::metrics::schedules::fire("fired");
-                // The slot right after the firing commit: a crash here, and the
-                // next leader sees the schedule row already moved — this mark is
-                // not fired again.
-                cairn_store::failpoint!("turn::schedule::after_fire", err);
+    let mut handled = 0;
+    let mut scanned = 0;
+    let mut cursor: Option<(u64, InvocationId)> = None;
+    while handled < MAX_FIRES_PER_TICK && scanned < MAX_SCANNED_PER_TICK {
+        let due = engine
+            .due_schedules_after(now_ms, cursor, MAX_FIRES_PER_TICK)
+            .await?;
+        if due.is_empty() {
+            break;
+        }
+        let full_page = due.len() == MAX_FIRES_PER_TICK;
+        if let Some(&(d, id, _)) = due.last() {
+            cursor = Some((d, id));
+        }
+        for (due_ms, id, row) in due {
+            scanned += 1;
+            match fire_one(engine, ctx, now_ms, due_ms, id, row).await {
+                Ok(Outcome::Fired) => {
+                    fired += 1;
+                    handled += 1;
+                    crate::metrics::schedules::fire("fired");
+                    // The slot right after the firing commit: a crash here, and the
+                    // next leader sees the schedule row already moved — this mark is
+                    // not fired again.
+                    cairn_store::failpoint!("turn::schedule::after_fire", err);
+                }
+                Ok(Outcome::Skipped) => {
+                    handled += 1;
+                    crate::metrics::schedules::fire("skipped");
+                }
+                Ok(Outcome::Refused) => {
+                    handled += 1;
+                    crate::metrics::schedules::fire("refused");
+                }
+                Ok(Outcome::Held) => crate::metrics::schedules::fire("throttled"),
+                Err(e) if e.is_fenced() => return Err(e),
+                // One broken schedule must not block the range's other schedules.
+                Err(e) => {
+                    tracing::warn!(schedule = %hex(&id), error = %e, "schedule fire failed; the next tick retries")
+                }
             }
-            Ok(Outcome::Skipped) => crate::metrics::schedules::fire("skipped"),
-            Ok(Outcome::Refused) => crate::metrics::schedules::fire("refused"),
-            Ok(Outcome::Held) => crate::metrics::schedules::fire("throttled"),
-            Err(e) if e.is_fenced() => return Err(e),
-            // One broken schedule must not block the range's other schedules.
-            Err(e) => {
-                tracing::warn!(schedule = %hex(&id), error = %e, "schedule fire failed; the next tick retries")
+            if handled >= MAX_FIRES_PER_TICK || scanned >= MAX_SCANNED_PER_TICK {
+                break;
             }
+        }
+        if !full_page {
+            break;
         }
     }
     Ok(fired)
@@ -270,7 +301,7 @@ async fn fire_one(
         }
         // `Refused` only when the state changed between the check above and
         // `admit`: the next tick skips this mark through the branch above.
-        A::Shed | A::NotYet | A::Refused(_) => Ok(Outcome::Held),
+        A::Shed | A::NotYet(_) | A::Refused(_) => Ok(Outcome::Held),
         A::Answered(_) | A::Rejected(_) | A::Admitted => {
             unreachable!("a Schedule source never gets an ingress/restart reply")
         }
@@ -352,6 +383,18 @@ pub async fn trigger(
         let idem = sched::manual_idempotency_key(&row.name, request);
         let run = fire_target_id(&row, Some(&tenant), &idem)
             .ok_or_else(|| ActorError::Rejected("schedule target has no key".into()))?;
+        // A retry with the same `Idempotency-Key` already recorded in `last`: do not
+        // double-count `fired`, duplicate `last`, or emit a redundant `OutboundFire`.
+        if row
+            .last
+            .iter()
+            .any(|l| l.id == run && l.kind == LastKind::Fired)
+        {
+            return Ok(Triggered::Fired {
+                id: run,
+                created: false,
+            });
+        }
         next.fire_seq = row.fire_seq.wrapping_add(1);
         next.push_last(LastFire {
             at: now_ms,
@@ -445,7 +488,7 @@ pub async fn trigger(
             }
         }
         A::Attached { id, .. } => Triggered::Fired { id, created: false },
-        A::Shed | A::NotYet => Triggered::NotYet,
+        A::Shed | A::NotYet(_) => Triggered::NotYet,
         A::Refused(s) => Triggered::Refused(s),
         A::Answered(_) | A::Rejected(_) | A::Admitted => {
             unreachable!("a Schedule source never gets an ingress/restart reply")

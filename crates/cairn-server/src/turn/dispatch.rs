@@ -201,7 +201,7 @@ fn admitted(
             class,
         }),
         // L0 throttle, or not decidable yet: the outbox row stays, a later drain turn does it.
-        A::Shed | A::NotYet => None,
+        A::Shed | A::NotYet(_) => None,
         A::Answered(_) | A::Rejected(_) | A::Refused(_) | A::Admitted => {
             unreachable!("a Call source never gets an ingress/restart reply")
         }

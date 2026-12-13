@@ -351,8 +351,26 @@ impl Throttle {
     }
 
     /// Defer creating this local child call to a later drain pass?
+    /// Sticky within `drain_loop` until [`Self::begin_pass`].
     pub fn defer_dispatch(&self) -> bool {
         self.defer(&self.sticky_dispatch, Shed::Dispatch)
+    }
+
+    /// Defer a background work item outside `drain_loop` (schedules, durable queues)?
+    ///
+    /// Unlike [`Self::defer_dispatch`], this does **not** latch `sticky_dispatch`:
+    /// `sticky_dispatch` is cleared only at the start of a drainer pass (`begin_pass`),
+    /// so latching it from a loop that never calls `begin_pass` would stall background
+    /// dispatch even after L0 recovers.
+    pub fn defer_background(&self) -> bool {
+        if !self.roll(self.level()) {
+            return false;
+        }
+        self.count(Shed::Dispatch);
+        if !self.deferred.replace(true) {
+            self.wake.notify_one();
+        }
+        true
     }
 
     /// Start of a drain pass: the previous pass's "defer the whole rest"
@@ -857,6 +875,42 @@ mod tests {
         // A new pass: no longer sticky.
         t.begin_pass();
         assert!(!t.sticky_inbound.get());
+    }
+
+    #[test]
+    fn background_deferral_does_not_latch_sticky_dispatch() {
+        let l0 = Rc::new(Cell::new(7));
+        let mut cfg = L0ThrottleConfig::default();
+        cfg.cooldown = Duration::ZERO;
+        let t = Throttle::new(
+            cfg,
+            8,
+            {
+                let l0 = Rc::clone(&l0);
+                move || l0.get()
+            },
+            Arc::default(),
+        );
+        let mut deferred = false;
+        for _ in 0..1_000 {
+            if t.defer_background() {
+                deferred = true;
+                break;
+            }
+        }
+        assert!(deferred);
+        assert!(
+            !t.sticky_dispatch.get(),
+            "defer_background must not latch sticky_dispatch"
+        );
+        // Drop L0 to 0 and let cooldown settle without calling `begin_pass`:
+        // `defer_background` must immediately stop shedding.
+        l0.set(0);
+        let _ = t.tick();
+        let _ = t.tick();
+        for _ in 0..100 {
+            assert!(!t.defer_background());
+        }
     }
 
     /// The coin-flip seed comes from `entropy`: the same installed source ⇒

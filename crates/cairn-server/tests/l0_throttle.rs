@@ -458,7 +458,6 @@ async fn l0_throttle_sheds_new_work_but_not_in_flight() -> Result<()> {
 /// `sticky_dispatch` so that subsequent triggers remain permanently throttled after L0
 /// drops back to 0 without an intervening `drain_loop` pass.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "red until background L0 throttling stops latching sticky_dispatch"]
 async fn background_throttle_does_not_latch_sticky_dispatch() -> Result<()> {
     let (node, store) = faulty_node(1, |cfg| {
         cfg.limits.l0_throttle.cooldown = Duration::ZERO;

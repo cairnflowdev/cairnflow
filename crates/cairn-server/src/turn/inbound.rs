@@ -311,10 +311,18 @@ fn skip_parked(ctx: &Ctx<'_>, busy: &mut Busy, park: Park) -> bool {
 
 /// The ledger of `K` for this turn and the list of old rows to consider. Rows waiting for
 /// the lock of a still-busy invocation are not in the list — the id goes into `busy` via a
-/// missed lock attempt.
+/// missed lock attempt. Callees still parked on `Park::Catalog` also go into `busy` so
+/// later rows for the same callee (`Cancel`, `Signal`) never overtake `StartCall`.
 fn ledger_for<K: QueueRow>(ctx: &Ctx<'_>, busy: &mut Busy) -> (RowLedger, Reread<K>) {
     let ledger = ctx.drainer.take_ledger(K::QUEUE);
-    let again = ledger.due(ctx.drainer.catalog_gen(), |id| {
+    let catalog = ctx.drainer.catalog_gen();
+    for id in ledger.catalog_parked(catalog) {
+        busy.insert(id);
+    }
+    let again = ledger.due(catalog, |id| {
+        if busy.contains(&id) {
+            return false;
+        }
         if !ctx.locks.is_busy(&id) {
             return true;
         }
@@ -835,13 +843,16 @@ async fn inbound_start_call<'c>(
     .await?;
     use admit::Admission as A;
     match admission {
-        // L0 throttle: reread in a turn that has not deferred. Not decidable yet: the
-        // callee's lock is busy (the missed lock attempt wrote it into `busy`) ⇒ wait for
-        // the lock; otherwise the service is not yet in the deployment registry ⇒ wait for
-        // the registry to change.
+        // L0 throttle: reread in a turn that has not deferred. Not decidable yet: lock busy
+        // ⇒ wait for the lock; service not yet in the deployment registry ⇒ wait for the
+        // registry to change while holding `sc.callee` in `busy` so later messages for the
+        // same callee wait behind `StartCall`.
         A::Shed => Ok(Row::Left(Park::Shed(sc.callee))),
-        A::NotYet if busy.contains(&sc.callee) => Ok(Row::Left(Park::Lock(sc.callee))),
-        A::NotYet => Ok(Row::Left(Park::Catalog(ctx.drainer.catalog_gen()))),
+        A::NotYet(admit::WaitReason::Lock) => Ok(Row::Left(Park::Lock(sc.callee))),
+        A::NotYet(admit::WaitReason::Catalog) => Ok(Row::Left(Park::Catalog(
+            ctx.drainer.catalog_gen(),
+            sc.callee,
+        ))),
         // Creation is **idempotent**: if it already exists it is not created again. So
         // deleting the inbound row in a separate commit afterwards is safe — dying in between
         // only leads to a reprocessing with no side effects.

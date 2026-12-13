@@ -1468,7 +1468,6 @@ async fn oversized_cross_range_call_does_not_block_the_queue() -> Result<()> {
 /// `Missing/work` is registered `callee` runs to `completed`.
 /// Must see: `callee` transitions to `failed` (cancelled), never `completed`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "red until catalog-parked StartCall holds callee in busy"]
 async fn cancel_does_not_overtake_catalog_parked_start_call() -> Result<()> {
     let _serial = SERIAL.lock().await;
     let node = common::start_single_process(1).await?;
