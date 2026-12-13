@@ -4883,7 +4883,7 @@ async fn retry_that_cannot_be_scheduled_is_rescued() -> Result<()> {
 /// Interleaving:
 /// 1. Node A alone, one range; object `Held/run` blocks at the SDK gate.
 /// 2. `/send` X on key `k`: X's turn holds `k`'s VO lock and stands at the gate.
-/// 3. `turn::client_sync` = `1*return`, only on A. `/send` Y on the same `k`:
+/// 3. `turn::client_sync` = `1*return`, only on A. `/invoke` Y on the same `k`:
 ///    `QUEUE_GRACE` runs out without a permit (`k`'s lock is with X) ⇒ the
 ///    `engine.sync()` for an early answer fails ⇒ `?` out through `lost_wake`; Y's task
 ///    exits.
@@ -4920,7 +4920,7 @@ async fn client_turn_whose_early_reply_sync_fails_is_rescued() -> Result<()> {
         || cairn_server::metrics::flow::RESCUE_MARKED.load(std::sync::atomic::Ordering::Relaxed);
     let marked_before = marked();
     let _sync = ctl.fail_on(&["rescue-sync-a"], "turn::client_sync", "1*return");
-    let (code, body) = common::send(&url, "Held", "run", Some("k"), "{}").await?;
+    let (code, body) = common::invoke(&url, "Held", "run", Some("k"), "{}").await?;
     ensure!(code == 200 || code == 202, "{code} {body}");
     let y = body["id"].as_str().unwrap_or_default().to_string();
     // The event "Y failed at the durability wait and was marked" — before X is released.
@@ -14358,14 +14358,14 @@ fn first_start_order(sdk: &common::fake_sdk::FakeSdk, ids: &[&String]) -> Vec<St
 ///    the lock rebuild waits before its first chunk — no lock rebuilt yet.
 /// 3. Cut into that window: read the status of `hold@k`; create `q2@k` (`Inbox`) and
 ///    `Echo/run` (no lock); cancel `hold@z` (its chunk not scanned yet); signal
-///    `hold@k` — that command carries a wake-up into a turn of its own (written in the
-///    `Running` commit), so it **waits at the permit gate**, sent in parallel.
-/// 4. 300 ms: no new `Start` reaches the SDK, the signal has not answered,
-///    `locksHeld` = 0.
+///    `hold@k` — external signals commit durably (`200`) and hand the resumed turn to the
+///    runner, which **waits at the permit gate** without calling the SDK.
+/// 4. 300 ms: no new `Start` reaches the SDK, `hold@k` is durably `running` (signal
+///    recorded, turn parked behind the gate), `locksHeld` = 0.
 /// 5. Turn the failpoint off: the rebuild runs to the end, the gate opens.
 ///
-/// Must see: the read, the creations and the cancel are answered while the rebuild
-/// waits; after 5, the signal answers, `hold@k` finishes, `q1@k` runs before `q2@k`
+/// Must see: the read, the creations, the cancel and the durable signal are answered while
+/// the rebuild waits; after 5, `hold@k` finishes, `q1@k` runs before `q2@k`
 /// (FIFO by `seq` — `q2`, created during the rebuild, carries a `seq` above `q1`'s);
 /// `q3@z` (sent after 5) finishes — the lock of the cancelled `hold@z` does not come
 /// back; `Echo/run` finishes. Old version: the rebuild ran before the first command
@@ -14401,33 +14401,30 @@ async fn commands_are_served_but_nothing_is_granted_while_locks_are_rebuilt() ->
         let echo = send_one(&url, "Echo", "run", None).await?;
         let (code, body) = admin_cancel(&url, &hold_z).await?;
         ensure!(code == StatusCode::OK, "cancel hold@z: {code} {body}");
-        let signal = tokio::spawn({
-            let (url, id) = (url.clone(), hold_k.clone());
-            async move { hold_signal(&url, &id).await }
-        });
+        hold_signal(&url, &hold_k).await?;
         tokio::time::sleep(Duration::from_millis(300)).await;
         ensure!(
             sdk.starts_len() == starts,
             "turns reached the SDK during the lock rebuild: {} new Starts",
             sdk.starts_len() - starts
         );
+        let (code, st) = common::invocation(&url, &hold_k).await?;
         ensure!(
-            !signal.is_finished(),
-            "the signal (a turn of its own) answered before the permit gate opened"
+            code == 200 && st["status"] == "running",
+            "signal must durably wake hold@k without completing before the gate opens: {code} {st}"
         );
         let locks = locks_held(&url).await?;
         ensure!(
             locks == 0,
             "locks rebuilt while the rebuild was waiting: {locks}"
         );
-        Ok((q2, echo, signal))
+        Ok((q2, echo))
     })
     .await;
     drop(hold);
     let after = match during {
-        Ok((q2, echo, signal)) => {
+        Ok((q2, echo)) => {
             within(TEST_DEADLINE, "all done after the rebuild", async {
-                signal.await??;
                 for id in [&hold_k, &q1, &q2, &echo] {
                     common::wait_status(&url, id, "completed").await?;
                 }

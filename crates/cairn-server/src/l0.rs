@@ -880,8 +880,10 @@ mod tests {
     #[test]
     fn background_deferral_does_not_latch_sticky_dispatch() {
         let l0 = Rc::new(Cell::new(7));
-        let mut cfg = L0ThrottleConfig::default();
-        cfg.cooldown = Duration::ZERO;
+        let cfg = L0ThrottleConfig {
+            cooldown: Duration::ZERO,
+            ..Default::default()
+        };
         let t = Throttle::new(
             cfg,
             8,
