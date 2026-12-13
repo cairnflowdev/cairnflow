@@ -479,6 +479,30 @@ fn production_is_the_core() {
     assert_eq!(Bugs::PRODUCTION, Bugs::NONE);
 }
 
+/// Cooperative cancel (`Action::Signal`) under budget throttling, tenant suspension, and
+/// non-durable WAL tails: every safety and liveness property of M4 holds across the whole
+/// state space.
+#[test]
+fn signal_throttled_durable_holds_every_property() {
+    const SIGNAL_THROTTLED: Config = Config {
+        throttles: 1,
+        durable: true,
+        ..SIGNAL
+    };
+    let c = check_all("SIGNAL_THROTTLED", Bugs::NONE, SIGNAL_THROTTLED);
+    for p in M4::new(Bugs::NONE, SIGNAL_THROTTLED).properties() {
+        if p.name.starts_with("sometimes") {
+            continue;
+        }
+        assert!(
+            c.discovery(p.name).is_none(),
+            "SIGNAL_THROTTLED: {} breaks: {:?}",
+            p.name,
+            c.discovery(p.name).map(|d| d.into_actions())
+        );
+    }
+}
+
 /// (a'') The product **before** the lifecycle core (`Bugs::BEFORE_STEP_3`, every
 /// row the core changed set back to the code just before it) breaks exactly the
 /// properties the core fixed — no other:

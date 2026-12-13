@@ -139,6 +139,15 @@ impl Sim {
                 return self.nack(i);
             }
         }
+        if self.adopts && self.chance(150) {
+            // A new request for the same invocation adopts its parked waiting ticket or
+            // unbegun granted ticket (`Scheduler::adopt`).
+            if let Some(i) = self.pick(|i| {
+                !i.done && matches!(i.st, St::Waiting(_) | St::Granted { begun: false, .. })
+            }) {
+                return self.adopt_reask(i);
+            }
+        }
         match ev {
             Ev::Request => {
                 let live = self.invs.iter().filter(|i| !i.done).count();
@@ -195,9 +204,13 @@ impl Sim {
             }
             Ev::Admin => {
                 // Admin cancel holds the invocation's lock (`ctx.locks.invocation`),
-                // so it only touches invocations with no turn waiting or running.
+                // so it touches idle/deferred invocations — and, when `adopts` is on
+                // (ticket mode), parked `St::Waiting` tickets that do not hold `InvGuard`.
+                let allow_waiting = self.adopts;
                 match self.pick(|i| {
-                    !i.done && matches!(i.st, St::Idle | St::Deferred { .. }) && i.lock.is_some()
+                    !i.done
+                        && ((matches!(i.st, St::Idle | St::Deferred { .. }) && i.lock.is_some())
+                            || (allow_waiting && matches!(i.st, St::Waiting(_))))
                 }) {
                     Some(i) => self.admin_cancel(i),
                     None => Ok(()),
@@ -388,13 +401,56 @@ impl Sim {
         self.absorb(r, acts)
     }
 
+    /// **Adopt**: a new request for `i` replaces `i`'s existing waiting ticket (`Core::withdraw`)
+    /// or unbegun granted permit (`Core::give_back`), then immediately re-requests for `i`.
+    fn adopt_reask(&mut self, i: usize) -> Check {
+        match self.invs[i].st {
+            St::Waiting(req) => {
+                let rq = self.reqs.get_mut(&req).expect("waiting request");
+                rq.live = false;
+                let (r, key, core_req) = (rq.range, rq.key.clone(), rq.core_req);
+                self.invs[i].st = St::Idle;
+                let now = self.now();
+                let (to, acts) = self.ranges[r].core.withdraw(&key, core_req, now);
+                ensure!(
+                    to == Some(req),
+                    "adopt withdraw inv{i}: the core returned {to:?}, expected {req}"
+                );
+                self.note(format!("adopt withdraw inv{i} req {req}"));
+                self.absorb(r, acts)?;
+                check_fl6_dead(&self.ranges[r].core, &key)?;
+                self.request(i)
+            }
+            St::Granted { begun: false, .. } => {
+                self.give_back(i)?;
+                self.request(i)
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn admin_cancel(&mut self, i: usize) -> Check {
-        let Some(lock) = self.invs[i].lock.take() else {
-            return Ok(());
-        };
+        if let St::Waiting(req) = self.invs[i].st {
+            let rq = self.reqs.get_mut(&req).expect("waiting request");
+            rq.live = false;
+            let (r, key, core_req) = (rq.range, rq.key.clone(), rq.core_req);
+            self.invs[i].st = St::Idle;
+            let now = self.now();
+            let (to, acts) = self.ranges[r].core.withdraw(&key, core_req, now);
+            ensure!(
+                to == Some(req),
+                "admin cancel withdraw inv{i}: the core returned {to:?}, expected {req}"
+            );
+            self.note(format!("admin cancel withdraw inv{i} req {req}"));
+            self.absorb(r, acts)?;
+            check_fl6_dead(&self.ranges[r].core, &key)?;
+        }
         self.invs[i].done = true;
         // A nacked ticket of a cancelled invocation is no longer waiting for anything.
         self.invs[i].st = St::Idle;
+        let Some(lock) = self.invs[i].lock.take() else {
+            return Ok(());
+        };
         let r = self.invs[i].range;
         let now = self.now();
         self.note(format!("admin cancel inv{i}"));

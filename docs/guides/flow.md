@@ -273,15 +273,17 @@ all others: **no network call while holding the engine** (D16).
   `crates/cairn-server/src/l0.rs::tests::deferral_is_sticky_within_a_pass_and_wakes_the_loop`,
   `crates/cairn-server/src/l0.rs::tests::hold_rises_at_once_and_falls_only_after_cooldown`.
 - **FL-12. Rate tier: charge 1 CU up front, settle after the turn.** `poll_acquire` checks tokens
-  **after** the counters and **before** the turn cap; `secure` charges 1 CU (and the bucket of a
-  counter that has a `rate`); the turn end (`turn::end_turn*`) charges the remaining `CU − 1`
-  (`stats::take_run_cu`; 0 ⇒ refund 1) **before** releasing. A tenant's bucket belongs to the node
-  (`rate::TenantBook`, GCRA on one atomic, no lock on the turn path), split as `rate / number of
-  nodes leading ≥ 1 range`. Running out of tokens is "out of budget" like a counter: `429` +
-  `Retry-After` = when the bucket turns positive again, and a background turn schedules itself for
-  exactly that moment. Nobody releases tokens, so `Scheduler::rate_loop` (a task of the term,
-  stopped together with the drainer on quiesce) wakes token waiters.
+  **after** the counters and **before** the turn cap; `secure` charges 1 CU at `started_at` (and
+  the bucket of a counter that has a `rate`); the turn end (`turn::end_turn*`) charges the
+  remaining `CU − 1` (`stats::take_run_cu`; 0 ⇒ refund 1) anchored at `permit.started_at` **before**
+  releasing so tokens accrued during a long turn count toward its CU. A tenant's bucket belongs to
+  the node (`rate::TenantBook`, GCRA on one atomic, no lock on the turn path), split as
+  `rate / number of nodes leading ≥ 1 range`. Running out of tokens is "out of budget" like a
+  counter: `429` + `Retry-After` = when the bucket turns positive again, and a background turn
+  schedules itself for exactly that moment. Nobody releases tokens, so `Scheduler::rate_loop` (a
+  task of the term, stopped together with the drainer on quiesce) wakes token waiters.
   Tests: `crates/cairn-server/src/flow/tests/rate.rs::out_of_tokens_blocks_at_rate_tier_and_clock_wakes`,
+  `crates/cairn-server/src/flow/tests/rate.rs::long_turn_settlement_credits_tokens_accrued_during_turn`,
   `crates/cairn-server/src/flow/tests/rate.rs::scope_rate_one_bucket_per_tenant`,
   `crates/cairn-server/src/rate.rs::tests::bucket_starts_full_goes_negative_refills_by_rate_split_by_node`,
   `crates/cairn-server/tests/tenant_rate.rs::tenant_over_rate_is_throttled_to_rate_and_other_tenant_unaffected`.
@@ -586,8 +588,9 @@ Changing a rule ⇒ change the table and M4 in the same commit (AGENTS.md §2).
   turn was waiting, FL-20): then the turn is the first attempt at the new position, and the row
   records `1` at the current journal length (M4 found this; before, it carried the number and
   position of the fire). A turn that stops before that point spends no attempt: running out of the
-  permit wait limit because of budget (`Throttled` — now only for turns with a caller: `resume`,
-  external signals; background turns park a ticket, FL-30), a parked ticket or a permit-waiting
+  permit wait limit because of budget (`Throttled` — now only for cooperative cancel
+  `cancel?mode=signal`; external signals, `/send`, post-grace `/invoke`, and contested `resume`
+  hand off to `Runner` and park a ticket, FL-30), a parked ticket or a permit-waiting
   turn lost when the range changes owner (stepping down does not wait for turns without a permit),
   a failure in `ensure_queued` — for a turn with no preset schedule, the scheduled row it leaves
   keeps the counted attempts of the durable row and only adds one fire (`fires + 1`, FL-21; core

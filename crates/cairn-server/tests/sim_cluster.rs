@@ -81,7 +81,7 @@ use {
         node::{self, NodeConfig, NodeMode, RunningNode},
     },
     cairn_store::{testkit::FaultyStore, ObjectStores, StoreLocation, TenantId},
-    common::fake_sdk::{FakeSdk, Step},
+    common::fake_sdk::{FakeSdk, Step, HOLD_SIGNAL},
     futures::{stream::BoxStream, StreamExt},
     slatedb::object_store::{
         memory::InMemory, path::Path, CopyOptions, Error as OsError, GetOptions, GetResult,
@@ -108,7 +108,9 @@ const TTL: Duration = Duration::from_secs(2);
 const CALLS: usize = 6;
 /// Number of `Flaky` invocations in the load.
 const FLAKY: usize = 4;
-/// The scope of `Flaky` — the `concurrency` limit of [`Flow`] hangs on it.
+/// Number of `Waiter` invocations in the load (suspended on a named signal, woken under faults).
+const WAITERS: usize = 2;
+/// The scope of `Flaky` and `Waiter` — the `concurrency` limit of [`Flow`] hangs on it.
 const FLAKY_SCOPE: &str = "sim";
 
 // ───────────────────────────────────────────────────────── random source
@@ -1238,6 +1240,34 @@ async fn post_rules(cluster: &mut Cluster, flow: Flow, trace: &Trace) -> Result<
 /// The healing phase until all unfinished work must be done (virtual).
 const CONVERGE: Duration = Duration::from_secs(90);
 
+/// Send (`POST /invocations/{id}/signal`) to node `first`, rotating on retryable errors
+/// until one node accepts it with `200` (exercising busy-lock inbound signal queueing,
+/// throttling, forwarding, and dedup under faults).
+async fn send_signal(cluster: &mut Cluster, first: usize, id: &str, trace: &Trace) -> Result<()> {
+    let path = format!("/invocations/{id}/signal");
+    let body = serde_json::json!({ "signal": HOLD_SIGNAL, "value": "wake" });
+    for attempt in 0..200usize {
+        cluster.reap(trace);
+        let i = (first + attempt) % cluster.nodes.len();
+        let url = cluster.nodes[i].node.url();
+        let got = post(format!("{url}{path}"), body.clone()).await;
+        match got {
+            Ok((200, _)) => {
+                trace.push(format_args!("load signal {id} via {} -> 200", NODES[i]));
+                return Ok(());
+            }
+            Ok((code, _)) => {
+                trace.push(format_args!("load signal {id} via {} -> {code}", NODES[i]));
+            }
+            Err(e) => {
+                trace.push(format_args!("load signal {id} via {} -> err {e}", NODES[i]));
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Err(anyhow!("cannot signal {id}"))
+}
+
 /// The cluster's unfinished work, each item with a reason (liveness mode): load
 /// not done, and ranges no live node leads. Returns `Err` as soon as it sees a
 /// safety violation (a wrong result).
@@ -1245,19 +1275,27 @@ async fn pending(
     cluster: &Cluster,
     ids: &[String],
     flaky: &[String],
+    waiters: &[String],
     trace: &Trace,
 ) -> Result<Vec<String>> {
     let mut out = Vec::new();
-    for id in ids.iter().chain(flaky) {
+    for id in ids.iter().chain(flaky).chain(waiters) {
         let is_flaky = flaky.contains(id);
+        let is_waiter = waiters.contains(id);
         let mut seen = Vec::new();
         let mut done = false;
         for (i, n) in cluster.alive() {
             match get(format!("{}/invocations/{id}", n.node.url())).await {
                 Ok((200, st)) if st["status"] == "completed" => {
                     // The load's invariant: Caller returns exactly Callee's result from
-                    // another range; a recovered Flaky returns "ok".
-                    let want = if is_flaky { "ok" } else { "pong" };
+                    // another range; a recovered Flaky returns "ok"; a woken Waiter returns "woken".
+                    let want = if is_flaky {
+                        "ok"
+                    } else if is_waiter {
+                        "woken"
+                    } else {
+                        "pong"
+                    };
                     ensure!(st["output"] == want, "{id}: wrong result {st}");
                     done = true;
                     break;
@@ -1407,6 +1445,19 @@ async fn run(rng: SimRng, trace: Trace, off: Off) -> Result<()> {
                 },
             );
     }
+    // `Waiter{k}`: suspends on `HOLD_SIGNAL` and completes with `"woken"` once signaled.
+    for k in 0..WAITERS {
+        let service = format!("Waiter{k}");
+        sdk = sdk.service(
+            &service,
+            "wait",
+            vec![
+                Step::Stall(plan.stall_ms),
+                Step::Suspend,
+                Step::output("woken"),
+            ],
+        );
+    }
     let sdk = sdk.spawn().await?;
     for i in 0..cluster.nodes.len() {
         register(&mut cluster, i, &sdk.url, &trace).await;
@@ -1465,6 +1516,31 @@ async fn run(rng: SimRng, trace: Trace, off: Off) -> Result<()> {
         let path = format!("/scope/{FLAKY_SCOPE}/invoke/Flaky{j}/run/send");
         flaky.push(send(&mut cluster, first, &path, &trace).await?);
     }
+    // `Waiter{k}`: send and immediately signal (including a duplicate signal) while the
+    // target may still be running, throttled, or experiencing faults.
+    let mut waiters = Vec::new();
+    for k in 0..WAITERS {
+        let first = rng.below(NODES.len() as u64) as usize;
+        if let Some((victim, after)) = plan.kill {
+            if t0.elapsed() >= Duration::from_millis(after) {
+                cluster.kill_planned(victim, "plan", &trace);
+            }
+        }
+        ctrl.tick(
+            &plan.ctrl,
+            &mut cluster,
+            &sim,
+            t0.elapsed().as_millis() as u64,
+        )
+        .await;
+        let path = format!("/scope/{FLAKY_SCOPE}/invoke/Waiter{k}/wait/send");
+        let wid = send(&mut cluster, first, &path, &trace).await?;
+        let sig_node = rng.below(NODES.len() as u64) as usize;
+        send_signal(&mut cluster, sig_node, &wid, &trace).await?;
+        // Duplicate signal exercises dedup under faults without waking a second turn.
+        send_signal(&mut cluster, (sig_node + 1) % NODES.len(), &wid, &trace).await?;
+        waiters.push(wid);
+    }
     while t0.elapsed() < Duration::from_millis(plan.chaos_ms) {
         if let Some((victim, after)) = plan.kill {
             if t0.elapsed() >= Duration::from_millis(after) {
@@ -1507,7 +1583,7 @@ async fn run(rng: SimRng, trace: Trace, off: Off) -> Result<()> {
     // Liveness phase: run until no unfinished work is left. Each unfinished item has a reason.
     let deadline = tokio::time::Instant::now() + CONVERGE;
     loop {
-        let left = pending(&cluster, &ids, &flaky, &trace).await?;
+        let left = pending(&cluster, &ids, &flaky, &waiters, &trace).await?;
         if left.is_empty() {
             break;
         }
