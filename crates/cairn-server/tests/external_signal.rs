@@ -161,11 +161,18 @@ async fn discover() -> (StatusCode, HeaderMap, String) {
             ServiceManifest {
                 name: "Blocker".into(),
                 ty: ServiceType::Service,
-                handlers: vec![HandlerManifest {
-                    name: "hold".into(),
-                    ty: None,
-                    contract: Default::default(),
-                }],
+                handlers: vec![
+                    HandlerManifest {
+                        name: "hold".into(),
+                        ty: None,
+                        contract: Default::default(),
+                    },
+                    HandlerManifest {
+                        name: "pause".into(),
+                        ty: None,
+                        contract: Default::default(),
+                    },
+                ],
                 contract: Default::default(),
             },
         ],
@@ -229,6 +236,14 @@ async fn handle(
     }
 
     let out = match (service.as_str(), handler.as_str()) {
+        ("Blocker", "pause") => {
+            vec![Message::Error(pb::ErrorMessage {
+                code: 500,
+                message: "paused by sdk".into(),
+                behavior: pb::ErrorBehavior::Pause as i32,
+                ..Default::default()
+            })]
+        }
         ("Blocker", "hold") => {
             let (tx, gate) = {
                 let s = st.lock().unwrap();
@@ -1866,6 +1881,353 @@ async fn mid_bidi_suspension_still_bills_sdk_work_cu() -> Result<()> {
         }
         Ok(())
     })
+    .await;
+
+    node.node.shutdown().await;
+    r
+}
+
+/// **Duplicate external signal does not wake a suspended invocation:**
+/// `Chat/waitTwoAwk` waits on awakeables 17 and 18. After 17 is delivered and `Chat`
+/// re-suspends waiting on 18, re-posting `/awakeables/{awk17}/resolve` must not transition
+/// `suspended -> running` or trigger a wasted SDK turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "red until deliver_signal skips wake on duplicate signal"]
+async fn duplicate_external_signal_does_not_wake_suspended_invocation() -> Result<()> {
+    let turns = Arc::new(AtomicUsize::new(0));
+    let sdk = TestSdk::spawn(SdkState {
+        chat_turns: Some(Arc::clone(&turns)),
+        ..Default::default()
+    })
+    .await?;
+
+    let bucket = common::bucket();
+    let node = start_node(&bucket, Duration::from_secs(10)).await?;
+    let url = node.node.url();
+    let http = Client::new();
+
+    let r = within(TEST_DEADLINE, "duplicate signal does not wake", async {
+        register(&url, &sdk.url).await?;
+        let chat_id = send_scoped(&http, &url, "sandbox", "Chat", "waitTwoAwk", Some("dup")).await?;
+        wait_status(&url, &chat_id, "suspended").await?;
+
+        let awk17 = awakeable_id(&chat_id, 17);
+        let awk18 = awakeable_id(&chat_id, 18);
+
+        // Deliver 17 once and wait until Chat runs a turn and re-suspends waiting on 18.
+        let r1 = http
+            .post(format!("{url}/awakeables/{awk17}/resolve"))
+            .header("content-type", "application/json")
+            .body(r#""first""#)
+            .send()
+            .await?;
+        ensure!(r1.status() == StatusCode::OK, "first resolve: {}", r1.status());
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while turns.load(Ordering::SeqCst) < 2 {
+            ensure!(tokio::time::Instant::now() < deadline, "Chat never ran turn 2");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        wait_status(&url, &chat_id, "suspended").await?;
+        let turns_before_dup = turns.load(Ordering::SeqCst);
+
+        // Send duplicate resolve for 17 while Chat is suspended waiting on 18.
+        let r_dup = http
+            .post(format!("{url}/awakeables/{awk17}/resolve"))
+            .header("content-type", "application/json")
+            .body(r#""duplicate""#)
+            .send()
+            .await?;
+        ensure!(r_dup.status() == StatusCode::OK, "dup resolve: {}", r_dup.status());
+
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let turns_after_dup = turns.load(Ordering::SeqCst);
+        ensure!(
+            turns_after_dup == turns_before_dup,
+            "duplicate signal woke suspended invocation for wasted SDK turn: {turns_before_dup} -> {turns_after_dup}"
+        );
+
+        // Resolving 18 still completes normally with the original value for 17.
+        let r2 = http
+            .post(format!("{url}/awakeables/{awk18}/resolve"))
+            .header("content-type", "application/json")
+            .body(r#""second""#)
+            .send()
+            .await?;
+        ensure!(r2.status() == StatusCode::OK, "second resolve: {}", r2.status());
+        let done = wait_status(&url, &chat_id, "completed").await?;
+        let out: Value = serde_json::from_str(done["output"].as_str().unwrap_or(""))?;
+        ensure!(out == json!({ "s17": "first", "s18": "second" }), "{done}");
+        Ok(())
+    })
+    .await;
+
+    node.node.shutdown().await;
+    r
+}
+
+/// **`POST /invocations/{id}/resume` behind a busy concurrency cap does not stall for 10s
+/// or block hard `/cancel`:**
+/// `Blocker/hold` holds scope `"s"` concurrency cap 1 while `Paused/job` is paused in scope `"s"`.
+/// `/resume` must commit `paused -> running`, hand off to the runner after `QUEUE_GRACE`,
+/// return `200` promptly (not stall for 10s), and release `InvGuard` so hard `/cancel`
+/// succeeds immediately while `Blocker/hold` is still running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "red until turn::resume hands off to runner past QUEUE_GRACE"]
+async fn resume_behind_busy_cap_returns_promptly_and_allows_hard_cancel() -> Result<()> {
+    let (blocker_tx, mut blocker_rx) = mpsc::unbounded_channel();
+    let blocker_gate = Arc::new(Semaphore::new(0));
+    let sdk = TestSdk::spawn(SdkState {
+        blocker_entered: Some(blocker_tx),
+        blocker_gate: Some(Arc::clone(&blocker_gate)),
+        ..Default::default()
+    })
+    .await?;
+
+    // Single-range node with realistic 10s permit_wait_cap so both Blocker/pause and
+    // Blocker/hold share the same range's scope "cap" concurrency counter (max = 1).
+    let mut cfg = common::solo_config(1);
+    cfg.limits.queue_wait = Some(Duration::from_secs(10));
+    let node = common::start_led(cfg).await?;
+    let url = node.url();
+    let http = Client::new();
+
+    let r = within(TEST_DEADLINE, "resume behind busy cap + cancel", async {
+        register(&url, &sdk.url).await?;
+        set_rule(&http, &url, json!({ "pattern": "cap", "concurrency": 1 })).await?;
+
+        // 1. Run Blocker/pause in scope "cap" -> hits `paused` and releases the concurrency slot.
+        let target_id = send_scoped(&http, &url, "cap", "Blocker", "pause", None).await?;
+        wait_status(&url, &target_id, "paused").await?;
+
+        // 2. Occupy scope "cap" concurrency slot 1 with Blocker/hold (blocked on gate).
+        let _blocker_id = send_scoped(&http, &url, "cap", "Blocker", "hold", None).await?;
+        tokio::time::timeout(Duration::from_secs(5), blocker_rx.recv())
+            .await
+            .map_err(|_| anyhow!("Blocker/hold never entered SDK"))?
+            .ok_or_else(|| anyhow!("blocker_tx closed"))?;
+
+        // 3. Call /resume while Blocker holds the only slot: must return 200 within 2s (not 10s).
+        let resume_resp = tokio::time::timeout(
+            Duration::from_secs(2),
+            http.post(format!("{url}/invocations/{target_id}/resume"))
+                .send(),
+        )
+        .await
+        .map_err(|_| anyhow!("/resume stalled behind busy concurrency cap (> 2s)"))??;
+        let code = resume_resp.status();
+        let body: Value = resume_resp.json().await?;
+        ensure!(
+            code == StatusCode::OK && body["resumed"] == true,
+            "/resume: {code} {body}"
+        );
+
+        // 4. Hard-cancel target_id while Blocker is STILL holding the cap: must not block on InvGuard.
+        let cancel_resp = tokio::time::timeout(
+            Duration::from_secs(2),
+            http.post(format!("{url}/invocations/{target_id}/cancel"))
+                .send(),
+        )
+        .await
+        .map_err(|_| anyhow!("hard /cancel deadlocked behind /resume holding InvGuard"))??;
+        ensure!(
+            cancel_resp.status() == StatusCode::OK,
+            "hard cancel: {}",
+            cancel_resp.status()
+        );
+        wait_status(&url, &target_id, "failed").await?;
+
+        blocker_gate.add_permits(1);
+        Ok(())
+    })
+    .await;
+
+    node.shutdown().await;
+    r
+}
+
+/// **`POST /invocations/{id}/resume` with a dead SDK returns `200`, not `500`:**
+/// Once `paused -> running` is durably committed, an SDK transport failure must not make
+/// `/resume` return HTTP `500` (which fools operators into retrying and getting `409`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "red until turn::resume swallows post-commit non-fenced SDK errors"]
+async fn resume_with_dead_sdk_returns_200_not_500() -> Result<()> {
+    let sdk = TestSdk::spawn(SdkState::default()).await?;
+
+    let bucket = common::bucket();
+    let node = start_node(&bucket, Duration::from_secs(2)).await?;
+    let url = node.node.url();
+    let http = Client::new();
+
+    let r = within(TEST_DEADLINE, "resume with dead sdk", async {
+        register(&url, &sdk.url).await?;
+        let target_id = send_scoped(&http, &url, "dead", "Blocker", "pause", None).await?;
+        wait_status(&url, &target_id, "paused").await?;
+
+        // Kill the SDK before calling /resume.
+        drop(sdk);
+
+        let resp = http
+            .post(format!("{url}/invocations/{target_id}/resume"))
+            .send()
+            .await?;
+        let code = resp.status();
+        let text = resp.text().await?;
+        ensure!(
+            code == StatusCode::OK,
+            "expected 200 after durable paused->running even with dead SDK, got {code}: {text}"
+        );
+        Ok(())
+    })
+    .await;
+
+    node.node.shutdown().await;
+    r
+}
+
+/// **`POST /invocations/{id}/cancel?mode=signal` with a dead SDK returns `200 { cancelled: false }`
+/// (not `500`), persists `CANCEL` in `sys_journal`, and does not bump `cancelled` metric.**
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "red until cancel_signal returns 200 on non-fenced SDK errors and only bumps metric on terminal"]
+async fn cancel_signal_with_dead_sdk_returns_200_not_500_and_does_not_bump_metric() -> Result<()> {
+    let sdk = TestSdk::spawn(SdkState::default()).await?;
+
+    let bucket = common::bucket();
+    let node = start_node(&bucket, Duration::from_secs(2)).await?;
+    let url = node.node.url();
+    let http = Client::new();
+
+    let r = within(TEST_DEADLINE, "cancel_signal with dead sdk", async {
+        register(&url, &sdk.url).await?;
+        let chat_id = send_scoped(&http, &url, "dead", "Chat", "waitCancel", Some("k1")).await?;
+        wait_status(&url, &chat_id, "suspended").await?;
+
+        // Kill the SDK so the cooperative cancel turn gets connection refused.
+        drop(sdk);
+
+        let before = common::metric(&url, "cairnflow_invocations_cancelled_total")
+            .await
+            .unwrap_or(0);
+        let resp = http
+            .post(format!("{url}/invocations/{chat_id}/cancel?mode=signal"))
+            .send()
+            .await?;
+        let code = resp.status();
+        let text = resp.text().await?;
+        ensure!(
+            code == StatusCode::OK,
+            "expected 200 {{cancelled: false}} with dead SDK, got {code}: {text}"
+        );
+        let body: Value = serde_json::from_str(&text)?;
+        ensure!(
+            body["cancelled"] == false,
+            "invocation did not finish, must report cancelled=false: {body}"
+        );
+        let after = common::metric(&url, "cairnflow_invocations_cancelled_total")
+            .await
+            .unwrap_or(0);
+        ensure!(
+            after == before,
+            "cancelled metric must not bump when cooperative cancel did not reach terminal: {before} -> {after}"
+        );
+        // Verify CANCEL signal (idx 1) was durably written into sys_journal.
+        let journal: Value = http
+            .get(format!("{url}/invocations/{chat_id}/journal"))
+            .send()
+            .await?
+            .json()
+            .await?;
+        ensure!(
+            journal.as_array().is_some_and(|a| a.len() >= 2),
+            "expected CANCEL signal persisted in journal: {journal}"
+        );
+        Ok(())
+    })
+    .await;
+
+    node.node.shutdown().await;
+    r
+}
+
+/// **`/send` and post-grace `/invoke` queued behind a busy VO lock release `InvGuard`
+/// so hard `/cancel` answers immediately on the same leader (no restart required).**
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "red until /send and post-grace /invoke hand off to runner instead of holding InvGuard"]
+async fn send_and_invoke_queued_behind_vo_lock_can_be_cancelled_immediately() -> Result<()> {
+    use common::fake_sdk::{FakeSdk, Step};
+    let sdk = FakeSdk::builder()
+        .gated_object("Vault", "hold", vec![Step::output("held")])
+        .object("Vault", "next", vec![Step::output("next")])
+        .spawn()
+        .await?;
+
+    let bucket = common::bucket();
+    let node = start_node(&bucket, Duration::from_secs(10)).await?;
+    let url = node.node.url();
+    let http = Client::new();
+
+    let r = within(
+        TEST_DEADLINE,
+        "cancel queued /send and /invoke on same leader",
+        async {
+            register(&url, &sdk.url).await?;
+
+            // 1. Occupy VO lock `Vault/k-lock` on the SDK gate.
+            let _holder = send_scoped(&http, &url, "vo", "Vault", "hold", Some("k-lock")).await?;
+            let t0 = std::time::Instant::now();
+            while sdk.starts_of("Vault", "hold").is_empty() {
+                ensure!(
+                    t0.elapsed() < Duration::from_secs(5),
+                    "holder never started"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+
+            // 2. Enqueue a `/send` waiter and a post-grace `/invoke` waiter on the same VO key.
+            let send_waiter =
+                send_scoped(&http, &url, "vo", "Vault", "next", Some("k-lock")).await?;
+            let inv_resp = http
+                .post(format!("{url}/scope/vo/invoke/Vault/next?key=k-lock"))
+                .body("{}")
+                .send()
+                .await?;
+            ensure!(
+                inv_resp.status() == StatusCode::ACCEPTED,
+                "expected 202 for queued /invoke, got {}",
+                inv_resp.status()
+            );
+            let inv_body: Value = inv_resp.json().await?;
+            let invoke_waiter = inv_body["id"].as_str().unwrap_or_default().to_string();
+
+            // Give both queued tasks a moment to enter the scheduler wait line.
+            tokio::time::sleep(Duration::from_millis(150)).await;
+
+            // 3. Hard-cancel BOTH waiters while `Vault/hold` STILL holds the VO lock:
+            //    must answer immediately (not deadlock behind `drive_client` holding InvGuard).
+            for (label, id) in [
+                ("send waiter", &send_waiter),
+                ("invoke waiter", &invoke_waiter),
+            ] {
+                let cancel_resp = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    http.post(format!("{url}/invocations/{id}/cancel")).send(),
+                )
+                .await
+                .map_err(|_| {
+                    anyhow!("hard /cancel on {label} ({id}) deadlocked while VO lock held")
+                })??;
+                ensure!(
+                    cancel_resp.status() == StatusCode::OK,
+                    "cancel {label}: {}",
+                    cancel_resp.status()
+                );
+                wait_status(&url, id, "failed").await?;
+            }
+
+            sdk.gate().release(1);
+            Ok(())
+        },
+    )
     .await;
 
     node.node.shutdown().await;
