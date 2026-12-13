@@ -65,11 +65,11 @@
 //! | [`Action::Act`] at `Deferred` | — | `Locks` nudges `Scheduler::lock_freed`, `requeue_freed`: the ticket asks again with the same `seq` ⇒ `Parked` — enabled when the invocation lock is free |
 //! | [`Action::Act`] at `Stale` | — | the task of an adopted ticket polls for the first time: nack or `claim` (the ticket is no longer alive) — both return the permit per `held_before`, the task ends |
 //! | [`Action::DrainNack`] | `CompletionArrived` | the drainer holds the target's invocation lock exactly when a granted ticket's turn polls: nack, then the drainer delivers the row (the ticket is still `live` ⇒ no turn handed over) |
-//! | [`Action::Signal`] | `Drive` (a turn carrying a signal) | `deliver_signal_and_drive` (external signal, cooperative cancel): `Locks::invocation`, then `drive` — the permit request (`acquire_cooled`) first adopts the same invocation's ticket (`adopt`) |
+//! | [`Action::Signal`] | `Drive` (a turn after delivering CANCEL) | `deliver_signal_and_drive` (cooperative cancel `cancel?mode=signal`): `Locks::invocation`, write CANCEL into the journal first, then `drive` — the permit request (`acquire_cooled`) first adopts the same invocation's ticket (`adopt`). External signals (`/awakeables/*`, `/invocations/{id}/signal`) now take the `CompletionArrived` / `Table::Inbound` path (`Action::Drain`) |
 //! | [`Action::GateFail`] | `TurnFailed { BeforeRunning }` (a `planned` turn) | reading the status at the start of `drive_with_permit` fails (`gate_status`, failpoint `turn::gate_turn`): `TurnPermit::drop` releases the permit keeping the VO lock; a turn with a pre-planned retry tells the core (`failed_before_running`), other turns drop unacked (the rescue net). A ticket's turn does not ack early (`drive_granted`) |
 //! | `Then::RequestPermit` of a background turn | — | `turn::drive_dispatched`: the request in the same engine hold as the gate; granted at once ⇒ go on in the task, otherwise park a ticket (`Pc::Parked`, release the invocation lock). Every request first **adopts the live ticket** of the same invocation (`Scheduler::adopt`) — one entry per invocation in the queue; a granted ticket that has not taken the lock yet ([`Pc::Handed`]) hands its permit to the request (`Granted { held_before }` of that grant) |
 //! | [`Action::Act`] at `Granted` | `PermitGranted` | `drive_with_permit` → `begin_turn` |
-//! | [`Action::Throttle`] | `Throttled` | the earlier shell (`permit_wait_in_task`): the wait slice ran out because of the budget → `park_for_retry` / `drive_retry` (the slice check reads the scheduler's RAM, without taking the engine). Background turns are no longer throttled at the permit request; `Event::Throttled` remains for `resume`/external signals (`acquire_turn_background`) — M4 does not model their throttling |
+//! | [`Action::Throttle`] | `Throttled` | the earlier shell (`permit_wait_in_task`): the wait slice ran out because of the budget → `park_for_retry` / `drive_retry` (the slice check reads the scheduler's RAM, without taking the engine). Background turns are no longer throttled at the permit request; `Event::Throttled` remains for `resume` and cooperative cancel (`acquire_turn_background`) — M4 does not model their throttling |
 //! | [`Action::Act`] at `Began` | `TurnStarted` | the preflight of `drive_one` (`View::tenant_refused_ms` from `permit::refused_ms`) |
 //! | [`Action::Act`] at `Ready` | — | `turn/sdk.rs`: `sync` (empty tail), then send to the SDK — enabled when every write is durable. A tenant refused at that moment (`refused_now` in the closure calling the SDK) ⇒ `Step::Refused`, back to `Began` (preflight again) |
 //! | [`Action::Refuse`], [`Action::Admit`] | — | `PUT /admin/tenants/{t}/state suspended`/`active` applied on the node (`TenantSettings::refresh` → a new generation of the source) |
@@ -246,9 +246,9 @@
 //!   returns the permit at once — the same outcome as [`Pc::Stale`] returning the
 //!   permit at the next step. A client turn's or `resume`'s request adopts
 //!   tickets like a background turn, but in M4 it never meets one (a client turn
-//!   is only the first turn; `resume` needs `paused`); an external signal
-//!   ([`Action::Signal`]) does. An external signal is not throttled at the
-//!   permit request (its `Event::Throttled` is not modelled).
+//!   is only the first turn; `resume` needs `paused`); cooperative cancel
+//!   ([`Action::Signal`]) does. Cooperative cancel is not throttled at the
+//!   permit request in M4 (its `Event::Throttled` is not modelled).
 
 use {
     cairn_lifecycle::{

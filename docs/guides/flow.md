@@ -1011,8 +1011,11 @@ Changing a rule ⇒ change the table and M4 in the same commit (AGENTS.md §2).
   v7 messages carry the caller's tenant (the drainer reads the waiter's metadata when sending;
   `task_send_signal` writes the turn's tenant), and the destination range trusts that field because
   `/internal/inbound` is authenticated with the cluster secret; a v5 message without the field ⇒
-  `default`. Human signals (`/invocations/{id}/signal`) take another path
-  (`deliver_signal_and_drive`), already checked at ingress. Tests:
+  `default`. Human signals (`/invocations/{id}/signal`, `/awakeables/{id}/{resolve,reject}`)
+  are checked at ingress (`ensure_visible`) and either write directly into the journal under
+  `try_invocation` (handing off to `Runner`) or enqueue into `Table::Inbound` when the target is
+  mid-turn (delivered by `settle_signal_local` once the lock releases); cooperative cancel
+  (`cancel?mode=signal`) writes CANCEL durably before calling `drive` (`deliver_signal_and_drive`). Tests:
   `crates/cairn-server/tests/tenant_isolation.rs::alpha_sdk_cannot_reach_bravo_by_id`
   (same range and cross-range), `crates/cairn-server/tests/interrange.rs::foreign_tenant_watch_and_signal_across_nodes_answer_not_found`
   (cross-node), `crates/cairn-engine/src/interpartition.rs::tests::watch_and_signal_carry_tenant`.

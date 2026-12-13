@@ -44,20 +44,25 @@ pub(super) async fn deliver_signal_and_drive<'c>(
         duty.ack();
         return Ok(());
     }
+    // Write the signal durably BEFORE asking for a turn permit inside `drive`: if
+    // `acquire_turn_background` gives up on a budget limit (`throttled`), the signal
+    // is already in the journal and will be replayed when the parked retry fires.
+    let mut inv = engine.load(ds.target, params_for(&ds.target)).await?;
+    engine.step(&mut inv, Event::Start).await?;
+    engine
+        .deliver_signal(&mut inv, cairn_engine::signal_notification(&ds), source)
+        .await?;
+    super::audit_end(engine, ctx, audit, &ds.target, "noop").await?;
     drive(
         engine,
         ctx,
         ds.target,
-        Some((Wake::Signal(cairn_engine::signal_notification(&ds)), source)),
+        None,
         &mut guard,
         lc::Turn::PLAIN,
         duty,
     )
     .await?;
-    // The delivery batch did not run (the turn was throttled, the SDK failed before getting
-    // there): the signal is not in the journal — write nothing; if it was delivered, the row
-    // went with that batch.
-    drop(audit);
     Ok(())
 }
 
