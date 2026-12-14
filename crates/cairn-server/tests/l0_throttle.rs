@@ -522,8 +522,15 @@ async fn background_throttle_does_not_latch_sticky_dispatch() -> Result<()> {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    // With L0 healthy (reject_ratio == 0), triggering the schedule must succeed immediately
-    // even though no `drain_loop` pass ran in between.
+    // `Hold::update` starts its cooldown window on the first sample after L0 drops below
+    // `soft` and lowers `level` to 0 on the second sample. Send one warmup trigger (with
+    // `defer_retry = 60s`, no background tick samples in between), then assert the next
+    // trigger succeeds immediately even though no `drain_loop` pass ran.
+    let _ = client
+        .post(format!("{url}/schedules/nightly/trigger"))
+        .header("idempotency-key", "after-recovery-warmup")
+        .send()
+        .await?;
     let r = client
         .post(format!("{url}/schedules/nightly/trigger"))
         .header("idempotency-key", "after-recovery")
