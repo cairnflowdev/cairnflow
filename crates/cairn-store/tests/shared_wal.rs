@@ -1434,6 +1434,79 @@ async fn huge_linger_is_clamped_not_overflowing() -> Result<()> {
     Ok(())
 }
 
+/// **Adaptive linger when W > 1.** While a PUT is already in flight (`inflight > 0`),
+/// new commits batch for a full `window` instead of cutting after the 1 ms idle `linger`,
+/// coalescing follow-up arrivals into one pipelined object.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adaptive_linger_batches_for_window_while_put_is_inflight() -> Result<()> {
+    let b = bucket();
+    let cfg = NodeWalConfig {
+        stripes: 1,
+        inflight: 2,
+        window: Duration::from_millis(80),
+        linger: Duration::from_millis(1),
+        put_timeout: Duration::from_secs(5),
+        gc_interval: Duration::from_secs(3600),
+        ..fast()
+    };
+    let n = node(&b, "a", cfg).await?;
+    let (mut w, _keeper) = acquire(&b, &n, 0).await?;
+    w.wait_durable().await?;
+
+    // Gate object #0 of our test burst so `inflight == 1` while later commits arrive.
+    let gate = Gate::closed();
+    let rule = b.faulty.add_rule(Rule::new(
+        OpSet::PUT,
+        PathMatch::Contains(object_path(&n, 0)),
+        Action::Gate(gate.clone()),
+    ));
+    let before = b.faulty.counts();
+    let index_before = index_puts(&b);
+
+    let mut m = Mutations::new();
+    m.set_invocation_status(&id(1), b"in-flight-0");
+    w.commit(m).await?;
+    assert!(
+        eventually(Duration::from_secs(2), || async { gate.blocked() == 1 }).await,
+        "first PUT did not start"
+    );
+
+    // Wait past `last_due + window` so the old `t + linger` rule would have cut m2 in 1 ms.
+    tokio::time::sleep(Duration::from_millis(90)).await;
+    let mut m = Mutations::new();
+    m.set_invocation_status(&id(2), b"batched-a");
+    w.commit(m).await?;
+    // 25 ms is well past `linger = 1 ms` but well below `window = 80 ms`: must not have cut yet.
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert_eq!(
+        data_puts_since(&b, &before, index_before),
+        1,
+        "second commit cut after 1 ms linger while first PUT was still in flight"
+    );
+
+    // Commit m3 before the 80 ms window elapses: m2 and m3 must coalesce into object #1.
+    let mut m = Mutations::new();
+    m.set_invocation_status(&id(3), b"batched-b");
+    w.commit(m).await?;
+    let log = n.wal.log_of(0);
+    assert!(
+        eventually(Duration::from_secs(2), || async {
+            objects(&b, &log).await.unwrap().contains(&1)
+        })
+        .await,
+        "coalesced second object did not land while first PUT was in flight"
+    );
+    b.faulty.remove_rule(rule);
+    gate.open();
+    w.wait_durable().await?;
+    assert_eq!(
+        data_puts_since(&b, &before, index_before),
+        2,
+        "expected exactly 2 data PUTs (in-flight #0 + coalesced #1)"
+    );
+    Ok(())
+}
+
 // ─────────────────────────────────────────── commit latency (bench load.ts)
 
 /// `k` committers at once on **one** writer (like the engine: commit inside the

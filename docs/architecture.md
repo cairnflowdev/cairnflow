@@ -355,8 +355,10 @@ Every assumption cairn makes about SlateDB's behaviour — patched or not — is
 | — | An in-process GC skips passes while the DB is idle; dead compaction workers' jobs are reclaimed on the commit tick | Idle cost; liveness | Not upstream |
 | — | A spawn hook that runs SlateDB's tasks in a caller scope | Deterministic simulation (section 11) | Not upstream |
 | — | The compactor runs one job per destination sorted run, and every finished job keeps its final status in one stored version of the compaction ledger | A full compaction requested twice must not close the DB (G30); tenant purge counts only a compaction that is stored as completed (G31) | Not upstream |
+| — | `DbBuilder::with_flush_runtime`, zero-alloc `TransactionManager::commit_write_batch` fast path when no transactions are active, and `WriteBatch::delete_bytes` | Keeps L0 memtable flushing off the latency-sensitive engine runtime and eliminates per-commit key/set copies | Not upstream |
+| — | `CompactorBuilder::with_concurrency_semaphore` and read-only compactor disk-cache probing (`GetAction::Probe`) | Bounds total concurrent subcompactions node-wide while allowing single-range bursts, and reads freshly flushed L0 SSTs from local disk cache without polluting it on misses (DC1/DC2) | Not upstream |
 
-The fork adds 23 patch commits (and one that lists them in `CAIRNFLOW.md`) on top of the `v0.18.1` release (`git -C vendor/slatedb log --oneline
+The fork adds 25 patch commits (and one that lists them in `CAIRNFLOW.md`) on top of the `v0.18.1` release (`git -C vendor/slatedb log --oneline
 v0.18.1..HEAD`). Removing the fork by upstreaming these changes is a long-term goal; until then a
 SlateDB upgrade is a rebase of the fork plus a run of the library contract tests.
 
