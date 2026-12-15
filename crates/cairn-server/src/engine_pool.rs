@@ -565,7 +565,7 @@ pub fn background_runtime() -> std::io::Result<tokio::runtime::Handle> {
 
 /// Number of threads of [`background_runtime`].
 pub fn background_threads() -> usize {
-    (EnginePool::default_threads() / 4).max(1)
+    (EnginePool::default_threads() / 2).max(2)
 }
 
 /// Subtracts the thread's load when a job ends — on every way out, panics

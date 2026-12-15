@@ -1465,7 +1465,7 @@
     {
       "type": "timeseries",
       "title": "L0 views by range",
-      "description": "cairnflow_range_l0_views{range}, cap 8 (l0_max_ssts). Soft throttling starts at --l0-soft (default 5).",
+      "description": "cairnflow_range_l0_views{range}, cap 16 (l0_max_ssts). Soft throttling starts at --l0-soft (default 10).",
       "id": 28,
       "datasource": {
         "type": "prometheus",

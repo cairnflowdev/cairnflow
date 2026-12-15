@@ -302,14 +302,25 @@ pub fn block_cache_policy() -> slatedb::BlockCachePolicy {
         .with_compaction_output_targets(&[CacheTarget::Index, CacheTarget::Filters])
 }
 
-/// Conservative per-range compaction worker limits for nodes that lead many ranges.
-///
-/// SlateDB defaults (`max_subcompactions = 4`, `max_fetch_tasks = 4`, `bytes_to_fetch = 2 MiB`)
-/// can buffer ~185–256 MiB per active compaction; lowering them bounds peak RSS when several
-/// ranges compact concurrently on one node.
-pub const COMPACTION_MAX_SUBCOMPACTIONS: usize = 2;
-pub const COMPACTION_MAX_FETCH_TASKS: usize = 2;
-pub const COMPACTION_BYTES_TO_FETCH: usize = 512 << 10;
+/// L0 view and per-key overlap caps for every range Db (paired with LZ4 SST compression
+/// and the node-wide compaction concurrency semaphore).
+pub const L0_MAX_SSTS: usize = 16;
+pub const L0_MAX_SSTS_PER_KEY: usize = 16;
+
+/// Per-range compaction worker concurrency limits, bounded node-wide by
+/// [`default_compaction_semaphore`] so a single hot range can burst to 4 subcompactions
+/// without causing multi-range OOM.
+pub const COMPACTION_MAX_SUBCOMPACTIONS: usize = 4;
+pub const COMPACTION_MAX_FETCH_TASKS: usize = 4;
+pub const COMPACTION_BYTES_TO_FETCH: usize = 2 << 20;
+
+/// Node-wide semaphore capping total concurrent subcompactions across all ranges on a node.
+pub fn default_compaction_semaphore() -> Arc<tokio::sync::Semaphore> {
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2);
+    Arc::new(tokio::sync::Semaphore::new((cores * 2).max(4)))
+}
 
 /// Periods of SlateDB's **background poll** loops on a partition that is leading.
 ///

@@ -1173,6 +1173,165 @@ async fn d2_corrupt_part_is_refetched() -> Result<()> {
     Ok(())
 }
 
+/// **D1 (compactor probe).** The compactor probes cached compacted SST parts on hit without
+/// writing uncached SSTs into the disk cache on miss (`GetAction::Probe`).
+///
+/// 1. Write 2 L0 SSTs *without* disk cache, reopen raw `Db` (so no foreground reads populate
+///    the cache) with an empty disk cache, run full compaction: verify none of the source L0
+///    SSTs were written into the disk cache.
+/// 2. Write 2 L0 SSTs *with* disk cache (populating L0s via `cache_on_flush`), reopen raw `Db`
+///    with the same disk cache (fresh RAM cache), run full compaction: verify the compactor
+///    hits the disk cache and all rows read back intact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn d1_compactor_probes_disk_cache_without_populating_on_miss() -> Result<()> {
+    // Part 1: miss does not populate the disk cache.
+    let dir_miss = TempDir::new("disk-d1-compactor-miss");
+    let store_miss: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    sealed_with(&bare_stores(store_miss.clone()), 0, 2, b"cold").await?;
+    let cached_miss = cached_stores(store_miss.clone(), &dir_miss.0).await?;
+    let db = cached_miss.open_db(0).await?;
+    let admin = AdminBuilder::new(cached_miss.range_path(0), store_miss.clone()).build();
+    let m0 = admin.read_manifest(None).await?.context("manifest")?;
+    ensure!(
+        !m0.l0().is_empty() && m0.compacted().is_empty(),
+        "expected uncompacted L0s before probe: l0={} runs={}",
+        m0.l0().len(),
+        m0.compacted().len()
+    );
+    let source_ids: Vec<String> = m0
+        .l0()
+        .iter()
+        .map(|v| v.sst.id.value().to_string())
+        .collect();
+    let mut id = cached_miss
+        .submit_full_compaction(0)
+        .await?
+        .requested()
+        .context("expected L0s to compact")?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        db.wake_compactor();
+        match cached_miss.full_compaction_done(0, &mut id).await? {
+            Some(true) => break,
+            Some(false) => {
+                let comp = admin.read_compaction(id.id.parse()?, None).await?;
+                anyhow::bail!("compaction failed on miss probe: {comp:?}");
+            }
+            None => {}
+        }
+        ensure!(
+            tokio::time::Instant::now() < deadline,
+            "compaction timed out on miss probe"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let after_miss = cached_files(&dir_miss.0);
+    ensure!(
+        after_miss
+            .iter()
+            .all(|f| !source_ids.iter().any(|src| f.contains(src.as_str()))),
+        "compactor miss populated disk cache with source L0s: {after_miss:?} (sources: {source_ids:?})"
+    );
+    db.close().await?;
+
+    // Part 2: hit serves from disk cache.
+    let dir_hit = TempDir::new("disk-d1-compactor-hit");
+    let store_hit: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    sealed_with(
+        &cached_stores(store_hit.clone(), &dir_hit.0).await?,
+        0,
+        2,
+        b"warm",
+    )
+    .await?;
+    let cached_hit = cached_stores(store_hit.clone(), &dir_hit.0).await?;
+    let db = cached_hit.open_db(0).await?;
+    let mut id = cached_hit
+        .submit_full_compaction(0)
+        .await?
+        .requested()
+        .context("expected L0s to compact")?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        db.wake_compactor();
+        match cached_hit.full_compaction_done(0, &mut id).await? {
+            Some(true) => break,
+            Some(false) => anyhow::bail!("compaction failed on hit probe"),
+            None => {}
+        }
+        ensure!(
+            tokio::time::Instant::now() < deadline,
+            "compaction timed out on hit probe"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let snap = cached_hit.disk_cache().context("cache enabled")?.snapshot();
+    ensure!(
+        snap.hits > 0,
+        "compactor did not hit cached L0 SSTs: {snap:?}"
+    );
+    db.close().await?;
+    ensure!(
+        journal_via(&bare_stores(store_hit), 0).await?.len() == 2,
+        "compacted rows missing after probe hit"
+    );
+    Ok(())
+}
+
+/// **D2 (compactor corrupt part).** When the compactor probes a corrupt part in the disk
+/// cache, validation retry reissues with `Refetch` (`tag.retry.is_some()` takes precedence
+/// over `TableStoreKind::Compactor => GetAction::Probe`), healing the part from upstream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn d2_compactor_refetches_corrupt_cached_part() -> Result<()> {
+    let dir = TempDir::new("disk-d2-compactor");
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    sealed_with(&cached_stores(store.clone(), &dir.0).await?, 0, 2, b"hang").await?;
+    let mut hit = 0;
+    for f in cached_files(&dir.0) {
+        if !f.contains("_part") {
+            continue;
+        }
+        let p = dir.0.join(&f);
+        let len = std::fs::metadata(&p)?.len() as usize;
+        std::fs::write(&p, vec![0xA5; len])?;
+        hit += 1;
+    }
+    ensure!(hit > 0, "no part to corrupt");
+
+    let cached = cached_stores(store.clone(), &dir.0).await?;
+    let w = writer(&cached, 0).await?;
+    let admin = AdminBuilder::new(cached.range_path(0), store.clone()).build();
+    let mut id = cached
+        .submit_full_compaction(0)
+        .await?
+        .requested()
+        .context("expected L0s to compact")?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        w.wake_compactor();
+        match cached.full_compaction_done(0, &mut id).await? {
+            Some(true) => break,
+            Some(false) => {
+                let comp = admin.read_compaction(id.id.parse()?, None).await?;
+                anyhow::bail!("compaction failed on corrupt cached part: {comp:?}");
+            }
+            None => {}
+        }
+        ensure!(
+            tokio::time::Instant::now() < deadline,
+            "compaction timed out on corrupt cached part"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let rows = w.journal_unbounded(&INV).await?;
+    ensure!(
+        rows.len() == 2 && rows.iter().all(|(_, b)| b.as_ref() == b"hang"),
+        "compacted rows corrupted: {rows:?}"
+    );
+    w.seal().await?;
+    Ok(())
+}
+
 /// **D3. Two ranges sharing one cache never read each other's data.** The cache key is the
 /// object path (SSTs are named by ULID under `ranges/<id>/compacted/`), not the user key:
 /// the same journal key in two ranges is two different SSTs.
