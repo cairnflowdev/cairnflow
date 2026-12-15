@@ -88,7 +88,8 @@ pub use {
         verified_s3_server, warm_sst_metadata, CloseMark, CompactionWatch, DbCacheSnapshot,
         FullCompaction, ObjectStores, PollIntervals, RangeCheckpoint, RangePins, RangeRefs,
         RangeSize, StoreLocation, StoreTier, DEFAULT_FLUSH_INTERVAL, DEFAULT_OPEN_DB_BOUND,
-        DEFAULT_POLLS, L0_MAX_SSTS, L0_MAX_SSTS_PER_KEY, S3_CLIENT_RETRY_TIMEOUT, WARM_MEM_DEADLINE,
+        DEFAULT_POLLS, L0_MAX_SSTS, L0_MAX_SSTS_PER_KEY, S3_CLIENT_RETRY_TIMEOUT,
+        WARM_MEM_DEADLINE,
     },
     deployments::{
         check_id as check_deployment_id, CatalogDoc, DeploymentStore, LoadedCatalog,
