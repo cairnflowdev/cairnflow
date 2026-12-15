@@ -811,7 +811,7 @@ mod tests {
     fn throttle_at(l0: Rc<Cell<usize>>) -> Throttle {
         Throttle::new(
             L0ThrottleConfig::default(),
-            8,
+            l0_cap(),
             move || l0.get(),
             Arc::default(),
         )
@@ -836,7 +836,7 @@ mod tests {
 
     #[test]
     fn at_cap_minus_one_sheds_about_ninety_percent_never_all() {
-        let l0 = Rc::new(Cell::new(7));
+        let l0 = Rc::new(Cell::new(l0_cap() - 1));
         let t = throttle_at(Rc::clone(&l0));
         let n = 20_000;
         let rejected = (0..n).filter(|_| !t.admit_ingress()).count();
@@ -848,7 +848,7 @@ mod tests {
 
     #[test]
     fn deferral_is_sticky_within_a_pass_and_wakes_the_loop() {
-        let l0 = Rc::new(Cell::new(7));
+        let l0 = Rc::new(Cell::new(l0_cap() - 1));
         let t = throttle_at(Rc::clone(&l0));
         t.begin_pass();
         // Flip until one defer: from then on every `StartCall` in the pass is deferred.
@@ -879,14 +879,14 @@ mod tests {
 
     #[test]
     fn background_deferral_does_not_latch_sticky_dispatch() {
-        let l0 = Rc::new(Cell::new(7));
+        let l0 = Rc::new(Cell::new(l0_cap() - 1));
         let cfg = L0ThrottleConfig {
             cooldown: Duration::ZERO,
             ..Default::default()
         };
         let t = Throttle::new(
             cfg,
-            8,
+            l0_cap(),
             {
                 let l0 = Rc::clone(&l0);
                 move || l0.get()
