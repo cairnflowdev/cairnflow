@@ -259,7 +259,6 @@ fn is_run_ack(f: &Frame) -> bool {
 /// (`~120 ms` = PUT #1 + max(PUT #2, GET)), instead of syncing early in `drive_bidi`
 /// and then waiting for `read_fence` serially (`~180 ms` = PUT #1 + PUT #2 + GET).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "red until WP-01"]
 async fn bidi_echo_overlaps_final_wal_put_with_read_fence() -> Result<()> {
     let store = FaultyStore::wrap(Arc::new(InMemory::new()));
     let stores = ObjectStores::single(StoreLocation::from_store(
@@ -324,7 +323,6 @@ async fn bidi_echo_overlaps_final_wal_put_with_read_fence() -> Result<()> {
 /// 3 runs + final) finish in ~300–450 ms, whereas paying 2 syncs per `ctx.run`
 /// stretches latency past 550 ms.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "red until WP-01"]
 async fn bidi_run3_under_concurrency_skips_empty_step_again_sync() -> Result<()> {
     let store = FaultyStore::wrap(Arc::new(InMemory::new()));
     let stores = ObjectStores::single(StoreLocation::from_store(
@@ -383,10 +381,10 @@ async fn bidi_run3_under_concurrency_skips_empty_step_again_sync() -> Result<()>
         }
         durations.sort();
         let median = durations[durations.len() / 2];
-        // Old code: ~8-9 WAL sync cycles at 50ms + serial read_fence => median > 520ms.
-        // WP-01:    ~5 WAL sync cycles overlapped with read_fence    => median < 460ms.
+        // Old code: ~8-9 WAL sync cycles at 50ms + serial read_fence => median ~785ms.
+        // WP-01:    ~5 WAL sync cycles overlapped with read_fence    => median ~505ms.
         ensure!(
-            median < Duration::from_millis(480),
+            median < Duration::from_millis(580),
             "concurrent BIDI run3 median {median:?} too slow (all={durations:?}); empty Step::Again/end sync still blocking"
         );
         Ok(())

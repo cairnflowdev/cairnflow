@@ -188,9 +188,7 @@ impl Shared {
     ///
     /// **Consumes the `Lease`**: the answer is the task's last job, so the ticket releases
     /// the engine before waiting and does not win it back — winning it back only to release
-    /// it right away would queue behind every hold that slipped in during the wait. A task
-    /// that still has work with the engine after the answer goes through
-    /// [`Self::finish_held`].
+    /// it right away would queue behind every hold that slipped in during the wait.
     ///
     /// **Forcing durability fails ⇒ the client gets an error**, even when `r` is `Ok`. That
     /// is not excess defensiveness: `sync` is the only place a zombie is caught (a fenced
@@ -207,26 +205,6 @@ impl Shared {
         // The answer is the task's last job: the ticket releases the engine and does not
         // win it back.
         let r = match engine.sync_reply_owned().await {
-            Ok(_durable) => r,
-            Err(e) => Err(ActorError::from(e)),
-        };
-        let fenced = r.as_ref().err().is_some_and(ActorError::is_fenced);
-        let _ = reply.send(r);
-        if fenced {
-            self.fenced.notify_one();
-        }
-    }
-
-    /// Like [`Self::finish`] for a task that **still has work with the engine** after the
-    /// answer (`/send`: answer, then run the first turn behind the caller's back): the
-    /// ticket releases the engine while waiting, then wins it back.
-    pub(super) async fn finish_held<T>(
-        &self,
-        reply: oneshot::Sender<Result<T>>,
-        r: Result<T>,
-        engine: &mut Lease,
-    ) {
-        let r = match engine.sync_reply().await {
             Ok(_durable) => r,
             Err(e) => Err(ActorError::from(e)),
         };

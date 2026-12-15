@@ -522,12 +522,12 @@ async fn on_new(
             }
         }
         Reply::Submit(tx) => {
-            // Answer **right here** — the invocation is durable (`finish_held` itself forced it),
-            // so the id given to the client can be looked up. Release `InvGuard` and hand off
-            // to `ctx.runner` so queued `/send` waiters park a `Ticket` without blocking admin
+            // Answer **right here** — `sh.finish` releases the engine lock before waiting
+            // for durability and the read fence (LS-5), so `/send` does not reacquire the
+            // engine just to drop it. Release `InvGuard` and hand off to `ctx.runner` so
+            // queued `/send` waiters park a `Ticket` without blocking admin
             // `cancel`/`migrate`/`restart`.
-            sh.finish_held(tx, Ok(InvokeOutcome::Waiting), &mut engine)
-                .await;
+            sh.finish(tx, Ok(InvokeOutcome::Waiting), engine).await;
             drop(guard);
             ctx.runner.queue(id);
             duty.ack();

@@ -1282,37 +1282,41 @@ pub(super) async fn drive_bidi(
             if !stepped {
                 continue;
             }
-            // SDK ≤ v5 reads inline; v6 receives refs + URLs.
-            super::values::prepare_down(
-                engine,
-                &ctx.clients.values,
-                deployment.wire_version,
-                &inv,
-                &mut out,
-                super::values::Down::Mid,
-            )
-            .await?;
-            let durable = engine.sync().await?;
-            // The handler is still running (the machine has no outcome): this
-            // batch lets it take one more step. A tenant just suspended ⇒ stop at
-            // the step boundary — the journal is durable up to here, the next run
-            // replays from there —, like `REQUEST_RESPONSE`, where each `ctx.run`
-            // ends a request.
-            let running = inv.outcome().is_none();
-            let Some(sent) = awaiting_sdk(engine, ctx, &durable, async |r: &Released| {
-                if running && refused_now(ctx, &inv.target.tenant) {
-                    return None;
-                }
-                Some(session.send(&out, r).await)
-            })
-            .await
-            else {
-                return Ok(sdk_timed_out(ctx, engine.partition(), &id, "BIDI_STREAM"));
-            };
-            let Some(sent) = sent else {
+            if !out.is_empty() {
+                // SDK ≤ v5 reads inline; v6 receives refs + URLs.
+                super::values::prepare_down(
+                    engine,
+                    &ctx.clients.values,
+                    deployment.wire_version,
+                    &inv,
+                    &mut out,
+                    super::values::Down::Mid,
+                )
+                .await?;
+                let durable = engine.sync().await?;
+                // The handler is still running (the machine has no outcome): this
+                // batch lets it take one more step. A tenant just suspended ⇒ stop at
+                // the step boundary — the journal is durable up to here, the next run
+                // replays from there —, like `REQUEST_RESPONSE`, where each `ctx.run`
+                // ends a request.
+                let running = inv.outcome().is_none();
+                let Some(sent) = awaiting_sdk(engine, ctx, &durable, async |r: &Released| {
+                    if running && refused_now(ctx, &inv.target.tenant) {
+                        return None;
+                    }
+                    Some(session.send(&out, r).await)
+                })
+                .await
+                else {
+                    return Ok(sdk_timed_out(ctx, engine.partition(), &id, "BIDI_STREAM"));
+                };
+                let Some(sent) = sent else {
+                    return Ok(Step::Refused { called_sdk: true });
+                };
+                sent?;
+            } else if inv.outcome().is_none() && refused_now(ctx, &inv.target.tenant) {
                 return Ok(Step::Refused { called_sdk: true });
-            };
-            sent?;
+            }
             if inv.outcome().is_some() {
                 break;
             }
@@ -1337,34 +1341,51 @@ pub(super) async fn drive_bidi(
                 let replayed = 1 + inv.known_entries() as usize;
                 let replay = engine.step(&mut inv, Event::Start).await?;
                 let mut tail = replay[replayed.min(replay.len())..].to_vec();
-                super::values::prepare_down(
-                    engine,
-                    &ctx.clients.values,
-                    deployment.wire_version,
-                    &inv,
-                    &mut tail,
-                    super::values::Down::Mid,
-                )
-                .await?;
-                let durable = engine.sync().await?;
-                let Some(sent) = awaiting_sdk(engine, ctx, &durable, async |r: &Released| {
-                    // The engine is released. This tail makes the SDK rerun the
-                    // handler in RAM — one call like opening a new stream: if the
-                    // tenant is suspended, close the stream and send nothing.
-                    cairn_store::failpoint!("turn::sdk::before_call");
+                if !tail.is_empty() {
+                    super::values::prepare_down(
+                        engine,
+                        &ctx.clients.values,
+                        deployment.wire_version,
+                        &inv,
+                        &mut tail,
+                        super::values::Down::Mid,
+                    )
+                    .await?;
+                    let durable = engine.sync().await?;
+                    let Some(sent) = awaiting_sdk(engine, ctx, &durable, async |r: &Released| {
+                        // The engine is released. This tail makes the SDK rerun the
+                        // handler in RAM — one call like opening a new stream: if the
+                        // tenant is suspended, close the stream and send nothing.
+                        cairn_store::failpoint!("turn::sdk::before_call");
+                        if refused_now(ctx, &inv.target.tenant) {
+                            return None;
+                        }
+                        Some(session.send(&tail, r).await)
+                    })
+                    .await
+                    else {
+                        return Ok(sdk_timed_out(ctx, engine.partition(), &id, "BIDI_STREAM"));
+                    };
+                    let Some(sent) = sent else {
+                        return Ok(Step::Refused { called_sdk: true });
+                    };
+                    sent?;
+                } else {
+                    // Nothing new to send down the wire (e.g. `ctx.run` whose ack
+                    // already went out above): skip the redundant WAL sync so
+                    // unrelated concurrent commits on this range do not stall the
+                    // stream. Under `failpoints`, still release the engine around
+                    // `before_call` so pause tests cannot deadlock.
+                    #[cfg(feature = "failpoints")]
+                    engine
+                        .released(async |_| {
+                            cairn_store::failpoint!("turn::sdk::before_call");
+                        })
+                        .await;
                     if refused_now(ctx, &inv.target.tenant) {
-                        return None;
+                        return Ok(Step::Refused { called_sdk: true });
                     }
-                    Some(session.send(&tail, r).await)
-                })
-                .await
-                else {
-                    return Ok(sdk_timed_out(ctx, engine.partition(), &id, "BIDI_STREAM"));
-                };
-                let Some(sent) = sent else {
-                    return Ok(Step::Refused { called_sdk: true });
-                };
-                sent?;
+                }
             }
         }
     }
