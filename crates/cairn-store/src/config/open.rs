@@ -49,6 +49,9 @@ impl ObjectStores {
         if let Some(clock) = crate::entropy::slatedb_clock() {
             builder = builder.with_system_clock(clock);
         }
+        if let Some(window) = boundary_trust_window(&self.polls) {
+            builder = builder.with_boundary_trust_window(window);
+        }
         let gc = builder.build();
         crate::retry::deadline(
             &crate::retry::ops::LINEAGE_COMPACT,
@@ -104,6 +107,13 @@ impl ObjectStores {
                 compression_codec: Some(slatedb::config::CompressionCodec::Lz4),
                 ..Default::default()
             }),
+            // Consolidate sorted runs when count reaches 4 so cold point reads and scans
+            // stay bounded even when small runs never satisfy the 4x size-ratio trigger.
+            scheduler_options: slatedb::config::SizeTieredCompactionSchedulerOptions {
+                sorted_run_consolidation_threshold: 4,
+                ..Default::default()
+            }
+            .into(),
             // G33: a trivial move completes a compaction without rewriting a row, so it drops
             // no tombstone. A full compaction of a tenant purge must rewrite. Off is SlateDB's
             // default; cairn sets it so a change of default cannot turn it on.
@@ -146,7 +156,7 @@ impl ObjectStores {
             compactor_options: Some(compactor.clone()),
             // The shared WAL builds its GC with a separate builder (below) — with two
             // overlapping configs SlateDB warns on every open.
-            garbage_collector_options: shared.is_none().then(|| gc_options(&self.polls)),
+            garbage_collector_options: shared.is_none().then(|| gc_options(&self.polls, range)),
             ..Default::default()
         };
         let mut attempt = 0usize;
@@ -218,7 +228,7 @@ impl ObjectStores {
                 // The shared WAL has no WAL objects or fences under `<root>/wal/`: the Db's
                 // GC only cleans manifests and SSTs; the shared log's objects are the job of
                 // the node's merged GC.
-                let mut opts = gc_options(&self.polls);
+                let mut opts = gc_options(&self.polls, range);
                 opts.wal_fence_options = None;
                 builder = builder.with_wal_writer(init).with_gc_builder(
                     slatedb::GarbageCollectorBuilder::new(
