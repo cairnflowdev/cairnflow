@@ -365,7 +365,10 @@ async fn l0_throttle_sheds_new_work_but_not_in_flight() -> Result<()> {
             _ => return Err(anyhow!("/send returned {code}: {body}")),
         }
     }
-    ensure!(shed > 0, "L0 = {target} yet no throttling among 40 new jobs");
+    ensure!(
+        shed > 0,
+        "L0 = {target} yet no throttling among 40 new jobs"
+    );
     ensure!(started.elapsed() < Duration::from_secs(10));
 
     // (4) Once created, never 429.
