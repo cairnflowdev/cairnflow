@@ -781,6 +781,11 @@ impl<S: RangeStore> Engine<S> {
         if let Some(d) = opts.deployment {
             muts.pin_deployment(&id, d);
         }
+        // Cross-range `StartCall` admission: delete the inbound row in the same
+        // commit as creation instead of paying a second commit afterwards.
+        if let Some(key) = opts.drop_inbound {
+            muts.pop_inbound(key.owner, key.seq, key.kind, &key.id, key.completion_id);
+        }
         // The schedule row moves `next_at` in the same commit as the run it
         // creates (CG-12): death before the commit ⇒ the next leader fires the
         // same instant again; after ⇒ both are durable.

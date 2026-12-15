@@ -60,6 +60,10 @@ impl RuntimeTrace {
         }
     }
 
+    pub(super) fn enabled(&self) -> bool {
+        self.on
+    }
+
     fn next_id(&mut self) -> String {
         self.n += 1;
         let mut h = Sha256::new();

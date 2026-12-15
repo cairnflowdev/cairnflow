@@ -1007,6 +1007,23 @@ pub(super) async fn drive_rr(
         );
     }
     let frames = reply.frames;
+    let v6 = deployment.wire_version >= crate::discovery::WIRE_SEGMENTED;
+    let mut pending: Vec<Event> = Vec::new();
+    let warn_custom = |out: Vec<Message>| {
+        // The service protocol: `0xFC00+` must be forwarded. Here **there is
+        // nowhere to forward it to** — there is only one SDK at the other end and
+        // it just sent this, and the response body is not built yet so nothing
+        // can be written back into it. Dropping it is right; dropping it
+        // silently is not.
+        for m in out {
+            if m.kind() == MessageKind::Custom {
+                tracing::warn!(
+                    message_type = %m.message_type(),
+                    "custom message dropped: REQUEST_RESPONSE has no forwarding path"
+                );
+            }
+        }
+    };
 
     for f in frames {
         // The turn already has an outcome (`End`, `Suspension`, `Error`): as in
@@ -1027,6 +1044,12 @@ pub(super) async fn drive_rr(
         // `payload_too_large` (below), without building a new invocation.
         if f.ty == cairn_protocol::MessageType::CONTINUE_AS_NEW && !engine.frame_oversized(inv, &f)
         {
+            if !pending.is_empty() {
+                warn_custom(engine.step_batch(inv, std::mem::take(&mut pending)).await?);
+                if inv.outcome().is_some() {
+                    break;
+                }
+            }
             let input = continue_input(&f)?;
             return Ok(Step::Done(continue_as_new(engine, ctx, inv, input).await?));
         }
@@ -1043,29 +1066,39 @@ pub(super) async fn drive_rr(
             crate::metering::steps(inv.target.tenant.as_str(), 1);
             crate::stats::note_step();
         }
-        rt.frame(engine, ctx, inv, &f).await;
-        let v6 = deployment.wire_version >= crate::discovery::WIRE_SEGMENTED;
-        let out = match super::values::seal_frame(engine, inv, &f, v6).await? {
-            Some(s) => {
-                engine
-                    .step_sealed_with(inv, s.frame, s.fresh, s.old_bytes)
-                    .await?
+        let needs_single = rt.enabled() || super::values::may_need_seal(engine, inv, &f, v6);
+        if needs_single {
+            if !pending.is_empty() {
+                warn_custom(engine.step_batch(inv, std::mem::take(&mut pending)).await?);
+                if inv.outcome().is_some() {
+                    break;
+                }
             }
-            None => engine.step(inv, Event::FromSdk(f)).await?,
-        };
-        // The service protocol: `0xFC00+` must be forwarded. Here **there is
-        // nowhere to forward it to** — there is only one SDK at the other end and
-        // it just sent this, and the response body is not built yet so nothing
-        // can be written back into it. Dropping it is right; dropping it
-        // silently is not.
-        for m in out {
-            if m.kind() == MessageKind::Custom {
-                tracing::warn!(
-                    message_type = %m.message_type(),
-                    "custom message dropped: REQUEST_RESPONSE has no forwarding path"
-                );
-            }
+            rt.frame(engine, ctx, inv, &f).await;
+            let out = match super::values::seal_frame(engine, inv, &f, v6).await? {
+                Some(s) => {
+                    engine
+                        .step_sealed_with(inv, s.frame, s.fresh, s.old_bytes)
+                        .await?
+                }
+                None => engine.step(inv, Event::FromSdk(f)).await?,
+            };
+            warn_custom(out);
+            continue;
         }
+        let ends_turn = matches!(
+            f.ty,
+            cairn_protocol::MessageType::END
+                | cairn_protocol::MessageType::SUSPENSION
+                | cairn_protocol::MessageType::ERROR
+        );
+        pending.push(Event::FromSdk(f));
+        if ends_turn {
+            warn_custom(engine.step_batch(inv, std::mem::take(&mut pending)).await?);
+        }
+    }
+    if !pending.is_empty() && inv.outcome().is_none() {
+        warn_custom(engine.step_batch(inv, pending).await?);
     }
     Ok(settle_turn(inv))
 }
@@ -1219,12 +1252,12 @@ pub(super) async fn drive_bidi(
                     },
                 }
             }
-            // `step` frame by frame — the state machine still sees each one, in
-            // order — then **one** durability wait for the whole batch, and only
-            // then send. The rule does not change: nothing goes down to the SDK
-            // before the commit holding it is durable; one flush tick just covers
-            // several consecutive commits with nothing going out between them.
+            // Coalesce consecutive pure-write frames into one `step_batch`
+            // commit — the state machine still sees each frame in order — then
+            // **one** durability wait for the whole batch, and only then send.
             let mut out = Vec::new();
+            let mut pending: Vec<Event> = Vec::new();
+            let v6 = deployment.wire_version >= crate::discovery::WIRE_SEGMENTED;
             // A batch of only side-channel frames (keepalive, stream records)
             // writes nothing: no durability wait, no send (AP-4).
             let mut stepped = false;
@@ -1252,6 +1285,16 @@ pub(super) async fn drive_bidi(
                 if frame.ty == cairn_protocol::MessageType::CONTINUE_AS_NEW
                     && !engine.frame_oversized(&inv, &frame)
                 {
+                    if !pending.is_empty() {
+                        out.extend(
+                            engine
+                                .step_batch(&mut inv, std::mem::take(&mut pending))
+                                .await?,
+                        );
+                        if inv.outcome().is_some() {
+                            break;
+                        }
+                    }
                     let input = continue_input(&frame)?;
                     let durable = engine.sync().await?;
                     let Some(sent) = awaiting_sdk(engine, ctx, &durable, async |r: &Released| {
@@ -1264,20 +1307,55 @@ pub(super) async fn drive_bidi(
                     sent?;
                     return Ok(Step::Done(continue_as_new(engine, ctx, &inv, input).await?));
                 }
-                rt.frame(engine, ctx, &inv, &frame).await;
-                let v6 = deployment.wire_version >= crate::discovery::WIRE_SEGMENTED;
-                let stepped_out = match super::values::seal_frame(engine, &inv, &frame, v6).await? {
-                    Some(s) => {
-                        engine
-                            .step_sealed_with(&mut inv, s.frame, s.fresh, s.old_bytes)
-                            .await?
+                let needs_single =
+                    rt.enabled() || super::values::may_need_seal(engine, &inv, &frame, v6);
+                if needs_single {
+                    if !pending.is_empty() {
+                        out.extend(
+                            engine
+                                .step_batch(&mut inv, std::mem::take(&mut pending))
+                                .await?,
+                        );
+                        if inv.outcome().is_some() {
+                            break;
+                        }
                     }
-                    None => engine.step(&mut inv, Event::FromSdk(frame)).await?,
-                };
-                out.extend(stepped_out);
-                if inv.outcome().is_some() {
-                    break;
+                    rt.frame(engine, ctx, &inv, &frame).await;
+                    let stepped_out =
+                        match super::values::seal_frame(engine, &inv, &frame, v6).await? {
+                            Some(s) => {
+                                engine
+                                    .step_sealed_with(&mut inv, s.frame, s.fresh, s.old_bytes)
+                                    .await?
+                            }
+                            None => engine.step(&mut inv, Event::FromSdk(frame)).await?,
+                        };
+                    out.extend(stepped_out);
+                    if inv.outcome().is_some() {
+                        break;
+                    }
+                    continue;
                 }
+                let ends_turn = matches!(
+                    frame.ty,
+                    cairn_protocol::MessageType::END
+                        | cairn_protocol::MessageType::SUSPENSION
+                        | cairn_protocol::MessageType::ERROR
+                );
+                pending.push(Event::FromSdk(frame));
+                if ends_turn {
+                    out.extend(
+                        engine
+                            .step_batch(&mut inv, std::mem::take(&mut pending))
+                            .await?,
+                    );
+                    if inv.outcome().is_some() {
+                        break;
+                    }
+                }
+            }
+            if !pending.is_empty() && inv.outcome().is_none() {
+                out.extend(engine.step_batch(&mut inv, pending).await?);
             }
             if !stepped {
                 continue;
@@ -1331,7 +1409,7 @@ pub(super) async fn drive_bidi(
             // and must not receive again, the replayed part.
             Step::Again => {
                 crate::metrics::sdk::BIDI_RESUMES.bump(engine.partition().0);
-                inv = engine.load(id, params_for(&id)).await?;
+                engine.resume_in_place(&mut inv, params_for(&id)).await?;
                 arm(&mut inv, deployment, ctx);
                 // `Start` + `known_entries` replayed entries are exactly what the
                 // SDK already has in its local journal. Everything **after** that

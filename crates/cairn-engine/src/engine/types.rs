@@ -220,6 +220,9 @@ pub struct CreateOptions<'a> {
     /// The call-tree root, carried by the call — the metadata's `root_id` TLV,
     /// the `$root` attribute of `ByAttr`.
     pub root_id: Option<InvocationId>,
+    /// Inbound `StartCall` row to delete in the **same commit** as creation
+    /// (coalesces `drop_inbound` into `create`, avoiding a second WAL commit).
+    pub drop_inbound: Option<InboundKey>,
 }
 
 /// The schedule mark of a creation — see [`CreateOptions::schedule`].

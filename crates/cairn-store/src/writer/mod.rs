@@ -319,6 +319,10 @@ pub struct PartitionWriter<S: RangeStore = Db> {
     /// The floors written in a **successful** commit of this writer; `None` = not written
     /// yet (the next commit stamps again), or the previous commit failed.
     floors_written: std::cell::Cell<Option<Floors>>,
+    /// How many consecutive commits skipped stamping monotonic floor advances (capped at
+    /// [`FLOORS_DEFER_MAX`]; always stamped immediately when any floor drops, `queue`/`high`
+    /// changes, or during `seal`/`flush_memtable_fresh`).
+    floors_deferred: std::cell::Cell<u32>,
     /// Within the open (from [`Self::open`] to [`Self::end_opening`]): whole-table scans of
     /// the derived region cache blocks — see `scan_open`.
     opening: std::cell::Cell<bool>,
@@ -533,6 +537,7 @@ impl<S: RangeStore> PartitionWriter<S> {
             queue_seen: Default::default(),
             epoch,
             floors_written: std::cell::Cell::new(None),
+            floors_deferred: std::cell::Cell::new(0),
             opening: std::cell::Cell::new(true),
             status_hook: None,
             query_counts: None,
@@ -720,9 +725,27 @@ impl<S: RangeStore> PartitionWriter<S> {
 
         // Durable floors: if they differ from the written value they go **in this same
         // batch** — no separate commit, no separate PUT. The fence is the Db's `writer_epoch`.
+        //
+        // Monotonic floor advances (`due[i]`/`seq[i]` only increasing while `queue` and `high`
+        // are unchanged) may be deferred up to `FLOORS_DEFER_MAX` commits (and are always
+        // flushed on `seal`/`flush_memtable_fresh`): any floor lowering, `queue` change (FL-5),
+        // or `high` advance is stamped immediately in this very batch (preserving FL-18).
+        const FLOORS_DEFER_MAX: u32 = 64;
         let mut batch = mutations.batch;
         let floors = self.floors_now();
-        let stamped = (self.floors_written.get() != Some(floors)).then(|| {
+        let prev_floors = self.floors_written.get();
+        let must_stamp = match prev_floors {
+            None => true,
+            Some(prev) if prev == floors => false,
+            Some(prev) => {
+                let monotonic_advance = floors.queue == prev.queue
+                    && floors.high == prev.high
+                    && (0..4).all(|i| floors.due[i] >= prev.due[i])
+                    && (0..3).all(|i| floors.seq[i] >= prev.seq[i]);
+                !monotonic_advance || self.floors_deferred.get() >= FLOORS_DEFER_MAX
+            }
+        };
+        let stamped = must_stamp.then(|| {
             batch.put(keyspace::floors().into(), floors.encode(self.epoch).into());
             floors
         });
@@ -745,6 +768,7 @@ impl<S: RangeStore> PartitionWriter<S> {
             Err(e) => {
                 // Unknown whether the batch reached the store: write the floors again next time.
                 self.floors_written.set(None);
+                self.floors_deferred.set(0);
                 return Err(e);
             }
         };
@@ -763,6 +787,10 @@ impl<S: RangeStore> PartitionWriter<S> {
         }
         if stamped.is_some() {
             self.floors_written.set(stamped);
+            self.floors_deferred.set(0);
+        } else if prev_floors != Some(floors) {
+            self.floors_deferred
+                .set(self.floors_deferred.get().saturating_add(1));
         }
         if !seq_ops.is_empty() {
             // In batch order: a write then a delete of the same key leaves the key dead.
@@ -1042,12 +1070,21 @@ impl<S: RangeStore> PartitionWriter<S> {
     pub async fn flush_memtable_fresh(&self) -> Result<()> {
         let mut barrier = Batch::default();
         barrier.delete(keyspace::seal_barrier().into());
+        let floors = self.floors_now();
+        let stamped = (self.floors_written.get() != Some(floors)).then(|| {
+            barrier.put(keyspace::floors().into(), floors.encode(self.epoch).into());
+            floors
+        });
         self.db
             .write(barrier)
             .await?
             .await_durable()
             .await
             .map_err(StoreError::from_slate)?;
+        if stamped.is_some() {
+            self.floors_written.set(stamped);
+            self.floors_deferred.set(0);
+        }
         self.db.flush(Flush::MemTable).await
     }
 
@@ -1090,6 +1127,10 @@ impl<S: RangeStore> PartitionWriter<S> {
             }
             let mut barrier = Batch::default();
             barrier.delete(keyspace::seal_barrier().into());
+            let floors = self.floors_now();
+            if self.floors_written.get() != Some(floors) {
+                barrier.put(keyspace::floors().into(), floors.encode(self.epoch).into());
+            }
             // Quiesce (split, giving up the lease): the barrier carries every durable stream
             // record not yet carried — no extra PUT (AP-15).
             let rides = self.rider.as_ref().map(|r| r.pending()).unwrap_or_default();
@@ -1387,6 +1428,87 @@ mod tests {
         assert!(
             gets <= 16,
             "a whole-table scan cost {gets} GETs — reading one block at a time?"
+        );
+    }
+
+    /// Monotonic floor advances are deferred up to `FLOORS_DEFER_MAX` commits,
+    /// while any floor decrease (FL-18) or `seal()` stamps `Floors` immediately.
+    #[tokio::test]
+    async fn floors_defer_monotonic_advances_and_stamp_on_lower_or_seal() {
+        use slatedb::object_store::memory::InMemory;
+
+        let store = Arc::new(InMemory::new());
+        let db = Db::builder(
+            "floors-defer",
+            store.clone() as Arc<dyn slatedb::object_store::ObjectStore>,
+        )
+        .build()
+        .await
+        .unwrap();
+        let mut w = PartitionWriter::open(LeadershipGrant::single_node(PartitionId(0)), db)
+            .await
+            .unwrap();
+
+        // First commit stamps the initial floors record.
+        let mut m = Mutations::new();
+        m.set_invocation_status(&[1u8; keyspace::ID_LEN], &[0u8]);
+        w.commit(m).await.unwrap();
+        assert_eq!(w.floors_deferred.get(), 0);
+
+        // Monotonic due-floor advance is deferred (no `Floors` key rewritten).
+        w.due_floors[0].set(1_000);
+        let mut m = Mutations::new();
+        m.set_invocation_status(&[2u8; keyspace::ID_LEN], &[0u8]);
+        w.commit(m).await.unwrap();
+        assert_eq!(w.floors_deferred.get(), 1);
+        let persisted =
+            w.db.get(&keyspace::floors())
+                .await
+                .unwrap()
+                .expect("floors written on first commit");
+        assert_eq!(
+            Floors::decode_stamped(&persisted).unwrap().1.due[0],
+            0,
+            "monotonic advance stayed deferred"
+        );
+
+        // Reaching the defer cap flushes the monotonic advance.
+        w.due_floors[0].set(2_000);
+        let mut m = Mutations::new();
+        m.set_invocation_status(&[3u8; keyspace::ID_LEN], &[0u8]);
+        w.floors_deferred.set(64);
+        w.commit(m).await.unwrap();
+        assert_eq!(w.floors_deferred.get(), 0);
+        let persisted = w.db.get(&keyspace::floors()).await.unwrap().unwrap();
+        assert_eq!(Floors::decode_stamped(&persisted).unwrap().1.due[0], 2_000);
+
+        // Adding a timer below 2_000 lowers the floor -> MUST stamp immediately (FL-18).
+        let mut m = Mutations::new();
+        m.add_timer(500, &[4u8; keyspace::ID_LEN], 1, b"");
+        w.commit(m).await.unwrap();
+        assert_eq!(w.floors_deferred.get(), 0);
+        let persisted = w.db.get(&keyspace::floors()).await.unwrap().unwrap();
+        assert_eq!(Floors::decode_stamped(&persisted).unwrap().1.due[0], 500);
+
+        // A further monotonic advance is deferred, then flushed by `seal()`.
+        let next_epoch = w.epoch + 1;
+        w.due_floors[0].set(3_000);
+        let mut m = Mutations::new();
+        m.set_invocation_status(&[5u8; keyspace::ID_LEN], &[0u8]);
+        w.commit(m).await.unwrap();
+        assert_eq!(w.floors_deferred.get(), 1);
+        w.seal().await.unwrap();
+        let db2 = Db::builder(
+            "floors-defer",
+            store as Arc<dyn slatedb::object_store::ObjectStore>,
+        )
+        .build()
+        .await
+        .unwrap();
+        let persisted = db2.get(&keyspace::floors()).await.unwrap().unwrap();
+        assert_eq!(
+            Floors::decode(&persisted, next_epoch).unwrap().due[0],
+            3_000
         );
     }
 }

@@ -53,8 +53,8 @@ pub mod pb {
 pub use {
     error::{ProtocolError, Result, JOURNAL_MISMATCH, PROTOCOL_VIOLATION},
     frame::{
-        encode_frame, encode_message, Flags, Frame, FrameDecoder, Header, DEFAULT_MAX_FRAME_LEN,
-        HEADER_LEN,
+        encode_frame, encode_frame_into, encode_message, encode_message_into, Flags, Frame,
+        FrameDecoder, Header, DEFAULT_MAX_FRAME_LEN, HEADER_LEN,
     },
     message::{MessageKind, MessageType},
 };
@@ -182,12 +182,65 @@ impl Message {
         self.message_type().kind()
     }
 
-    /// Encodes back into wire bytes.
-    pub fn encode(&self, flags: Flags) -> Bytes {
+    /// Exact wire length (`HEADER_LEN + payload.len()`) of this message once framed.
+    pub fn encoded_frame_len(&self) -> usize {
+        use prost::Message as _;
+        let payload_len = match self {
+            Self::Start(m) => m.encoded_len(),
+            Self::Suspension(m) => m.encoded_len(),
+            Self::Error(m) => m.encoded_len(),
+            Self::End(m) => m.encoded_len(),
+            Self::CommandAck(m) => m.encoded_len(),
+            Self::ProposeRunCompletion(m) => m.encoded_len(),
+            Self::ProposeRunCompletionAck(m) => m.encoded_len(),
+            Self::Keepalive(m) => m.encoded_len(),
+            Self::ReplayReport(m) => m.encoded_len(),
+            Self::ContinueAsNew(m) => m.encoded_len(),
+            Self::StreamAppend(m) => m.encoded_len(),
+            Self::ArtifactPut(m) => m.encoded_len(),
+            Self::SegmentUrls(m) => m.encoded_len(),
+            Self::Input(m) => m.encoded_len(),
+            Self::Output(m) => m.encoded_len(),
+            Self::GetState(m) => m.encoded_len(),
+            Self::SetState(m) => m.encoded_len(),
+            Self::ClearState(m) => m.encoded_len(),
+            Self::ClearAllState(m) => m.encoded_len(),
+            Self::GetStateKeys(m) => m.encoded_len(),
+            Self::GetEagerState(m) => m.encoded_len(),
+            Self::GetEagerStateKeys(m) => m.encoded_len(),
+            Self::GetPromise(m) => m.encoded_len(),
+            Self::PeekPromise(m) => m.encoded_len(),
+            Self::CompletePromise(m) => m.encoded_len(),
+            Self::Sleep(m) => m.encoded_len(),
+            Self::Call(m) => m.encoded_len(),
+            Self::OneWayCall(m) => m.encoded_len(),
+            Self::SendSignal(m) => m.encoded_len(),
+            Self::Run(m) => m.encoded_len(),
+            Self::AttachInvocation(m) => m.encoded_len(),
+            Self::GetInvocationOutput(m) => m.encoded_len(),
+            Self::GetStateCompletion(m) => m.encoded_len(),
+            Self::GetStateKeysCompletion(m) => m.encoded_len(),
+            Self::GetPromiseCompletion(m) => m.encoded_len(),
+            Self::PeekPromiseCompletion(m) => m.encoded_len(),
+            Self::CompletePromiseCompletion(m) => m.encoded_len(),
+            Self::SleepCompletion(m) => m.encoded_len(),
+            Self::CallCompletion(m) => m.encoded_len(),
+            Self::CallInvocationIdCompletion(m) => m.encoded_len(),
+            Self::RunCompletion(m) => m.encoded_len(),
+            Self::AttachInvocationCompletion(m) => m.encoded_len(),
+            Self::GetInvocationOutputCompletion(m) => m.encoded_len(),
+            Self::Signal(m) => m.encoded_len(),
+            Self::Custom { payload, .. } => payload.len(),
+        };
+        HEADER_LEN + payload_len
+    }
+
+    /// Encodes back into wire bytes, appending directly to `out` without an intermediate copy.
+    pub fn encode_into(&self, flags: Flags, out: &mut bytes::BytesMut) {
         let ty = self.message_type();
         macro_rules! enc {
             ($m:expr) => {
-                encode_message(ty, flags, $m)
+                encode_message_into(out, ty, flags, $m)
             };
         }
         match self {
@@ -235,8 +288,15 @@ impl Message {
             Self::AttachInvocationCompletion(m) => enc!(m),
             Self::GetInvocationOutputCompletion(m) => enc!(m),
             Self::Signal(m) => enc!(m),
-            Self::Custom { payload, .. } => encode_frame(ty, flags, payload),
+            Self::Custom { payload, .. } => encode_frame_into(out, ty, flags, payload),
         }
+    }
+
+    /// Encodes back into wire bytes.
+    pub fn encode(&self, flags: Flags) -> Bytes {
+        let mut out = bytes::BytesMut::with_capacity(self.encoded_frame_len());
+        self.encode_into(flags, &mut out);
+        out.freeze()
     }
 }
 

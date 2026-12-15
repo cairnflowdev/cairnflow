@@ -125,23 +125,44 @@ impl Frame {
     }
 }
 
-pub fn encode_frame(ty: MessageType, flags: Flags, payload: &[u8]) -> Bytes {
+pub fn encode_frame_into(out: &mut BytesMut, ty: MessageType, flags: Flags, payload: &[u8]) {
     let header = Header {
         ty,
         flags,
         len: payload.len() as u32,
     };
-    let mut out = BytesMut::with_capacity(HEADER_LEN + payload.len());
+    out.reserve(HEADER_LEN + payload.len());
     out.put_slice(&header.encode());
     out.put_slice(payload);
+}
+
+pub fn encode_frame(ty: MessageType, flags: Flags, payload: &[u8]) -> Bytes {
+    let mut out = BytesMut::with_capacity(HEADER_LEN + payload.len());
+    encode_frame_into(&mut out, ty, flags, payload);
     out.freeze()
 }
 
+pub fn encode_message_into<M: prost::Message>(
+    out: &mut BytesMut,
+    ty: MessageType,
+    flags: Flags,
+    msg: &M,
+) {
+    let len = msg.encoded_len();
+    let header = Header {
+        ty,
+        flags,
+        len: len as u32,
+    };
+    out.reserve(HEADER_LEN + len);
+    out.put_slice(&header.encode());
+    msg.encode(out).expect("BytesMut never runs out of room");
+}
+
 pub fn encode_message<M: prost::Message>(ty: MessageType, flags: Flags, msg: &M) -> Bytes {
-    let mut payload = BytesMut::with_capacity(msg.encoded_len());
-    msg.encode(&mut payload)
-        .expect("BytesMut never runs out of room");
-    encode_frame(ty, flags, &payload)
+    let mut out = BytesMut::with_capacity(HEADER_LEN + msg.encoded_len());
+    encode_message_into(&mut out, ty, flags, msg);
+    out.freeze()
 }
 
 /// Splits frames off a byte stream arriving in pieces.
