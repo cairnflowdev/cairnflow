@@ -282,6 +282,15 @@ fn scan_options(how: ScanHow) -> slatedb::config::ScanOptions {
     }
 }
 
+/// Maximum SST sources probed concurrently on a point read that misses the memtable and
+/// block cache (WP-09). Hot reads hit RAM immediately; cold reads fan out up to 4 SSTs in
+/// parallel instead of paying sequential S3 RTTs across L0/sorted runs.
+const POINT_READ_CONCURRENT_SOURCES: usize = 4;
+
+fn point_read_options() -> slatedb::config::ReadOptions {
+    slatedb::config::ReadOptions::new().with_max_concurrent_sources(POINT_READ_CONCURRENT_SOURCES)
+}
+
 impl RangeStore for Db {
     type Iter = SlateIter;
 
@@ -294,22 +303,26 @@ impl RangeStore for Db {
     }
 
     async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
-        Db::get(self, key).await.map_err(StoreError::from_slate)
+        Db::get_with_options(self, key, &point_read_options())
+            .await
+            .map_err(StoreError::from_slate)
     }
 
     async fn get_meta(&self, key: &[u8]) -> Result<Option<(Bytes, i64)>> {
-        Ok(Db::get_key_value(self, key)
-            .await
-            .map_err(StoreError::from_slate)?
-            .map(|kv| (kv.value, kv.create_ts)))
+        Ok(
+            Db::get_key_value_with_options(self, key, &point_read_options())
+                .await
+                .map_err(StoreError::from_slate)?
+                .map(|kv| (kv.value, kv.create_ts)),
+        )
     }
 
     /// SlateDB's `Remote` filter: `seq ≤ last_remote_persisted_seq`. With the shared WAL,
     /// that mark is the `durable_seq` pushed up by `SharedWriterInit`
     /// (`tests/shared_wal.rs::remote_read_sees_exactly_the_durable_prefix_with_a_shared_wal`, G19).
     async fn get_durable(&self, key: &[u8]) -> Result<Option<Bytes>> {
-        let opts = slatedb::config::ReadOptions::new()
-            .with_durability_filter(slatedb::config::DurabilityLevel::Remote);
+        let opts =
+            point_read_options().with_durability_filter(slatedb::config::DurabilityLevel::Remote);
         Db::get_with_options(self, key, &opts)
             .await
             .map_err(StoreError::from_slate)
