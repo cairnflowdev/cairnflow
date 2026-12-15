@@ -3,7 +3,7 @@
 //! Per-range L0: the signal, metrics and a soft throttle before the wall.
 //!
 //! The L0 wall: SlateDB's flusher refuses to upload memtables once the number
-//! of L0 views reaches `l0_max_ssts` (8). Immutable memtables pile up to
+//! of L0 views reaches `l0_max_ssts` (16). Immutable memtables pile up to
 //! `max_unflushed_bytes`, then `db.write` stalls — while the turn holds the
 //! engine. Stalled long enough, the range steps down by itself
 //! (`durability_stall`). This module reads that signal **cheaply**: the L0 view
@@ -67,7 +67,7 @@ pub struct L0ThrottleConfig {
     pub defer_retry: Duration,
 }
 
-pub const DEFAULT_L0_SOFT: usize = 5;
+pub const DEFAULT_L0_SOFT: usize = 10;
 pub const DEFAULT_L0_MAX_REJECT: f64 = 0.9;
 pub const DEFAULT_L0_COOLDOWN: Duration = Duration::from_secs(5);
 
@@ -99,7 +99,7 @@ impl L0ThrottleConfig {
 
 /// The L0 cap the range's Db runs with (SlateDB's `l0_max_ssts`).
 pub fn l0_cap() -> usize {
-    slatedb::Settings::default().l0_max_ssts
+    cairn_store::L0_MAX_SSTS
 }
 
 /// Probability of refusing new work at `l0` views (before the lowering
@@ -440,7 +440,7 @@ pub fn render(out: &mut String, rows: &[RangeL0Row]) {
         (
             "cairnflow_range_l0_views",
             "gauge",
-            "L0 views in the writer's in-memory manifest (cap l0_max_ssts, default 8)",
+            "L0 views in the writer's in-memory manifest (cap l0_max_ssts, default 16)",
             |r| Some(r.l0_views.to_string()),
         ),
         (

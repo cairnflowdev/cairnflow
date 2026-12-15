@@ -2101,10 +2101,10 @@ fn print_help() {
          \n\
          --queue-wait-ms N     limit on waiting for a slot in the queue; when it runs\n\
          \x20                     out the client gets 429 and the turn is rescheduled (0 = wait forever)\n\
-         --l0-soft N           soft throttle before the L0 wall: from N L0 views (cap 8)\n\
+         --l0-soft N           soft throttle before the L0 wall: from N L0 views (cap 16)\n\
          \x20                     refuses NEW work with some probability via 429 range_overloaded,\n\
-         \x20                     without creating an invocation (default 5; 0 = off)\n\
-         --l0-max-reject P     maximum refusal probability, at 7 views or more (default 0.9)\n\
+         \x20                     without creating an invocation (default 10; 0 = off)\n\
+         --l0-max-reject P     maximum refusal probability, at 15 views or more (default 0.9)\n\
          --inactivity-timeout-ms N drops a turn if the SDK makes no progress within\n\
          N milliseconds (default 60000; 0 = off). A dropped turn is rescheduled with\n\
          backoff, the journal is NOT lost. BIDI_STREAM restarts the timer on every\n\

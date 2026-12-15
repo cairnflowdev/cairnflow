@@ -101,6 +101,7 @@ impl ObjectStores {
                 max_subcompactions: COMPACTION_MAX_SUBCOMPACTIONS,
                 max_fetch_tasks: COMPACTION_MAX_FETCH_TASKS,
                 bytes_to_fetch: COMPACTION_BYTES_TO_FETCH,
+                compression_codec: Some(slatedb::config::CompressionCodec::Lz4),
                 ..Default::default()
             }),
             // G33: a trivial move completes a compaction without rewriting a row, so it drops
@@ -131,6 +132,9 @@ impl ObjectStores {
         let settings = slatedb::Settings {
             flush_interval: Some(self.flush_interval),
             manifest_poll_interval: self.polls.manifest,
+            l0_max_ssts: L0_MAX_SSTS,
+            l0_max_ssts_per_key: L0_MAX_SSTS_PER_KEY,
+            compression_codec: Some(slatedb::config::CompressionCodec::Lz4),
             compactor_options: Some(compactor.clone()),
             // The shared WAL builds its GC with a separate builder (below) — with two
             // overlapping configs SlateDB warns on every open.
@@ -164,6 +168,7 @@ impl ObjectStores {
                 slatedb::CompactorBuilder::new(path.clone(), store)
                     .with_options(compactor.clone())
                     .with_runtime(rt.clone())
+                    .with_concurrency_semaphore(Arc::clone(&self.compaction_semaphore))
             });
             let mut settings = settings.clone();
             if compactor_builder.is_some() {

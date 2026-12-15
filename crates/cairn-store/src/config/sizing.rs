@@ -121,9 +121,8 @@ impl ObjectStores {
     }
 
     /// The L0 cap the range's Db runs with — SlateDB's `l0_max_ssts`, counted in views.
-    /// Cairn does not tune it, so this is SlateDB's default.
     pub fn l0_max_ssts(&self) -> usize {
-        slatedb::Settings::default().l0_max_ssts
+        L0_MAX_SSTS
     }
 }
 

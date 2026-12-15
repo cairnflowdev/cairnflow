@@ -313,8 +313,9 @@ async fn l0_throttle_sheds_new_work_but_not_in_flight() -> Result<()> {
 
     // (2) L0 up to cap − 1.
     let gate = stall_compaction(&store);
-    let views = build_l0(&node, 7).await?;
-    ensure!(views >= 7, "L0 = {views}");
+    let target = (cairn_server::l0::l0_cap() - 1) as u64;
+    let views = build_l0(&node, target).await?;
+    ensure!(views >= target, "L0 = {views}");
 
     // Watch for a step-down: ask range 0's status every 100 ms until the end of the test.
     let engine0 = node.partitions.get(PartitionId(0)).expect("range 0");
@@ -364,7 +365,7 @@ async fn l0_throttle_sheds_new_work_but_not_in_flight() -> Result<()> {
             _ => return Err(anyhow!("/send returned {code}: {body}")),
         }
     }
-    ensure!(shed > 0, "L0 = 7 yet no throttling among 40 new jobs");
+    ensure!(shed > 0, "L0 = {target} yet no throttling among 40 new jobs");
     ensure!(started.elapsed() < Duration::from_secs(10));
 
     // (4) Once created, never 429.
@@ -422,7 +423,7 @@ async fn l0_throttle_sheds_new_work_but_not_in_flight() -> Result<()> {
         ensure!(st["output"] == want, "{name}: {st}");
     }
     ensure!(
-        l0_views(&node, 0).await? >= 7,
+        l0_views(&node, 0).await? >= target,
         "L0 must stay at the cap during the checks"
     );
     // The deferral paths really ran (6 calls of each kind at probability 0.9: all six
@@ -485,9 +486,11 @@ async fn background_throttle_does_not_latch_sticky_dispatch() -> Result<()> {
         .await?;
     ensure!(put.status().is_success(), "PUT schedule: {}", put.status());
 
-    // Stall compaction and build L0 to 7 (reject_ratio = 0.9).
+    // Stall compaction and build L0 to cap − 1 (reject_ratio = 0.9).
     let gate = stall_compaction(&store);
-    build_l0(&node, 7).await?;
+    let target = (cairn_server::l0::l0_cap() - 1) as u64;
+    let soft = cairn_server::l0::DEFAULT_L0_SOFT as u64;
+    build_l0(&node, target).await?;
 
     // Trigger schedule until L0 sheds it once (on old code this latches `sticky_dispatch`).
     let mut shed_once = false;
@@ -504,14 +507,14 @@ async fn background_throttle_does_not_latch_sticky_dispatch() -> Result<()> {
     }
     ensure!(
         shed_once,
-        "expected at least one 429 schedule trigger under L0=7"
+        "expected at least one 429 schedule trigger under L0={target}"
     );
 
-    // Reopen compaction and wait for L0 to drop below soft (5) so L0 is completely healthy.
+    // Reopen compaction and wait for L0 to drop below soft so L0 is completely healthy.
     gate.open();
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
-        if l0_views(&node, 0).await? < 5 {
+        if l0_views(&node, 0).await? < soft {
             break;
         }
         ensure!(

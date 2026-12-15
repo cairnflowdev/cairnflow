@@ -12,11 +12,11 @@ Code: `crates/cairn-server/src/l0.rs`; the contract with clients is in
 [`docs/admin-api.md`](../admin-api.md) ("`429 range_overloaded`").
 
 - Each range is one SlateDB DB. The memtable flushes to L0 as SSTs, compaction merges L0 into the
-  lower levels. The L0 cap is 8 views (`l0_max_ssts`). At the cap the flusher refuses to upload the
+  lower levels. The L0 cap is 16 views (`l0_max_ssts`). At the cap the flusher refuses to upload the
   memtable, and every write of the range waits, including the work of running invocations. That is
   **the wall**.
-- **A soft throttle before the wall.** From `--l0-soft` views (default 5), ingress refuses **new
-  work** for the range with probability 0.3 at 5 views, 0.6 at 6 views, and 0.9 from 7 views up
+- **A soft throttle before the wall.** From `--l0-soft` views (default 10), ingress refuses **new
+  work** for the range with a probability rising linearly up to 0.9 from 15 views up
   (`--l0-max-reject`). The refusal is a `429` with `code: "range_overloaded"` and `Retry-After`. **No
   invocation is created**, so resending is safe.
 - Work of running invocations is not throttled: completions, timers, retries, signals. Draining the
@@ -28,7 +28,7 @@ Metrics:
 
 | Metric | Meaning |
 |---|---|
-| `cairnflow_range_l0_views{range}` | number of L0 views (cap 8) |
+| `cairnflow_range_l0_views{range}` | number of L0 views (cap 16) |
 | `cairnflow_range_l0_reject_ratio{range}` | current throttle level; `> 0` ⇔ throttling |
 | `cairnflow_range_l0_shed_total{range,kind}` | work throttled: `ingress` (429), `inbound`, `dispatch` |
 | `cairnflow_range_slatedb_l0_ssts{range}`, `cairnflow_range_slatedb_l0_stalls_total{range}`, `cairnflow_range_slatedb_backpressure_total{range}` | SlateDB's numbers |
@@ -96,7 +96,7 @@ moves to another `instance`.
 - Turn the throttle off (`--l0-soft 0`) to "get rid of the 429s". The range will go straight to the
   wall: every write stops, including those of running invocations. `CairnflowRangeL0Throttling` then
   goes silent, only `CairnflowRangeL0Stalling` is left.
-- Raise `--l0-soft` close to 8 hoping for more capacity. That only moves the throttle closer to the
+- Raise `--l0-soft` close to 16 hoping for more capacity. That only moves the throttle closer to the
   wall; it does not make compaction faster.
 
 ## Related

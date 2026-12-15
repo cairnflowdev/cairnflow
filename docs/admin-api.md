@@ -411,8 +411,8 @@ Retry-After: 1
   running invocations — completions, timers, retries, signals, `attach`, results — goes on:
   draining the backlog is what brings L0 down. A `ctx.call`/`ctx.send` to a throttling range never
   fails: it is accepted durably and runs more slowly.
-- **Probabilistic, never 100 %.** From `--l0-soft` (default 5) L0 views under a limit of 8, the
-  rejection probability rises linearly: 5 → 0.3; 6 → 0.6; 7 and above → 0.9
+- **Probabilistic, never 100 %.** From `--l0-soft` (default 10) L0 views under a limit of 16, the
+  rejection probability rises linearly up to 0.9 at 15 views and above
   (`--l0-max-reject`). Lowering has hysteresis: it returns to 0 only after L0 has stayed below
   `--l0-soft` for 5 s.
 

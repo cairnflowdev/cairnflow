@@ -129,6 +129,8 @@ pub struct ObjectStores {
     /// Classified trash entries ([`crate::trash::Seen`]): shared between clones, so every loop
     /// of the node reads each entry's `entry` only once.
     trash_seen: crate::trash::Seen,
+    /// Node-wide semaphore capping total concurrent subcompactions across all ranges.
+    compaction_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 /// Which object-storage tier [`ObjectStores::map_stores`] is wrapping.
@@ -156,6 +158,7 @@ impl ObjectStores {
             disk_cache: None,
             data_dir: None,
             trash_seen: Default::default(),
+            compaction_semaphore: default_compaction_semaphore(),
         }
     }
 
@@ -370,6 +373,7 @@ impl ObjectStores {
             disk_cache: None,
             data_dir: None,
             trash_seen: Default::default(),
+            compaction_semaphore: default_compaction_semaphore(),
         })
     }
 
