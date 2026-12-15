@@ -28,8 +28,12 @@ all others: **no network call while holding the engine** (D16).
   **The outbox drainer sends per destination**: each round of 32 rows is a gathering phase that
   holds the engine, then **one send ticket** (`Lease::sync_sends`, LF-1) for the whole round, then
   the sendable rows are handed to the `IoSet` send task — one sequential queue per destination
-  range, at most `MAX_DEST_CONCURRENCY` (8) destinations in parallel. The drainer does not wait on
-  the network: it gathers the next round while messages are in flight, and applies the post-ack
+  range, at most `MAX_DEST_CONCURRENCY` (16) destinations in parallel. Same-node destinations
+  bypass loopback HTTP via `Transport::post_local` (still under `&Released` with identical D23
+  table/range/intent checks; disabled when `net_filter` is active), and `inbound_drain_loop` runs
+  independently of `drain_loop` so local arrivals never wait behind `Sender::finish()`. The drainer
+  does not wait on the network: it gathers the next round while messages are in flight, and applies
+  the post-ack
   work (delivering the id, deleting the row) of whichever destination answers first, in send order
   within the destination, once it has the engine back. An outgoing `Call` row keeps the **caller
   lock** until it has been applied (at most one send round longer): the caller's `/cancel` needs

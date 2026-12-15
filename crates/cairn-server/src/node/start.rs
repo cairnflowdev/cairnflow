@@ -235,6 +235,10 @@ pub async fn start(cfg: NodeConfig) -> Result<RunningNode, Error> {
         })
         .await?;
     #[cfg(feature = "testkit")]
+    let has_net_filter = net_filter.is_some();
+    #[cfg(not(feature = "testkit"))]
+    let has_net_filter = false;
+    #[cfg(feature = "testkit")]
     let cluster_secret = match net_filter {
         Some(f) => cluster_secret.with_net_filter(&node_id, f),
         None => cluster_secret,
@@ -416,8 +420,13 @@ pub async fn start(cfg: NodeConfig) -> Result<RunningNode, Error> {
     tracing::info!(read_path = value_urls.name(), "value read path");
     let value_urls = Arc::new(value_urls);
     let pool = pool.with_value_urls(Arc::clone(&value_urls));
-    // The node's segment cache limit: shared by the ranges and the ingress read path.
-    let value_cache = cairn_store::artifact::CacheBudget::new(cairn_store::value::CACHE_NODE_BYTES);
+    // The node's shared LRU segment cache: shared by all ranges and the ingress read path.
+    let value_cache = Arc::new(cairn_store::artifact::ArtifactCache::new(
+        cairn_store::artifact::CacheBudget::new(cairn_store::value::CACHE_NODE_BYTES),
+    ));
+    let artifact_cache = Arc::new(cairn_store::artifact::ArtifactCache::new(
+        cairn_store::artifact::CacheBudget::new(cairn_store::artifact::CACHE_NODE_BYTES),
+    ));
     let queue_cache = Arc::new(cairn_store::queue_chunk::QueueChunkCache::new(
         cairn_store::artifact::CacheBudget::new(cairn_store::queue_chunk::CACHE_NODE_BYTES),
     ));
@@ -443,10 +452,8 @@ pub async fn start(cfg: NodeConfig) -> Result<RunningNode, Error> {
         archive_artifacts,
         artifact_put_deadline,
         artifacts,
-        artifact_cache: cairn_store::artifact::CacheBudget::new(
-            cairn_store::artifact::CACHE_NODE_BYTES,
-        ),
-        value_cache: value_cache.clone(),
+        artifact_cache,
+        value_cache: Arc::clone(&value_cache),
         queue_cache: queue_cache.clone(),
         chained: tenant_settings.chained().clone(),
         tenant_limits: tenant_settings.limits().clone(),
@@ -459,6 +466,12 @@ pub async fn start(cfg: NodeConfig) -> Result<RunningNode, Error> {
     let mut deploy_etags = cairn_store::entropy::HashMap::default();
     refresh_registry(&deployments, &registry, &mut deploy_etags).await;
     let handles = spawn_engines(spawner, &cluster, ttl, &mut tasks).await?;
+    // Same-node inter-partition shortcut: bypass loopback HTTP when the target range is
+    // led by this very node, preserving D23 table checks and `&Released` (D16). Disabled
+    // when a test `net_filter` is active so simulated network faults still intercept traffic.
+    if !has_net_filter {
+        transport.attach_local(node_id.clone(), handles.clone());
+    }
     // The release-when-above loop: checks every TTL, releases only after two periods above,
     // one partition at a time. See `crate::balance` for why being slow is deliberate.
     tasks.push(balancer.clone().spawn_release_loop(handles.clone(), ttl));
@@ -703,7 +716,7 @@ pub async fn start(cfg: NodeConfig) -> Result<RunningNode, Error> {
         Arc::clone(stores.main().store()),
         stores.main().prefix().clone(),
     )
-    .with_value_cache(value_cache.clone())
+    .with_shared_value_cache(value_cache)
     .with_queue_cache(queue_cache.clone())
     .with_queue_inflight(
         max_queue_inflight_bytes,

@@ -649,7 +649,7 @@ pub const RR_COMPRESS_MIN: usize = 8 << 10;
 /// the thread: an 8 MiB journal at level 1 takes around ten ms, and every
 /// range on the same thread stands waiting. Below the threshold it runs in
 /// place: one thread switch costs more than the compression.
-pub const RR_OFFLOAD_MIN: usize = 64 << 10;
+pub const RR_OFFLOAD_MIN: usize = 16 << 10;
 
 /// The maximum expansion ratio of deflate (~1032:1, including multiple gzip
 /// members — each member costs an extra header): an upper bound on the bytes a

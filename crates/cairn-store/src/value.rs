@@ -323,8 +323,7 @@ impl ValueStore {
         }
     }
 
-    /// Segment cache of **one range**, sharing the node's common cap `budget`. Lost on a
-    /// leader change, like the artifact cache.
+    /// Segment cache of **one range**, sharing the node's common cap `budget`.
     pub fn with_cache(mut self, budget: crate::artifact::CacheBudget) -> Self {
         self.cache = Some(Arc::new(crate::artifact::ArtifactCache::new(
             budget.clone(),
@@ -333,10 +332,31 @@ impl ValueStore {
         self
     }
 
-    /// Cache key of `s`: sha256 of the object path — distinct per tenant, pk, owner, sha
-    /// and gen.
+    /// Attaches a node-wide shared LRU segment cache so ranges and ingress share
+    /// cached segment bytes across leader changes and cross-range calls.
+    pub fn with_shared_cache(mut self, cache: Arc<crate::artifact::ArtifactCache>) -> Self {
+        self.budget = Some(cache.budget().clone());
+        self.cache = Some(cache);
+        self
+    }
+
+    /// Zero-allocation cache key of `s`: length-delimited SHA-256 of `(prefix, tenant,
+    /// pk, owner, sha, gen)` — distinct per full object path without formatting strings.
     fn cache_key(&self, s: &Segment) -> [u8; 32] {
-        crate::artifact::sha256(self.path(s).as_ref().as_bytes())
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(b"cairn-value-cache-v1");
+        let p = self.prefix.as_ref().as_bytes();
+        h.update((p.len() as u32).to_be_bytes());
+        h.update(p);
+        let t = s.tenant.as_bytes();
+        h.update((t.len() as u32).to_be_bytes());
+        h.update(t);
+        h.update(s.pk.0.to_be_bytes());
+        h.update(s.owner.0);
+        h.update(s.sha);
+        h.update(s.gen.to_be_bytes());
+        h.finalize().into()
     }
 
     fn remember(&self, s: &Segment, bytes: Bytes) {
@@ -403,8 +423,19 @@ impl ValueStore {
             Ok(g) => {
                 let b = g.bytes().await.map_err(io)?;
                 stats::add(&stats::FETCHED_BYTES, b.len() as u64);
-                if self.cache.is_some() && crate::artifact::sha256(&b) == s.sha {
-                    self.remember(s, b.clone());
+                if self.cache.is_some() {
+                    const SHA_OFFLOAD_MIN: usize = 64 << 10;
+                    let sha = if b.len() >= SHA_OFFLOAD_MIN {
+                        let clone = b.clone();
+                        tokio::task::spawn_blocking(move || crate::artifact::sha256(&clone))
+                            .await
+                            .map_err(|e| StoreError::Io(format!("hashing a segment failed: {e}")))?
+                    } else {
+                        crate::artifact::sha256(&b)
+                    };
+                    if sha == s.sha {
+                        self.remember(s, b.clone());
+                    }
                 }
                 Ok(Some(b))
             }

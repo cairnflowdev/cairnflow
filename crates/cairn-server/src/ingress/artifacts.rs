@@ -104,9 +104,11 @@ pub(super) async fn get_one(
         id: raw,
         epoch: row.epoch,
     };
-    // The range's cache first; the row was checked above, so the cache never returns an
-    // artifact of a purged earlier life.
-    let bytes = match found.cache.as_ref().and_then(|c| c.get(&want)) {
+    // The shared LRU cache first, keyed by full `(tenant, invocation_id, epoch, sha)`;
+    // the row was checked above, so the cache never returns an artifact of another tenant
+    // or a purged earlier life.
+    let cache_key = cairn_store::artifact::cache_key(&owner, &want);
+    let bytes = match found.cache.as_ref().and_then(|c| c.get(&cache_key)) {
         Some(b) => b,
         None => {
             // A store read error (usually transient: the S3 client has run out of
@@ -119,7 +121,7 @@ pub(super) async fn get_one(
                 .ok_or_else(not_found)?;
             crate::metrics::agent::bump(&crate::metrics::agent::ARTIFACT_GETS);
             if let Some(c) = &found.cache {
-                c.insert(want, b.clone());
+                c.insert(cache_key, b.clone());
             }
             b
         }

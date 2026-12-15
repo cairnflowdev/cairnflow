@@ -343,10 +343,28 @@ impl CacheBudget {
     }
 }
 
-/// The artifact cache of **one range**, keyed by sha — same sha is the same bytes, whatever the
-/// invocation. It lives with the range's engine, so it is lost on a leader change. When full,
-/// it evicts the range's own oldest entry; when there is not enough room, it does not keep the
-/// entry. Never the source of truth: the route still checks the `Artifacts` row first.
+/// Full-path cache key for an artifact: SHA-256 of `(tenant, invocation_id, epoch, sha)`,
+/// length-delimited on the stack with zero heap allocation so a shared node-wide
+/// [`ArtifactCache`] never serves one tenant's/owner's cached bytes to another.
+pub fn cache_key(owner: &Owner, sha: &[u8; 32]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"cairn-artifact-cache-v1");
+    let t = owner.tenant.as_bytes();
+    h.update((t.len() as u32).to_be_bytes());
+    h.update(t);
+    h.update(owner.id);
+    h.update(owner.epoch.to_be_bytes());
+    h.update(sha);
+    h.finalize().into()
+}
+
+/// LRU artifact/segment cache backed by a shared [`CacheBudget`].
+///
+/// Keyed by a 32-byte digest (callers scope the key to `(tenant, owner, path)` via
+/// [`cache_key`] or `ValueStore::cache_key`). When full, evicts the least-recently-used
+/// entry; when an entry exceeds the cap, skips caching. Never the source of truth: routes
+/// still verify the `Artifacts` row or segment ref first.
 #[derive(Debug)]
 pub struct ArtifactCache {
     budget: CacheBudget,
@@ -355,8 +373,9 @@ pub struct ArtifactCache {
 
 #[derive(Debug, Default)]
 struct CacheInner {
-    map: crate::entropy::HashMap<[u8; 32], Bytes>,
-    order: std::collections::VecDeque<[u8; 32]>,
+    map: crate::entropy::HashMap<[u8; 32], (u64, Bytes)>,
+    order: std::collections::BTreeMap<u64, [u8; 32]>,
+    tick: u64,
     bytes: u64,
 }
 
@@ -368,39 +387,57 @@ impl ArtifactCache {
         }
     }
 
+    pub fn budget(&self) -> &CacheBudget {
+        &self.budget
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, CacheInner> {
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    pub fn get(&self, sha: &[u8; 32]) -> Option<Bytes> {
-        self.lock().map.get(sha).cloned()
+    pub fn get(&self, key: &[u8; 32]) -> Option<Bytes> {
+        let mut inner = self.lock();
+        let next_tick = inner.tick.wrapping_add(1);
+        let (old_tick, bytes) = {
+            let entry = inner.map.get_mut(key)?;
+            let old = entry.0;
+            entry.0 = next_tick;
+            (old, entry.1.clone())
+        };
+        inner.tick = next_tick;
+        inner.order.remove(&old_tick);
+        inner.order.insert(next_tick, *key);
+        Some(bytes)
     }
 
-    /// Keeps `bytes` of `sha` if there is room (evicting this range's oldest entry when needed).
-    pub fn insert(&self, sha: [u8; 32], bytes: Bytes) {
+    /// Keeps `bytes` under `key` if there is room (evicting the least-recently-used entry
+    /// when needed).
+    pub fn insert(&self, key: [u8; 32], bytes: Bytes) {
         let n = bytes.len() as u64;
         if n > self.budget.cap {
             return;
         }
         let mut inner = self.lock();
-        if inner.map.contains_key(&sha) {
+        if inner.map.contains_key(&key) {
             return;
         }
         while !self.budget.reserve(n) {
-            let Some(old) = inner.order.pop_front() else {
+            let Some((_, old)) = inner.order.pop_first() else {
                 return;
             };
-            if let Some(b) = inner.map.remove(&old) {
+            if let Some((_, b)) = inner.map.remove(&old) {
                 inner.bytes -= b.len() as u64;
                 self.budget.release(b.len() as u64);
             }
         }
+        inner.tick = inner.tick.wrapping_add(1);
+        let tick = inner.tick;
         inner.bytes += n;
-        inner.order.push_back(sha);
-        inner.map.insert(sha, bytes);
+        inner.order.insert(tick, key);
+        inner.map.insert(key, (tick, bytes));
     }
 
-    /// Bytes held by this range.
+    /// Bytes held by this cache.
     pub fn bytes(&self) -> u64 {
         self.lock().bytes
     }
@@ -416,6 +453,24 @@ impl Drop for ArtifactCache {
 #[cfg(test)]
 mod cache_tests {
     use super::*;
+
+    /// LRU: reading an older entry refreshes it so a newer unused entry is evicted first.
+    #[test]
+    fn lru_evicts_least_recently_used_entry() {
+        let budget = CacheBudget::new(10);
+        let cache = ArtifactCache::new(budget);
+        let k1 = [1u8; 32];
+        let k2 = [2u8; 32];
+        let k3 = [3u8; 32];
+        cache.insert(k1, Bytes::from_static(b"12345"));
+        cache.insert(k2, Bytes::from_static(b"67890"));
+        // Touch k1 so k2 becomes the least-recently-used entry.
+        assert_eq!(cache.get(&k1), Some(Bytes::from_static(b"12345")));
+        cache.insert(k3, Bytes::from_static(b"abcde"));
+        assert_eq!(cache.get(&k1), Some(Bytes::from_static(b"12345")));
+        assert_eq!(cache.get(&k2), None, "k2 was LRU and must be evicted");
+        assert_eq!(cache.get(&k3), Some(Bytes::from_static(b"abcde")));
+    }
 
     /// Two ranges share a 10-byte cap: a full range evicts its own oldest entry; another range
     /// without enough room does not keep the entry; drop returns the room.

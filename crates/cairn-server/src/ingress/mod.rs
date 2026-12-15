@@ -551,6 +551,18 @@ impl AppState {
         self
     }
 
+    /// Attaches the node-wide shared LRU segment cache to the ingress read path,
+    /// on the store of [`Self::with_metering`] — call **after** it.
+    pub fn with_shared_value_cache(
+        mut self,
+        cache: Arc<cairn_store::artifact::ArtifactCache>,
+    ) -> Self {
+        self.value_reader = self.metering.as_ref().map(|(store, prefix)| {
+            cairn_store::value::ValueStore::new(Arc::clone(store), prefix).with_shared_cache(cache)
+        });
+        self
+    }
+
     /// The segment store for the ingress read path: cached if [`Self::with_value_cache`]
     /// was called, otherwise built on the main store. `None` = the node has no main
     /// store.

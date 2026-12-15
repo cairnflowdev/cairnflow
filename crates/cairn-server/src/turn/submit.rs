@@ -113,8 +113,14 @@ pub(super) fn random_seed_of(id: &InvocationId) -> u64 {
 /// **The count resets on progress**, in the exact sense of "since last stored
 /// entry": see [`cairn_engine::Engine::schedule_retry`].
 pub(crate) fn params_with_retry(id: &InvocationId, retry_count: u32) -> StartParams {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut hex_buf = [0u8; 48];
+    for (i, &byte) in id.iter().enumerate() {
+        hex_buf[i * 2] = HEX[(byte >> 4) as usize];
+        hex_buf[i * 2 + 1] = HEX[(byte & 0x0f) as usize];
+    }
     StartParams {
-        debug_id: id.iter().map(|b| format!("{b:02x}")).collect(),
+        debug_id: String::from_utf8(hex_buf.to_vec()).expect("ascii hex"),
         random_seed: random_seed_of(id),
         retry_count_since_last_stored_entry: retry_count,
         ..Default::default()

@@ -1134,7 +1134,7 @@ async fn on_inbound_batch(
     // interleaving existed before (`failpoints.rs::drained_inbound_on_a_lost_leader_runs_once`);
     // M4 explores it (`SOMETIMES_EARLY_DRAIN`).
     if r.is_ok() {
-        sh.drainer.nudge();
+        sh.drainer.nudge_inbound();
     }
     // `Ok` says "the message is in the range's durable history" — written by this turn
     // (durable, not fenced) or by an earlier receipt (a `Ready` ticket: every write is
@@ -1149,7 +1149,7 @@ async fn on_inbound_batch(
     // Process **when the message arrives**, without waiting for the background tick. Still
     // nudge after `200`: the early nudge may land in the middle of a running drain turn
     // (`dirty` keeps it), this is the net.
-    sh.drainer.nudge();
+    sh.drainer.nudge_inbound();
 }
 
 async fn on_wake_compactor(sh: Shared, reply: oneshot::Sender<Result<()>>) {

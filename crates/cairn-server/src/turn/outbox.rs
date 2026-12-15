@@ -72,7 +72,7 @@ async fn send_queue(
 pub(super) type Down = cairn_store::entropy::HashSet<cairn_store::RangeId>;
 
 /// Maximum number of destination ranges sent to in parallel within one drain pass.
-const MAX_DEST_CONCURRENCY: usize = 8;
+const MAX_DEST_CONCURRENCY: usize = 16;
 
 /// A row (outbox, or signal) that has been decided "send through the
 /// transport", waiting for its turn to be sent. The row stays intact in the
