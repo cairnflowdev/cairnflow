@@ -317,11 +317,25 @@ async fn range_size_counts_only_the_visible_part_of_projected_views() -> Result<
         "no Db yet ⇒ empty"
     );
     let db = stores.open_db(0).await?;
-    let value = vec![7u8; 1024];
+    // Deterministic incompressible payload so LZ4 SST compression does not collapse the
+    // visible-size fixture to a few KiB.
+    let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next_value = || {
+        let mut buf = vec![0u8; 1024];
+        for chunk in buf.chunks_exact_mut(8) {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            chunk.copy_from_slice(&rng.to_le_bytes());
+        }
+        buf
+    };
     for i in 0..256u64 {
         let pk = i * (u64::MAX / 256);
-        db.put(region_key(0x00, pk, "hot"), &value).await?;
-        db.put(region_key(0x02, pk, "bulk"), &value).await?;
+        let hot = next_value();
+        let bulk = next_value();
+        db.put(region_key(0x00, pk, "hot"), &hot).await?;
+        db.put(region_key(0x02, pk, "bulk"), &bulk).await?;
     }
     for flush_type in [FlushType::Wal, FlushType::MemTable] {
         db.flush_with_options(FlushOptions { flush_type }).await?;
