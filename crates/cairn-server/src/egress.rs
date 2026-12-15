@@ -497,10 +497,16 @@ impl TenantHttp {
         b = if h2c {
             // No total timeout: a bidi turn lives exactly as long as the
             // handler runs (the no-progress limit is the handler's
-            // `inactivityTimeout`, in `turn/`).
+            // `inactivityTimeout`, in `turn/`). Adaptive flow-control window
+            // and 15 s HTTP/2 PING keep-alive keep shared node-wide h2c
+            // connections warm across NAT/LB idle windows.
             b.http2_prior_knowledge()
+                .http2_adaptive_window(true)
+                .http2_keep_alive_interval(Some(std::time::Duration::from_secs(15)))
+                .http2_keep_alive_while_idle(true)
         } else {
             b.pool_idle_timeout(crate::invoker::SDK_POOL_IDLE)
+                .pool_max_idle_per_host(64)
         };
         if policy.filters_ips() || resolver.is_some() {
             let inner = resolver.unwrap_or_else(|| Arc::new(SystemResolver));

@@ -111,12 +111,8 @@ struct LoopOptions {
     waiters: Waiters,
     /// The node's registry of read handles for the query layer.
     query_ranges: crate::query::QueryRanges,
-    /// The node's egress policy.
-    egress: Arc<crate::egress::EgressPolicy>,
-    /// The node's request identity signer.
-    identity: crate::identity::Identity,
-    /// Issuer of segment read URLs for SDK v6.
-    value_urls: Arc<crate::value_urls::ValueUrls>,
+    /// Node-wide shared SDK HTTP/h2c client pool.
+    clients: Arc<crate::invoker::Clients>,
 }
 
 /// The two brakes of the SDK call path.

@@ -22,21 +22,30 @@
 //! `live`): `live` + our node ⇒ pass. A store ignoring `If-None-Match` always returns `200`
 //! — still correct, it only costs bytes.
 //!
-//! **One request per batch for the whole node.** Every answer waiting to be sent goes into
-//! a channel; the background loop takes everything currently in the channel and issues one
-//! GET for the whole batch. Those arriving while a GET is in flight wait for the next one —
-//! their GET must be issued **after** their read. The turn's path only sends into the
-//! channel and waits on a `oneshot`: no shared lock, no synchronous I/O (AGENTS §6).
+//! **Pipelined batches for the whole node.** Every answer waiting to be sent goes into
+//! a channel; the background loop drains everything currently in the channel and issues one
+//! GET for the whole batch. Up to [`FENCE_INFLIGHT`] (2) GETs may be in flight concurrently:
+//! when idle, a batch fires with zero linger; when one GET is already in flight, new arrivals
+//! coalesce briefly ([`FENCE_LINGER`]) before issuing the second GET, keeping GET counts
+//! bounded while cutting miss-the-bus tail latency. Every waiter's GET is still issued
+//! strictly **after** its read. The turn's path only sends into the channel and waits on a
+//! `oneshot`: no shared lock, no synchronous I/O (AGENTS §6).
 
 use {
     super::*,
+    futures::stream::{FuturesUnordered, StreamExt},
     slatedb::object_store::GetOptions,
     tokio::sync::{mpsc, oneshot},
 };
 
+/// Maximum concurrent read-fence GETs in flight per node.
+const FENCE_INFLIGHT: usize = 2;
+/// Brief coalescing window when another read-fence GET is already in flight.
+const FENCE_LINGER: Duration = Duration::from_millis(4);
+
 /// An answer waiting for the fence: the grant's incarnation and where to report the result.
 pub(super) struct Request {
-    id: SessionId,
+    id: Arc<SessionId>,
     reply: oneshot::Sender<bool>,
 }
 
@@ -60,17 +69,23 @@ pub mod stats {
 /// loop has stopped (session closed) ⇒ `false`.
 pub(super) fn handle(tx: &mpsc::UnboundedSender<Request>, id: &SessionId) -> ReadFence {
     let tx = tx.clone();
-    let id = id.clone();
+    let id = Arc::new(id.clone());
     Arc::new(move || {
         let (reply, rx) = oneshot::channel();
         let sent = tx
             .send(Request {
-                id: id.clone(),
+                id: Arc::clone(&id),
                 reply,
             })
             .is_ok();
         Box::pin(async move { sent && rx.await.unwrap_or(false) })
     })
+}
+
+fn reply_all(waiters: Vec<Request>, ok: bool) {
+    for r in waiters {
+        let _ = r.reply.send(ok);
+    }
 }
 
 /// The node's read fence loop — see the module header. It stands outside `tasks` like the
@@ -80,21 +95,88 @@ pub(super) async fn read_fence_loop(
     inner: std::sync::Weak<Inner>,
     mut rx: mpsc::UnboundedReceiver<Request>,
 ) {
-    while let Some(first) = rx.recv().await {
-        let mut batch = vec![first];
-        while let Ok(more) = rx.try_recv() {
-            batch.push(more);
+    let mut inflight = FuturesUnordered::new();
+    let mut pending: Vec<Request> = Vec::new();
+    let mut closed = false;
+
+    loop {
+        while let Some(Some((waiters, ok))) = futures::FutureExt::now_or_never(inflight.next()) {
+            reply_all(waiters, ok);
         }
-        let Some(inner) = inner.upgrade() else { return };
-        stats::WAITERS.fetch_add(batch.len() as u64, std::sync::atomic::Ordering::Relaxed);
-        // Usually only one incarnation per batch; grants of a dropped incarnation (rare:
-        // only when pinned) are split off.
-        while let Some(id) = batch.first().map(|r| r.id.clone()) {
-            let (mine, rest): (Vec<_>, Vec<_>) = batch.into_iter().partition(|r| r.id == id);
-            batch = rest;
-            let ok = confirm(&inner, &id).await;
-            for r in mine {
-                let _ = r.reply.send(ok);
+
+        if !pending.is_empty() && inflight.len() < FENCE_INFLIGHT {
+            while let Ok(more) = rx.try_recv() {
+                pending.push(more);
+            }
+            let Some(inner_arc) = inner.upgrade() else {
+                return;
+            };
+            stats::WAITERS.fetch_add(pending.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            // Usually only one incarnation per batch; grants of a dropped incarnation (rare:
+            // only when pinned) are split off.
+            while let Some(id) = pending.first().map(|r| Arc::clone(&r.id)) {
+                let (mine, rest): (Vec<_>, Vec<_>) =
+                    pending.into_iter().partition(|r| *r.id == *id);
+                pending = rest;
+                let inner_arc = Arc::clone(&inner_arc);
+                inflight.push(async move {
+                    let ok = confirm(&inner_arc, &id).await;
+                    (mine, ok)
+                });
+            }
+            continue;
+        }
+
+        if inflight.is_empty() {
+            if closed {
+                return;
+            }
+            match rx.recv().await {
+                Some(first) => pending.push(first),
+                None => return,
+            }
+            continue;
+        }
+
+        if inflight.len() >= FENCE_INFLIGHT || closed {
+            if let Some((waiters, ok)) = inflight.next().await {
+                reply_all(waiters, ok);
+            }
+            continue;
+        }
+
+        tokio::select! {
+            biased;
+            Some((waiters, ok)) = inflight.next() => reply_all(waiters, ok),
+            msg = rx.recv() => match msg {
+                Some(first) => {
+                    pending.push(first);
+                    // Linger briefly while a GET is already in flight so concurrent
+                    // arrivals coalesce rather than doubling S3 GET volume; wake
+                    // immediately if the in-flight GET completes first.
+                    let linger = crate::pace::poll_gap(FENCE_LINGER);
+                    tokio::pin!(linger);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            Some((waiters, ok)) = inflight.next() => {
+                                reply_all(waiters, ok);
+                                if inflight.is_empty() {
+                                    break;
+                                }
+                            }
+                            _ = &mut linger => break,
+                            more = rx.recv() => match more {
+                                Some(r) => pending.push(r),
+                                None => {
+                                    closed = true;
+                                    break;
+                                }
+                            },
+                        }
+                    }
+                }
+                None => closed = true,
             }
         }
     }

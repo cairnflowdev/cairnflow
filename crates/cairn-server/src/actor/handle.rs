@@ -153,9 +153,7 @@ impl EngineHandle {
         let load = pool.load_book().clone();
         let streams = pool.stream_book().clone();
         let query_ranges = pool.query_ranges().clone();
-        let egress = Arc::clone(pool.egress());
-        let identity = pool.identity().clone();
-        let value_urls = Arc::clone(pool.value_urls());
+        let clients = pool.clients();
         pool.spawn(Box::new(move || {
             Box::pin(cairn_store::io_source::tagged(
                 "engine",
@@ -180,9 +178,7 @@ impl EngineHandle {
                         load,
                         streams,
                         query_ranges,
-                        egress,
-                        identity,
-                        value_urls,
+                        clients,
                     },
                     rx,
                     ready,

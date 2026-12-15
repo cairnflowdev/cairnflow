@@ -2389,7 +2389,7 @@ async fn run(
     let wal = args
         .wal_store
         .as_deref()
-        .map(StoreLocation::parse)
+        .map(StoreLocation::parse_wal)
         .transpose()?;
     // The warm-machine cross-check mode is on by default in `testkit` builds; benches on
     // an S3 profile turn it off with `CAIRNFLOW_WARM_CHECK=0` to measure exactly the

@@ -81,11 +81,8 @@ pub(super) async fn leadership_loop(
         streams,
         waiters,
         query_ranges,
-        egress,
-        identity,
-        value_urls,
+        clients: client,
     } = opts;
-    let client = invoker::Clients::new(egress, identity).with_value_urls(value_urls);
     // `Option` so we report exactly once: the other side only receives once.
     let mut ready = Some(ready_tx);
     if matches!(readiness, Readiness::Immediately) {
@@ -228,7 +225,7 @@ pub(super) async fn leadership_loop(
             engine: engine_lock(engine),
             locks: Rc::new(Locks::default()),
             registry: registry.clone(),
-            client: client.clone(),
+            client: (*client).clone(),
             transport: transport.clone(),
             fenced: Rc::new(Notify::new()),
             scheduler: Scheduler::new(match &budget {
