@@ -196,7 +196,9 @@ impl ObjectStores {
                 builder = builder.with_compactor_builder(compactor_builder);
             }
             if let Some(rt) = &self.background {
-                builder = builder.with_gc_runtime(rt.clone());
+                builder = builder
+                    .with_gc_runtime(rt.clone())
+                    .with_flush_runtime(rt.clone());
             }
             if let Some(wal) = &self.wal {
                 builder = builder.with_wal_object_store(Arc::clone(wal.store()));
