@@ -320,10 +320,11 @@ pub const BUFFERED_MAX: usize = 32 << 20;
 
 /// Joins messages into the byte stream sent down to the SDK.
 pub fn encode_stream(msgs: &[Message]) -> Bytes {
-    let mut out = BytesMut::new();
+    let total: usize = msgs.iter().map(Message::encoded_frame_len).sum();
+    let mut out = BytesMut::with_capacity(total);
     for m in msgs {
         // The runtime never sets REQUESTED_ACK: that flag is the SDK asking the runtime.
-        out.extend_from_slice(&m.encode(cairn_protocol::Flags::NONE));
+        m.encode_into(cairn_protocol::Flags::NONE, &mut out);
     }
     out.freeze()
 }

@@ -816,7 +816,11 @@ async fn inbound_start_call<'c>(
     let admission = admit::admit(
         engine,
         ctx,
-        admit::Source::Inbound { reply_to, busy },
+        admit::Source::Inbound {
+            reply_to,
+            busy,
+            drop_inbound: key,
+        },
         admit::Request {
             id: sc.callee,
             target: &sc_target,
@@ -866,7 +870,7 @@ async fn inbound_start_call<'c>(
             Ok(Row::Handled)
         }
         A::Created { guard, .. } => {
-            engine.drop_inbound(key).await?;
+            // The inbound row was popped atomically in `Engine::create`.
             // **Emit, do not run**: the callee's first turn is the job of a task waiting for
             // its own slot, not of the drainer.
             drop(guard);

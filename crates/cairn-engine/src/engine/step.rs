@@ -15,11 +15,59 @@ impl<S: RangeStore> Engine<S> {
     /// reloading must be self-sufficient, because the caller (the timer loop)
     /// has only the id.
     pub async fn load(&mut self, id: InvocationId, params: StartParams) -> Result<Invocation> {
-        // A turn (or any other path) loading cold ⇒ the id's warm machine and
-        // wait tree no longer belong to the delivery path: the turn will
-        // suspend again with a new tree, or finish.
-        self.warm.forget(&id);
+        // A turn (or any other path) loading ⇒ the id's wait tree no longer
+        // belongs to the delivery path: the turn will suspend again with a new
+        // tree, or finish.
+        self.warm.clear_tree(&id);
+        // Reuse the warm machine from the drainer's delivery cache when its
+        // durable tail matches (entry L absent, entries L-1 and 0 byte-equal,
+        // chain equal), avoiding a full journal scan and protobuf decode.
+        if let Some(mut inv) = self.warm.take(&id) {
+            if self.still_current(&mut inv).await? {
+                let check_params = warm::warm_check_on().then(|| params.clone());
+                let params = self
+                    .with_eager_state(with_key(params, &inv.target, inv.kind), &inv.target)
+                    .await?;
+                inv.machine.reset(params);
+                inv.outcome = None;
+                inv.retention_ms = None;
+                inv.inline_values = false;
+                if let Some(cp) = check_params {
+                    self.cross_check_loaded(&inv, cp).await;
+                }
+                return Ok(inv);
+            }
+        }
         self.load_journal(id, params).await
+    }
+
+    /// Rebuilds an in-memory `Invocation`'s state machine for an immediate
+    /// follow-up turn on the same `BIDI_STREAM` (`Step::Again`) without
+    /// re-scanning or re-decoding the journal from storage when the durable
+    /// tail still matches (no external completion/signal arrived while the
+    /// engine was released). Falls back to a cold [`Self::load_journal`] when
+    /// the tail changed. Eager state is omitted on the fast path because
+    /// `BIDI_STREAM` does not resend `Start`.
+    pub async fn resume_in_place(
+        &mut self,
+        inv: &mut Invocation,
+        params: StartParams,
+    ) -> Result<()> {
+        self.warm.forget(&inv.id);
+        if self.still_current(inv).await? {
+            let check_params = warm::warm_check_on().then(|| params.clone());
+            let params = with_key(params, &inv.target, inv.kind);
+            inv.machine.reset(params);
+            inv.outcome = None;
+            inv.retention_ms = None;
+            inv.inline_values = false;
+            if let Some(cp) = check_params {
+                self.cross_check_loaded(inv, cp).await;
+            }
+            return Ok(());
+        }
+        *inv = self.load_journal(inv.id, params).await?;
+        Ok(())
     }
 
     /// [`Self::load`] without evicting anything — the warm machine's cold path (`warm.rs`).
@@ -138,28 +186,55 @@ impl<S: RangeStore> Engine<S> {
     }
 
     pub async fn step(&mut self, inv: &mut Invocation, event: Event) -> Result<Vec<Message>> {
-        let mut queue = VecDeque::from([event]);
+        self.step_batch(inv, vec![event]).await
+    }
+
+    /// Pushes a sequence of events into an invocation, coalescing adjacent
+    /// pure-write frames (e.g. `[Run, ProposeRunCompletion, Suspension]` or
+    /// `[Run, ProposeRunCompletion, Output, End]`) into a **single** store
+    /// commit while flushing immediately before any DB read, `Event::Sealed`,
+    /// repeated state write, `max_state_keys` check, or turn-ending `Finish`.
+    pub async fn step_batch(
+        &mut self,
+        inv: &mut Invocation,
+        events: Vec<Event>,
+    ) -> Result<Vec<Message>> {
+        let mut incoming = events.into_iter();
+        // Completions produced by `reads`/`ready` of an event must be processed
+        // (FIFO) **before** the next incoming SDK event in `incoming` — e.g.
+        // `[GetState, Suspension]` must commit `GetStateCompletion` before
+        // `Suspension` closes the machine.
+        let mut completions: VecDeque<Event> = VecDeque::new();
         let mut out = Vec::new();
 
         // The owner of the state/promises of the object this invocation touches.
         // `None` (D-a) ⇒ every task touching the object is blocked right below.
         let object = inv.target.object_owner();
-        // The tenant's limits from the range's snapshot: once per `step`, no
+        // The tenant's limits from the range's snapshot: once per `step_batch`, no
         // shared lock while the source is unchanged.
         self.refresh_tenant_limits();
         let limit = self.tenant_limit(&inv.target.tenant);
-        while let Some(ev) = queue.pop_front() {
-            // `max-payload=`: a frame written to the journal that is larger than
-            // the limit does not reach the machine — the invocation ends with a
-            // stable code in this very commit.
-            // `max-artifact-bytes=`: the shell does not PUT artifacts of a
-            // tenant that has reached its limit but lets the frame come here —
-            // it ends with a stable code instead of the machine's 571 "unknown
-            // code".
-            // A completion/signal **from outside**: its source row (timer,
-            // outbox, inbound, signal outbox) is deleted in this very commit,
-            // and an external signal has been acked once the commit is durable
-            // — its entry must not be dropped.
+
+        let mut batch = StepBatch::new();
+        let mut batch_has_events = false;
+        let mut batch_touched_state = false;
+
+        while let Some(ev) = completions.pop_front().or_else(|| incoming.next()) {
+            // If an earlier event in the batch already ended the turn, drop any
+            // trailing SDK frames (same rule as `drive_rr`/`drive_bidi`).
+            if inv.outcome().is_some() {
+                break;
+            }
+            // Flush accumulated pure-write mutations before any event that may
+            // read uncommitted state from the DB or is not a pure-write frame.
+            if batch_has_events
+                && !can_coalesce(&ev, batch_touched_state, limit.max_state_keys.is_some())
+            {
+                self.flush_step_batch(inv, &mut batch, &mut out).await?;
+                batch_has_events = false;
+                batch_touched_state = false;
+            }
+
             let external = matches!(&ev, Event::Completion(_) | Event::Signal(_));
             let artifacts_full = matches!(&ev, Event::FromSdk(f) | Event::Sealed(f)
                 if f.ty == cairn_protocol::MessageType::ARTIFACT_PUT)
@@ -345,45 +420,81 @@ impl<S: RangeStore> Engine<S> {
                 );
             }
 
-            let mut batch = StepBatch::new();
-            self.stage_pending_removals(&mut batch.muts);
-            if std::mem::take(&mut self.audit_signal_armed) {
-                self.take_audit_for_signal(&inv.id, &mut batch.muts);
-            } else {
-                self.take_audit_for(&inv.id, &mut batch.muts);
+            if !batch_has_events {
+                self.stage_pending_removals(&mut batch.muts);
+                if std::mem::take(&mut self.audit_signal_armed) {
+                    self.take_audit_for_signal(&inv.id, &mut batch.muts);
+                } else {
+                    self.take_audit_for(&inv.id, &mut batch.muts);
+                }
             }
+            let touched_state = effects.iter().any(|fx| {
+                matches!(
+                    fx,
+                    Effect::Task(Task::WriteState { .. } | Task::ClearAllState)
+                )
+            });
             for fx in effects {
                 self.apply_effect(inv, object, fx, &mut batch).await?;
             }
-            if let Some(result) = batch.finished.take() {
-                self.stage_attachment_replies(inv, result, &mut batch.muts)
-                    .await?;
-            }
+            batch_has_events = true;
+            batch_touched_state |= touched_state;
 
-            // ── Durable FIRST. This is the contract, not an ordering optimisation.
-            if !batch.muts.is_empty() {
-                self.writer.commit(batch.muts).await?;
-            }
-            if batch.wake_queue {
-                self.queue_wake.wake_now();
-            }
-            // The suspension is committed: remember the wait tree for the drainer.
-            if let Some(s) = batch.suspended.take() {
-                self.warm.wait_on(inv.id, s);
-            }
-            // ── Only then send.
-            out.extend(batch.sends);
+            // Flush immediately whenever this event needs post-commit reads,
+            // produced inline completions, or ended/suspended the turn.
+            let must_flush = !batch.reads.is_empty()
+                || !batch.ready.is_empty()
+                || batch.finished.is_some()
+                || batch.suspended.is_some()
+                || inv.outcome().is_some();
+            if must_flush {
+                let reads = std::mem::take(&mut batch.reads);
+                let ready = std::mem::take(&mut batch.ready);
+                self.flush_step_batch(inv, &mut batch, &mut out).await?;
+                batch_has_events = false;
+                batch_touched_state = false;
 
-            for task in batch.reads {
-                if let Some(c) = self.answer_read(inv, object, task).await? {
-                    queue.push_back(Event::Completion(c));
+                for task in reads {
+                    if let Some(c) = self.answer_read(inv, object, task).await? {
+                        completions.push_back(Event::Completion(c));
+                    }
+                }
+                for c in ready {
+                    completions.push_back(Event::Completion(c));
                 }
             }
-            for c in batch.ready {
-                queue.push_back(Event::Completion(c));
-            }
+        }
+        if batch_has_events {
+            self.flush_step_batch(inv, &mut batch, &mut out).await?;
         }
         Ok(out)
+    }
+
+    async fn flush_step_batch(
+        &mut self,
+        inv: &Invocation,
+        batch: &mut StepBatch,
+        out: &mut Vec<Message>,
+    ) -> Result<()> {
+        if let Some(result) = batch.finished.take() {
+            self.stage_attachment_replies(inv, result, &mut batch.muts)
+                .await?;
+        }
+        // ── Durable FIRST. This is the contract, not an ordering optimisation.
+        let muts = std::mem::replace(&mut batch.muts, Mutations::new());
+        if !muts.is_empty() {
+            self.writer.commit(muts).await?;
+        }
+        if std::mem::take(&mut batch.wake_queue) {
+            self.queue_wake.wake_now();
+        }
+        // The suspension is committed: remember the wait tree for the drainer.
+        if let Some(s) = batch.suspended.take() {
+            self.warm.wait_on(inv.id, s);
+        }
+        // ── Only then send.
+        out.extend(batch.sends.drain(..));
+        Ok(())
     }
 
     /// Reads and decodes a durable promise of the object.
@@ -848,4 +959,35 @@ pub(super) fn reply_result(o: &Outcome, inv: &Invocation) -> Option<ReplyResult>
 /// type bytes + payload) — what `max-journal-bytes=` counts.
 pub(super) fn entry_len(entry: &cairn_runtime::JournalEntry) -> u64 {
     2 + entry.payload.len() as u64
+}
+
+/// Whether `ev` can be coalesced into an open [`StepBatch`] without first
+/// flushing uncommitted mutations to the store.
+///
+/// Pure-write SDK frames (`Run`, `ProposeRunCompletion`, `Sleep`, `Call`,
+/// `OneWayCall`, `SendSignal`, `Output`, `End`, `Suspension`, `Error`) never
+/// read state written by an earlier event in the same batch. A single
+/// `SetState`/`ClearState` also coalesces when the batch has not yet touched
+/// state and `max-state-keys=` is not active; a second state write or any
+/// DB-reading command (`GetState`, `GetStateKeys`, `ClearAllState`, promises,
+/// attach/peek, `Event::Sealed`, external completions/signals) flushes first.
+fn can_coalesce(ev: &Event, batch_touched_state: bool, has_state_key_limit: bool) -> bool {
+    use cairn_protocol::MessageType as T;
+    let Event::FromSdk(f) = ev else {
+        return false;
+    };
+    match f.ty {
+        T::RUN
+        | T::PROPOSE_RUN_COMPLETION
+        | T::SLEEP
+        | T::CALL
+        | T::ONE_WAY_CALL
+        | T::SEND_SIGNAL
+        | T::OUTPUT
+        | T::END
+        | T::SUSPENSION
+        | T::ERROR => true,
+        T::SET_STATE | T::CLEAR_STATE => !batch_touched_state && !has_state_key_limit,
+        _ => false,
+    }
 }

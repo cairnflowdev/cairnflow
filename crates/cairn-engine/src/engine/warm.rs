@@ -126,8 +126,13 @@ impl Warm {
         }
     }
 
+    /// Drops only the remembered wait tree of `id` (without evicting its warm machine).
+    pub(super) fn clear_tree(&mut self, id: &InvocationId) {
+        self.trees.remove(id);
+    }
+
     /// Takes `id`'s machine out of the cache (if present).
-    fn take(&mut self, id: &InvocationId) -> Option<Invocation> {
+    pub(super) fn take(&mut self, id: &InvocationId) -> Option<Invocation> {
         let s = self.slots.remove(id)?;
         self.order.remove(&s.tick);
         self.used -= s.bytes;
@@ -265,7 +270,7 @@ impl<S: RangeStore> Engine<S> {
     /// Whether the journal tail in the store really is the machine's journal
     /// (see the module doc). Refreshes the machine's pinned deployment from the
     /// store (`migrate` changes it without touching the journal).
-    async fn still_current(&self, inv: &mut Invocation) -> Result<bool> {
+    pub(super) async fn still_current(&self, inv: &mut Invocation) -> Result<bool> {
         let j = inv.machine.journal();
         let len = j.len();
         if len == 0 {
@@ -300,6 +305,24 @@ impl<S: RangeStore> Engine<S> {
         let first = j.get(0).expect("len > 0").clone();
         inv.deployment = self.pinned_of(&inv.id, &first).await?;
         Ok(true)
+    }
+
+    /// Cross-check mode for `Engine::load`: compares a warm-reused machine
+    /// (already reset for the new turn) against a fresh cold `load_journal`.
+    pub(super) async fn cross_check_loaded(&mut self, warm: &Invocation, params: StartParams) {
+        let cold = match self.load_journal(warm.id, params).await {
+            Ok(c) => c,
+            Err(e) => panic!(
+                "warm machine of {} matched the tail on load() but the cold load failed: {e}",
+                hex(&warm.id)
+            ),
+        };
+        if let Some(d) = divergence(warm, &cold) {
+            panic!(
+                "warm machine of {} diverges from cold load(): {d}",
+                hex(&warm.id)
+            );
+        }
     }
 
     /// Cross-check mode: load the same id cold and compare with the warm machine; a mismatch panics.
@@ -659,5 +682,107 @@ mod tests {
         muts.append_journal(&ID, 1, &raw);
         e.writer.commit(muts).await.expect("write by hand");
         settle(&mut e, ID, id_of(1)).await;
+    }
+
+    /// `Engine::load` reuses the warm machine when the durable tail matches
+    /// without losing any journal entries.
+    #[tokio::test]
+    async fn load_reuses_warm_machine_when_current() {
+        let mut e = engine().await;
+        caller(&mut e, ID, 2).await;
+        settle(&mut e, ID, id_of(0)).await;
+        assert_eq!(e.warm.len(), 1);
+        let inv = e.load(ID, StartParams::default()).await.expect("warm load");
+        assert_eq!(e.warm.len(), 0, "load takes the warm machine out");
+        assert_eq!(inv.known_entries(), 1 + 2 + 1);
+    }
+
+    /// `step_batch` coalesces consecutive pure-write SDK frames
+    /// (`[Run, ProposeRunCompletion, Output, End]`) into a single store commit.
+    #[tokio::test]
+    async fn step_batch_coalesces_pure_write_frames_into_one_commit() {
+        use prost::Message as _;
+
+        let mut e = engine().await;
+        let mut inv = e
+            .create(
+                ID,
+                &target(),
+                CreateOptions::default(),
+                StartParams::default(),
+                Bytes::new(),
+            )
+            .await
+            .expect("create");
+        let _ = e.step(&mut inv, Event::Start).await.expect("start");
+        e.writer().wait_durable().await.expect("durable");
+        let seq_before = e.writer().durable_seq();
+
+        let run_frame = cairn_protocol::Frame::new(
+            cairn_protocol::MessageType::RUN,
+            cairn_protocol::Flags::NONE,
+            cairn_protocol::pb::RunCommandMessage {
+                result_completion_id: 1,
+                name: "step1".into(),
+            }
+            .encode_to_vec()
+            .into(),
+        );
+        let propose_frame = cairn_protocol::Frame::new(
+            cairn_protocol::MessageType::PROPOSE_RUN_COMPLETION,
+            cairn_protocol::Flags::NONE,
+            cairn_protocol::pb::ProposeRunCompletionMessage {
+                result_completion_id: 1,
+                result: Some(
+                    cairn_protocol::pb::propose_run_completion_message::Result::Value(
+                        Bytes::from_static(b"ok"),
+                    ),
+                ),
+            }
+            .encode_to_vec()
+            .into(),
+        );
+        let output_frame = cairn_protocol::Frame::new(
+            cairn_protocol::MessageType::OUTPUT,
+            cairn_protocol::Flags::NONE,
+            cairn_protocol::pb::OutputCommandMessage {
+                name: String::new(),
+                result: Some(cairn_protocol::pb::output_command_message::Result::Value(
+                    cairn_protocol::pb::Value {
+                        content: Bytes::from_static(b"done"),
+                        ..Default::default()
+                    },
+                )),
+            }
+            .encode_to_vec()
+            .into(),
+        );
+        let end_frame = cairn_protocol::Frame::new(
+            cairn_protocol::MessageType::END,
+            cairn_protocol::Flags::NONE,
+            cairn_protocol::pb::EndMessage {}.encode_to_vec().into(),
+        );
+
+        let _ = e
+            .step_batch(
+                &mut inv,
+                vec![
+                    Event::FromSdk(run_frame),
+                    Event::FromSdk(propose_frame),
+                    Event::FromSdk(output_frame),
+                    Event::FromSdk(end_frame),
+                ],
+            )
+            .await
+            .expect("step_batch");
+        assert!(inv.outcome().is_some());
+        e.writer().wait_durable().await.expect("durable");
+        let seq_after = e.writer().durable_seq();
+        assert_eq!(
+            seq_after - seq_before,
+            1,
+            "4 pure-write frames must coalesce into 1 commit (got {})",
+            seq_after - seq_before
+        );
     }
 }

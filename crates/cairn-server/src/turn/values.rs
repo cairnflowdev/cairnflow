@@ -122,6 +122,51 @@ pub(super) struct Sealed {
     pub old_bytes: u64,
 }
 
+/// Cheap pre-filter for [`seal_frame`]: returns `false` when `seal_frame` is
+/// guaranteed to return `Ok(None)`, allowing the caller to coalesce `f` into
+/// [`Engine::step_batch`] without flushing first.
+pub(super) fn may_need_seal(
+    engine: &Lease,
+    inv: &Invocation,
+    f: &cairn_protocol::Frame,
+    v6: bool,
+) -> bool {
+    use cairn_protocol::MessageType as T;
+    if !engine.values_on() {
+        return false;
+    }
+    if !matches!(
+        f.ty,
+        T::OUTPUT | T::PROPOSE_RUN_COMPLETION | T::SET_STATE | T::GET_EAGER_STATE
+    ) {
+        return false;
+    }
+    if f.ty == T::SET_STATE && inv.state_writes_forbidden() {
+        return false;
+    }
+    let threshold = seal_bytes(engine.tenant_limit(&inv.target.tenant).max_payload);
+    if f.payload.len() >= threshold {
+        return true;
+    }
+    // Below `threshold`: only wire v6 frames carrying reused `SegmentRef`s
+    // (each ref includes a 32-byte sha256) need `seal_frame`.
+    if !v6 || f.payload.len() < 36 || f.ty == T::GET_EAGER_STATE {
+        return false;
+    }
+    use pb::{output_command_message::Result as O, propose_run_completion_message::Result as P};
+    let Ok(m) = cairn_protocol::decode(f) else {
+        return false;
+    };
+    match &m {
+        Message::SetState(s) => s.value.as_ref().is_some_and(|v| !v.segments.is_empty()),
+        Message::Output(o) => matches!(&o.result, Some(O::Value(v)) if !v.segments.is_empty()),
+        Message::ProposeRunCompletion(p) => {
+            matches!(&p.result, Some(P::SegmentedValue(v)) if !v.segments.is_empty())
+        }
+        _ => false,
+    }
+}
+
 /// Seals frame `f` if it should — see the module header. `None` ⇒ the old path
 /// (`Event::FromSdk`). `Some(sealed)` ⇒ `engine.step_sealed_with`.
 ///

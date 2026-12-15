@@ -338,6 +338,14 @@ impl InvocationMachine {
         self.params.state_read_only
     }
 
+    /// Rebuilds the machine for a new turn using its existing in-memory journal
+    /// (zero journal re-scan or decode). Equivalent to `InvocationMachine::resume`
+    /// over `self.journal`.
+    pub fn reset(&mut self, params: StartParams) {
+        let journal = std::mem::replace(&mut self.journal, Journal::from_entries(Vec::new()));
+        *self = Self::resume(self.id, params, journal);
+    }
+
     /// Rebuilds from the durable journal. An empty journal = a new invocation.
     pub fn resume(id: InvocationId, params: StartParams, journal: Journal) -> Self {
         Self {

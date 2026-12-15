@@ -66,6 +66,10 @@ pub enum Source<'a> {
     Inbound {
         reply_to: Option<ReplyTo>,
         busy: &'a mut Busy,
+        /// The inbound row being admitted: popped in the **same** commit that
+        /// creates the invocation (`A::Created`), saving one store commit per
+        /// cross-range `StartCall`.
+        drop_inbound: cairn_engine::InboundKey,
     },
     /// `POST /invocations/{id}/restart` — the successor of an existing invocation.
     ///
@@ -233,7 +237,7 @@ pub async fn admit<'c>(
             {
                 return Ok(Admission::NotYet(WaitReason::Catalog));
             }
-            create(engine, ctx, None, None, req, false).await
+            create(engine, ctx, None, None, None, req, false).await
         }
         Source::Queue => {
             // Hold until the target service and handler are deployed (RFC 0001 §10.3).
@@ -256,7 +260,7 @@ pub async fn admit<'c>(
                         guard: Some(g),
                     });
                 }
-                return create(engine, ctx, Some(g), None, req, true).await;
+                return create(engine, ctx, Some(g), None, None, req, true).await;
             }
             if let Some(idem) = req.idempotency_key {
                 if let Some((holder, _)) = holder_of(engine, req.target, idem).await? {
@@ -272,7 +276,7 @@ pub async fn admit<'c>(
                     guard: Some(g),
                 });
             }
-            create(engine, ctx, Some(g), None, req, false).await
+            create(engine, ctx, Some(g), None, None, req, false).await
         }
         Source::Call { reply_to } => {
             if workflow {
@@ -289,7 +293,7 @@ pub async fn admit<'c>(
                 if ctx.l0.defer_dispatch() {
                     return Ok(Admission::Shed);
                 }
-                return create(engine, ctx, None, reply_to.as_ref(), req, true).await;
+                return create(engine, ctx, None, reply_to.as_ref(), None, req, true).await;
             }
             if ctx.l0.defer_dispatch() {
                 return Ok(Admission::Shed);
@@ -304,7 +308,7 @@ pub async fn admit<'c>(
                         guard: None,
                     });
                 }
-                return create(engine, ctx, None, reply_to.as_ref(), req, false).await;
+                return create(engine, ctx, None, reply_to.as_ref(), None, req, false).await;
             };
             if let Some(holder) = holder_of(engine, req.target, idem).await? {
                 let id = holder.0;
@@ -312,9 +316,13 @@ pub async fn admit<'c>(
                 return Ok(Admission::Attached { id, guard: None });
             }
             // `req.id` is already the id derived from the idempotency key.
-            create(engine, ctx, None, reply_to.as_ref(), req, false).await
+            create(engine, ctx, None, reply_to.as_ref(), None, req, false).await
         }
-        Source::Inbound { reply_to, busy } => {
+        Source::Inbound {
+            reply_to,
+            busy,
+            drop_inbound,
+        } => {
             if ctx.l0.defer_inbound() {
                 busy.insert(req.id);
                 return Ok(Admission::Shed);
@@ -334,7 +342,16 @@ pub async fn admit<'c>(
                         guard: Some(g),
                     });
                 }
-                return create(engine, ctx, Some(g), reply_to.as_ref(), req, true).await;
+                return create(
+                    engine,
+                    ctx,
+                    Some(g),
+                    reply_to.as_ref(),
+                    Some(drop_inbound),
+                    req,
+                    true,
+                )
+                .await;
             }
             // **Idempotency is resolved here, not on the caller's side**: the
             // `idempotency` table is state of the *target* range. Correct thanks to class 2
@@ -368,7 +385,16 @@ pub async fn admit<'c>(
                 busy.insert(req.id);
                 return Ok(Admission::NotYet(WaitReason::Catalog));
             }
-            create(engine, ctx, Some(g), reply_to.as_ref(), req, false).await
+            create(
+                engine,
+                ctx,
+                Some(g),
+                reply_to.as_ref(),
+                Some(drop_inbound),
+                req,
+                false,
+            )
+            .await
         }
     }
 }
@@ -428,7 +454,7 @@ async fn admit_ingress<'c>(
             return Ok(Admission::Answered(answer_of(s)));
         }
     }
-    create(engine, ctx, Some(guard), None, req, false).await
+    create(engine, ctx, Some(guard), None, None, req, false).await
 }
 
 /// The client's answer for an invocation that already exists.
@@ -590,6 +616,7 @@ async fn create<'c>(
     ctx: &Ctx<'c>,
     guard: Option<InvGuard<'c>>,
     reply_to: Option<&ReplyTo>,
+    drop_inbound: Option<cairn_engine::InboundKey>,
     req: Request<'_>,
     workflow: bool,
 ) -> Result<Admission<'c>> {
@@ -601,6 +628,7 @@ async fn create<'c>(
         req.target,
         req.limit_key,
         reply_to,
+        drop_inbound,
         idem,
         req.input,
         req.log_level,
@@ -642,6 +670,7 @@ async fn start_invocation(
     target: &Target,
     limit_key: Option<&LimitKey>,
     reply_to: Option<&ReplyTo>,
+    drop_inbound: Option<cairn_engine::InboundKey>,
     idempotency_key: Option<&str>,
     input: Bytes,
     log_level: Option<&str>,
@@ -695,6 +724,7 @@ async fn start_invocation(
                 tags: &tags,
                 sender,
                 root_id,
+                drop_inbound,
             },
             params_for(&id),
             input,
