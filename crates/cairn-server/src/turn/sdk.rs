@@ -607,9 +607,9 @@ pub(super) async fn artifact_frame(
         )
         .await?;
     engine.writer_mut().commit(muts).await.map_err(store_err)?;
-    // Freshly PUT ⇒ straight into the range's cache.
+    // Freshly PUT ⇒ straight into the node-wide LRU cache, scoped by full `(tenant, id, epoch, sha)`.
     if let Some(cache) = engine.artifact_cache() {
-        cache.insert(sha, m.content);
+        cache.insert(cairn_store::artifact::cache_key(&owner, &sha), m.content);
     }
     Ok(true)
 }

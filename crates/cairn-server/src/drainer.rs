@@ -665,22 +665,23 @@ const WAIT_CEILING: Duration = Duration::from_secs(30);
 
 /// A partition's drainer, and the mark it publishes.
 pub struct Drainer {
-    /// "There are new rows." Carries nothing more than that — the information is in the mark.
+    /// "There are new rows" (outbox/signals). Carries nothing more than that — the information is in the mark.
     nudge: Notify,
+    /// Dedicated wakeup for the `inbound` drain loop so inbound arrivals do not wait behind
+    /// `drain_outbox`'s `Sender::finish()`.
+    inbound_nudge: Notify,
     /// Drained up to this `seq`. Monotonically increasing.
     mark: watch::Sender<u64>,
-    /// Rows arrived **while** a turn was running.
-    ///
-    /// Without this flag a nudge while busy is a nudge nobody hears: [`Notify::notify_one`]
-    /// keeps one permit, but the running turn may already have scanned past the new row's
-    /// position. The flag turns "may have missed it" into "certainly scan one more turn".
+    /// Rows arrived **while** an outbox/signal turn was running.
     dirty: Cell<bool>,
-    /// Number of drain turns **started**. Together with `passes_done`, it lets a waiter ask
-    /// "has a complete turn started *after* I asked" — the question of the queues without a
-    /// `seq` (signal, inbound): rows produced before the question are certainly seen by such
-    /// a turn.
+    /// Inbound rows arrived **while** an inbound turn was running.
+    inbound_dirty: Cell<bool>,
+    /// Number of outbox/signal drain turns **started**.
     passes_started: Cell<u64>,
     passes_done: watch::Sender<u64>,
+    /// Number of inbound drain turns **started**.
+    inbound_started: Cell<u64>,
+    inbound_done: watch::Sender<u64>,
     /// Undecodable rows seen in this term: `(queue, seq)`. The row is kept, so every drain
     /// turn rereads it — this book is there to say it loudly and handle the waiter **once**,
     /// not on every turn. Bounded.
@@ -955,10 +956,14 @@ impl Drainer {
     pub fn new() -> Rc<Self> {
         Rc::new(Self {
             nudge: Notify::new(),
+            inbound_nudge: Notify::new(),
             mark: watch::Sender::new(0),
             dirty: Cell::new(false),
+            inbound_dirty: Cell::new(false),
             passes_started: Cell::new(0),
             passes_done: watch::Sender::new(0),
+            inbound_started: Cell::new(0),
+            inbound_done: watch::Sender::new(0),
             poisoned: RefCell::default(),
             outbox: RefCell::default(),
             breaker: RefCell::default(),
@@ -1090,22 +1095,47 @@ impl Drainer {
         });
     }
 
-    /// Nudge, then wait for **a complete drain turn that started after the call** to finish.
-    /// Releases the engine while waiting; bounded like [`Self::wait_for`].
-    ///
-    /// The target is `started + 1`: if a turn is running it may already have gone past the
-    /// position of the row we just produced, so we must wait for the next turn — the `dirty`
-    /// flag guarantees there is one.
+    /// An inbound drain turn starts. Only the inbound drainer calls this.
+    pub(crate) fn begin_inbound(&self) {
+        self.inbound_started.set(self.inbound_started.get() + 1);
+    }
+
+    /// The inbound drain turn that just started has finished.
+    pub(crate) fn end_inbound(&self) {
+        let n = self.inbound_started.get();
+        self.inbound_done.send_if_modified(|cur| {
+            if n > *cur {
+                *cur = n;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    /// Nudge, then wait for **a complete drain turn (both inbound and outbox/signals) that
+    /// started after the call** to finish. Releases the engine while waiting; bounded like
+    /// [`Self::wait_for`].
     pub async fn wait_full_pass(&self, engine: &mut Lease) -> bool {
-        let target = self.passes_started.get() + 1;
+        let outbox_target = self.passes_started.get() + 1;
+        let inbound_target = self.inbound_started.get() + 1;
         self.nudge();
-        let mut rx = self.passes_done.subscribe();
+        let mut rx_out = self.passes_done.subscribe();
+        let mut rx_in = self.inbound_done.subscribe();
         let reached = async move {
             loop {
-                if *rx.borrow_and_update() >= target {
+                if *rx_in.borrow_and_update() >= inbound_target {
+                    break;
+                }
+                if rx_in.changed().await.is_err() {
+                    return false;
+                }
+            }
+            loop {
+                if *rx_out.borrow_and_update() >= outbox_target {
                     return true;
                 }
-                if rx.changed().await.is_err() {
+                if rx_out.changed().await.is_err() {
                     return false;
                 }
             }
@@ -1116,13 +1146,24 @@ impl Drainer {
             .unwrap_or(false)
     }
 
-    /// "There are new rows" — returns right away, waits for nothing.
-    ///
-    /// This is what replaces `drain_outbox(..)` at every opportunistic call site. The
-    /// `/invoke` path carries on without touching anyone else's SDK turn.
+    /// "There are new rows" — wakes both inbound and outbox/signal drain loops.
     pub fn nudge(&self) {
         self.dirty.set(true);
         self.nudge.notify_one();
+        self.inbound_dirty.set(true);
+        self.inbound_nudge.notify_one();
+    }
+
+    /// "There are new outbox/signal rows" — wakes only the outbox/signal drain loop.
+    pub fn nudge_outbox(&self) {
+        self.dirty.set(true);
+        self.nudge.notify_one();
+    }
+
+    /// "There are new inbound rows" — wakes only the dedicated inbound drain loop.
+    pub fn nudge_inbound(&self) {
+        self.inbound_dirty.set(true);
+        self.inbound_nudge.notify_one();
     }
 
     /// Nudge, then wait for the mark to pass `seq`. **Releases the engine while waiting.**
@@ -1201,13 +1242,22 @@ impl Drainer {
         });
     }
 
-    /// Wait until there is work. Returns when there are new rows (or there already were).
+    /// Wait until there is outbox/signal work.
     pub(crate) async fn wait_for_work(&self) {
         if self.dirty.replace(false) {
             return;
         }
         self.nudge.notified().await;
         self.dirty.set(false);
+    }
+
+    /// Wait until there is inbound work.
+    pub(crate) async fn wait_inbound(&self) {
+        if self.inbound_dirty.replace(false) {
+            return;
+        }
+        self.inbound_nudge.notified().await;
+        self.inbound_dirty.set(false);
     }
 }
 

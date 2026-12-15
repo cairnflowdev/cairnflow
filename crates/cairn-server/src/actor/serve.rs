@@ -267,6 +267,7 @@ impl Shared {
 /// the term loses a leg; quiesce stops all three before waiting for work in flight.
 struct TermTasks {
     drain: tokio::task::AbortHandle,
+    inbound_drain: tokio::task::AbortHandle,
     rate: tokio::task::AbortHandle,
     rescue: tokio::task::AbortHandle,
     queue_feeder: tokio::task::AbortHandle,
@@ -279,6 +280,7 @@ impl TermTasks {
     fn contains(&self, id: tokio::task::Id) -> bool {
         [
             self.drain.id(),
+            self.inbound_drain.id(),
             self.rate.id(),
             self.rescue.id(),
             self.queue_feeder.id(),
@@ -289,6 +291,7 @@ impl TermTasks {
 
     fn abort(&self) {
         self.drain.abort();
+        self.inbound_drain.abort();
         self.rate.abort();
         self.rescue.abort();
         self.queue_feeder.abort();
@@ -536,6 +539,12 @@ fn spawn_term_tasks(
             drain_loop(sh).await
         }))
     };
+    let inbound_drain = {
+        let sh = sh.clone();
+        tasks.spawn_local(crate::lease::holding_as("drain", async move {
+            inbound_drain_loop(sh).await
+        }))
+    };
     // The rate tier's clock: tokens come with time, not with any release — this loop wakes
     // the token waiters. Stops together with the drainer on quiesce.
     let rate = {
@@ -595,6 +604,7 @@ fn spawn_term_tasks(
     }
     TermTasks {
         drain,
+        inbound_drain,
         rate,
         rescue,
         queue_feeder,

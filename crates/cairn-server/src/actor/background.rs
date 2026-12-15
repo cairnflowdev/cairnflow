@@ -99,7 +99,46 @@ fn after_turn(sh: &Shared, id: &InvocationId, r: Result<()>) {
     tracing::warn!(invocation = %cairn_store::id_hex(id), error = %e, "scheduler-run turn failed, rescheduled");
 }
 
-/// The outbox drainer's loop. Runs until the partition steps down.
+/// Dedicated inbound drainer loop. Runs independently of [`drain_loop`] so inbound
+/// messages for **this** range (`StartCall`, `Completion`, `Signal`, `Cancel`) never wait
+/// behind `drain_outbox`'s `Sender::finish()` when another destination is slow.
+///
+/// Still strictly **one** reader for the `inbound` table — no drain lock needed.
+pub(super) async fn inbound_drain_loop(sh: Shared) {
+    sh.drainer.nudge_inbound();
+    loop {
+        sh.drainer.wait_inbound().await;
+        cairn_store::probe::mark("drainer.inbound", 0);
+        let mut engine = Lease::acquire(&sh.engine).await;
+        let deployments = sh.registry.snapshot();
+        let ctx = sh.ctx(&deployments);
+        sh.drainer.begin_inbound();
+        sh.drainer.observe_catalog(&deployments);
+        sh.l0.begin_pass();
+        let inbound = turn::drain_inbound(&mut engine, &ctx).await;
+        drop(engine);
+
+        let mut fenced = false;
+        match inbound {
+            Ok(n) => {
+                // Handling inbound rows (e.g. `PeekOutput`, `Attach`, duplicate `StartCall`)
+                // can enqueue `Reply` outbox rows; wake the outbox drainer immediately.
+                if n > 0 {
+                    sh.drainer.nudge_outbox();
+                }
+            }
+            Err(e) if e.is_fenced() => fenced = true,
+            Err(e) => tracing::warn!(error = %e, row = "inbound", "drain turn failed, retrying"),
+        }
+        sh.drainer.end_inbound();
+        if fenced {
+            sh.fenced.notify_one();
+            return;
+        }
+    }
+}
+
+/// The outbox & signal drainer's loop. Runs until the partition steps down.
 ///
 /// Its shape is a "wait for work → do it → publish the mark" loop, and all three parts are
 /// cheap when there is no work: the wait is a `Notify`, the first scan is one seek into the
@@ -115,28 +154,15 @@ pub(super) async fn drain_loop(sh: Shared) {
         let deployments = sh.registry.snapshot();
         let ctx = sh.ctx(&deployments);
         sh.drainer.begin_pass();
-        // The deployment registry changed ⇒ inbound rows waiting for the registry are reread.
+        // The deployment registry changed ⇒ rows waiting for the registry are reread.
         sh.drainer.observe_catalog(&deployments);
         sh.l0.begin_pass();
-        // **One reader for every queue of the partition**: inbound, signal, outbox. There is
-        // no drain lock — what keeps two drain turns from picking up the same row is that
-        // there is only one reader.
-        //
-        // **Inbound first**: the outbox and signal drain turns end by waiting for every
-        // target still in flight (`Sender::finish`), up to `SEND_TIMEOUT` for a hung
-        // target. With inbound after them, messages for **this very** range — completions,
-        // `StartCall` — would wait on an unrelated target; going first, they only wait for
-        // the next turn. A hung target goes into the drainer's circuit breaker, so the next
-        // turn only pays `PROBE_TIMEOUT` for it.
-        cairn_store::probe::mark("drainer.inbound", 0);
+        // **One reader for signal and outbox** (`inbound` runs in its own independent
+        // [`inbound_drain_loop`] so slow remote targets never delay local arrivals).
         //
         // **In chunks**: each drainer releases the engine between two of its chunks (row cap
         // or the per-hold budget, `turn::DRAIN_HOLD_BUDGET`), and between two queues once the
         // hold has exceeded its budget — one hold of `drain` does not grow with the backlog.
-        // Turns, commands and background ticks slip into the release points; a release point
-        // lies between two rows (M4).
-        let inbound = turn::drain_inbound(&mut engine, &ctx).await.map(|_| ());
-        turn::release_if_over_budget(&mut engine).await;
         let signals = turn::drain_signals(&mut engine, &ctx).await.map(|_| ());
         turn::release_if_over_budget(&mut engine).await;
         let outbox = turn::drain_outbox(&mut engine, &ctx).await;
@@ -156,11 +182,11 @@ pub(super) async fn drain_loop(sh: Shared) {
             Err(e) if e.is_fenced() => fenced = true,
             Err(e) => tracing::warn!(error = %e, "outbox drain turn failed, retrying next tick"),
         }
-        for (what, r) in [("signal", signals), ("inbound", inbound)] {
-            match r {
-                Ok(()) => {}
-                Err(e) if e.is_fenced() => fenced = true,
-                Err(e) => tracing::warn!(error = %e, row = what, "drain turn failed, retrying"),
+        if let Err(e) = signals {
+            if e.is_fenced() {
+                fenced = true;
+            } else {
+                tracing::warn!(error = %e, row = "signal", "drain turn failed, retrying");
             }
         }
         // The turn is over — even if it failed: waiters for a complete turn must be let go

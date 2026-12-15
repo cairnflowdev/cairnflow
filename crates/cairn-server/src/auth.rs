@@ -1546,7 +1546,7 @@ struct KeysInner {
     /// the bootstrap key: lives in an environment variable, not in the registry, cannot be
     /// revoked through the API (rotating = set a new hash and restart).
     provision: Option<[u8; 32]>,
-    cache: RwLock<Vec<KeyRecord>>,
+    cache: RwLock<KeyCache>,
     /// `auth/oidc` + `auth/revoked`: the same refresh tick, the same ACK path, the same
     /// freshness rule as the key registry.
     oidc: oidc::OidcBook,
@@ -1557,6 +1557,29 @@ struct KeysInner {
     /// the copy an apply request just read (a peer's key revocation came back to life
     /// until the next round).
     order: crate::registry_sync::ReadOrder,
+}
+
+#[derive(Default)]
+struct KeyCache {
+    records: Vec<KeyRecord>,
+    by_hash: std::collections::BTreeMap<[u8; 32], usize>,
+    by_id: std::collections::BTreeMap<String, usize>,
+}
+
+impl KeyCache {
+    fn from_vec(records: Vec<KeyRecord>) -> Self {
+        let mut by_hash = std::collections::BTreeMap::new();
+        let mut by_id = std::collections::BTreeMap::new();
+        for (idx, k) in records.iter().enumerate() {
+            by_hash.insert(k.hash, idx);
+            by_id.insert(k.id.clone(), idx);
+        }
+        Self {
+            records,
+            by_hash,
+            by_id,
+        }
+    }
 }
 
 impl Keys {
@@ -1571,7 +1594,7 @@ impl Keys {
             metrics: None,
             provision: None,
             oidc,
-            cache: RwLock::new(Vec::new()),
+            cache: RwLock::new(KeyCache::default()),
             order: crate::registry_sync::ReadOrder::default(),
         }))
     }
@@ -1608,12 +1631,22 @@ impl Keys {
     pub fn is_empty(&self) -> bool {
         self.0.bootstrap.is_none()
             && self.0.provision.is_none()
-            && self.0.cache.read().map(|c| c.is_empty()).unwrap_or(true)
+            && self
+                .0
+                .cache
+                .read()
+                .map(|c| c.records.is_empty())
+                .unwrap_or(true)
     }
 
     async fn load(&self) -> Result<(Vec<KeyRecord>, Option<UpdateVersion>), String> {
         let Some((store, path, _)) = &self.0.store else {
-            let cached = self.0.cache.read().map(|c| c.clone()).unwrap_or_default();
+            let cached = self
+                .0
+                .cache
+                .read()
+                .map(|c| c.records.clone())
+                .unwrap_or_default();
             return Ok((cached, None));
         };
         match store.get(path).await {
@@ -1651,7 +1684,7 @@ impl Keys {
     fn apply_read(&self, ticket: u64, keys: Vec<KeyRecord>) {
         self.0.order.apply_if_newer(ticket, || {
             if let Ok(mut c) = self.0.cache.write() {
-                *c = keys;
+                *c = KeyCache::from_vec(keys);
             }
         });
     }
@@ -1797,7 +1830,11 @@ impl Keys {
 
     /// Every stored key (not the bootstrap key), in creation order.
     pub fn list(&self) -> Vec<KeyRecord> {
-        self.0.cache.read().map(|c| c.clone()).unwrap_or_default()
+        self.0
+            .cache
+            .read()
+            .map(|c| c.records.clone())
+            .unwrap_or_default()
     }
 
     /// The `kid` of the bootstrap key: `bootstrap:<first 8 bytes of the hash>` — changing
@@ -1839,7 +1876,9 @@ impl Keys {
             });
         }
         let cache = self.0.cache.read().ok()?;
-        cache.iter().find(|k| k.id == kid).map(|k| Identity {
+        let &idx = cache.by_id.get(kid)?;
+        let k = &cache.records[idx];
+        Some(Identity {
             tenant: k.tenant.clone(),
             role: k.role,
             key_id: Some(k.id.clone()),
@@ -1878,15 +1917,14 @@ impl Keys {
             });
         }
         let cache = self.0.cache.read().ok()?;
-        cache
-            .iter()
-            .find(|k| same(&k.hash, &hash))
-            .map(|k| Identity {
-                tenant: k.tenant.clone(),
-                role: k.role,
-                key_id: Some(k.id.clone()),
-                user: None,
-            })
+        let &idx = cache.by_hash.get(&hash)?;
+        let k = &cache.records[idx];
+        same(&k.hash, &hash).then(|| Identity {
+            tenant: k.tenant.clone(),
+            role: k.role,
+            key_id: Some(k.id.clone()),
+            user: None,
+        })
     }
 }
 

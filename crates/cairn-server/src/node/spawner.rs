@@ -99,10 +99,10 @@ pub(super) struct RangeSpawner {
     pub(super) archive_artifacts: bool,
     pub(super) artifact_put_deadline: std::time::Duration,
     pub(super) artifacts: cairn_store::artifact::ArtifactStore,
-    /// The node-wide limit on the artifact caches of every range.
-    pub(super) artifact_cache: cairn_store::artifact::CacheBudget,
-    /// The shared limit on the segment caches of every range.
-    pub(super) value_cache: cairn_store::artifact::CacheBudget,
+    /// Shared node-wide LRU artifact cache.
+    pub(super) artifact_cache: Arc<cairn_store::artifact::ArtifactCache>,
+    /// Shared node-wide LRU segment cache.
+    pub(super) value_cache: Arc<cairn_store::artifact::ArtifactCache>,
     /// The shared node-wide LRU cache for active queue chunks across ingress and every range.
     pub(super) queue_cache: Arc<cairn_store::queue_chunk::QueueChunkCache>,
     pub(super) chained: cairn_engine::ChainedTenants,
@@ -480,8 +480,8 @@ impl RangeSpawner {
                             Arc::clone(me.stores.main().store()),
                             me.stores.main().prefix(),
                         )
-                        // The range's segment cache.
-                        .with_cache(me.value_cache.clone()),
+                        // Shared node-wide LRU segment cache.
+                        .with_shared_cache(Arc::clone(&me.value_cache)),
                     ))
                     // The queue chunk store: inert until `queues/table` is on (`with_queues`).
                     // Shares the node-wide LRU cache with ingress so hot chunks hit with zero S3 GETs.
@@ -495,7 +495,7 @@ impl RangeSpawner {
                     .with_artifacts(streams.then(|| me.artifacts.clone()))
                     .with_archive_artifacts(me.archive_artifacts)
                     .with_artifact_put_deadline(me.artifact_put_deadline)
-                    .with_artifact_cache(streams.then(|| me.artifact_cache.clone()));
+                    .with_shared_artifact_cache(streams.then(|| Arc::clone(&me.artifact_cache)));
                 // The `cairnflow_schedules` gauge is counted in a background task at the start
                 // of the term (`actor::count_schedules`), not on the path to the first command:
                 // the empty index scan costs 17 ms of cold reads at H = 10⁶.

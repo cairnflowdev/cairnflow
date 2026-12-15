@@ -373,6 +373,15 @@ impl<S: RangeStore> Engine<S> {
         self
     }
 
+    /// Attaches a node-wide shared LRU artifact cache.
+    pub fn with_shared_artifact_cache(
+        mut self,
+        cache: Option<std::sync::Arc<cairn_store::artifact::ArtifactCache>>,
+    ) -> Self {
+        self.artifact_cache = cache;
+        self
+    }
+
     pub fn artifact_cache(&self) -> Option<&std::sync::Arc<cairn_store::artifact::ArtifactCache>> {
         self.artifact_cache.as_ref()
     }

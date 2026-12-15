@@ -83,7 +83,13 @@ pub(super) async fn serve(
             req.extensions_mut().insert(ConnectInfo(peer));
             let mut app = app.clone();
             async move {
-                let req = req.map(|b| axum::body::Body::new(IdleBody::new(b, header_timeout)));
+                let req = req.map(|b| {
+                    if hyper::body::Body::is_end_stream(&b) {
+                        axum::body::Body::empty()
+                    } else {
+                        axum::body::Body::new(IdleBody::new(b, header_timeout))
+                    }
+                });
                 tower_service::Service::call(&mut app, req).await
             }
         });

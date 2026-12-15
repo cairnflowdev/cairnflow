@@ -96,9 +96,15 @@ pub fn meta_of(auth: &crate::auth::Auth, req: &axum::extract::Request) -> Reques
 }
 
 fn new_request_id() -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut b = [0u8; 12];
     cairn_store::entropy::fill(&mut b);
-    b.iter().map(|x| format!("{x:02x}")).collect()
+    let mut out = [0u8; 24];
+    for (i, &byte) in b.iter().enumerate() {
+        out[i * 2] = HEX[(byte >> 4) as usize];
+        out[i * 2 + 1] = HEX[(byte & 0x0f) as usize];
+    }
+    String::from_utf8(out.to_vec()).expect("ascii hex")
 }
 
 /// The actor: `{type, id}` — the user of an SSO session (`id` = the issuer's
@@ -952,24 +958,22 @@ pub const CLASSES: &[(&str, &str, Class)] = &[
 /// The route of the [`CLASSES`] table matching `(method, path)`: `{x}` matches
 /// one segment, `{*x}` matches the rest (at least one segment).
 pub fn match_route(method: &str, path: &str) -> Option<(&'static str, Class)> {
-    let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    let trimmed = path.trim_start_matches('/');
     CLASSES.iter().find_map(|(m, route, c)| {
         if *m != method {
             return None;
         }
-        let pat: Vec<&str> = route.trim_start_matches('/').split('/').collect();
-        let mut i = 0;
-        for (j, p) in pat.iter().enumerate() {
+        let mut segs = trimmed.split('/');
+        for p in route.trim_start_matches('/').split('/') {
             if p.starts_with("{*") {
-                return (segs.len() > j).then_some((*route, *c));
+                return segs.next().is_some().then_some((*route, *c));
             }
-            let s = segs.get(i)?;
+            let s = segs.next()?;
             if !(p.starts_with('{') || p == s) || s.is_empty() {
                 return None;
             }
-            i += 1;
         }
-        (i == segs.len()).then_some((*route, *c))
+        segs.next().is_none().then_some((*route, *c))
     })
 }
 

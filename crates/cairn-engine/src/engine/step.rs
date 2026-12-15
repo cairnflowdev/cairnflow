@@ -493,7 +493,7 @@ impl<S: RangeStore> Engine<S> {
             self.warm.wait_on(inv.id, s);
         }
         // ── Only then send.
-        out.extend(batch.sends.drain(..));
+        out.append(&mut batch.sends);
         Ok(())
     }
 

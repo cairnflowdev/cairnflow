@@ -334,6 +334,13 @@ struct NoBatch {
 /// changes from holding one drain too long.
 const MAX_TABLE_LEARNS: u32 = 4;
 
+/// Local in-process delivery target when the destination range is led by this very node.
+/// Attached once after engines spawn (disabled when `net_filter` is active).
+struct LocalInbound {
+    node_id: String,
+    handles: crate::partitions::Partitions,
+}
+
 /// The inter-partition send path.
 #[derive(Clone)]
 pub struct Transport {
@@ -348,6 +355,8 @@ pub struct Transport {
     /// Nodes without the batch route ([`NoBatch`]). The lock is only held within one lookup
     /// or one write, never across an `await`.
     no_batch: Arc<Mutex<NoBatch>>,
+    /// Same-node in-process delivery shortcut (populated after `spawn_engines`).
+    local: Arc<std::sync::OnceLock<LocalInbound>>,
 }
 
 impl Transport {
@@ -358,7 +367,13 @@ impl Transport {
             cluster,
             secret: None,
             no_batch: Arc::default(),
+            local: Arc::new(std::sync::OnceLock::new()),
         }
+    }
+
+    /// Enables same-node in-process delivery for ranges led by `node_id` in `handles`.
+    pub fn attach_local(&self, node_id: String, handles: crate::partitions::Partitions) {
+        let _ = self.local.set(LocalInbound { node_id, handles });
     }
 
     /// Sign every send with the cluster secret.
@@ -518,6 +533,7 @@ impl Transport {
                             dest,
                             table.version(),
                             chunk,
+                            msgs,
                             &encoded,
                             timeout,
                             durable,
@@ -640,11 +656,29 @@ impl Transport {
         dest: PartitionId,
         version: u64,
         chunk: &[usize],
+        msgs: &[InterPartition],
         encoded: &[Bytes],
         timeout: std::time::Duration,
         durable: &SendTicket,
         released: &Released,
     ) -> Posted {
+        // Same-node shortcut: when the current leader of `dest` is this very node
+        // (and `net_filter` is not attached), deliver straight to the local range's
+        // `EngineHandle` under `&Released` with identical D23 table/range/intent checks,
+        // bypassing loopback HTTP/1 framing and HMAC signing.
+        if let Some(local) = self.local.get() {
+            if self
+                .routing
+                .leader_of(dest)
+                .is_some_and(|l| l.node_id == local.node_id)
+            {
+                let batch_msgs: Vec<InterPartition> =
+                    chunk.iter().map(|&i| msgs[i].clone()).collect();
+                return self
+                    .post_local(local, dest, version, batch_msgs, timeout, durable, released)
+                    .await;
+            }
+        }
         let (addr, probe) = match self.address_of(dest) {
             Ok(a) => (a, false),
             Err(TransportError::NoLeader(p)) => {
@@ -691,6 +725,144 @@ impl Transport {
             };
         }
         posted
+    }
+
+    /// Same-node in-process delivery: mirrors `ingress/internal.rs::owning_engine` +
+    /// `receive_batch` so D23 `409 wrong_range` table learning, split/retire handling,
+    /// `transport::send_once` failpoints, and `SEND_TIMEOUT` behave identically to HTTP.
+    #[allow(clippy::too_many_arguments)]
+    async fn post_local(
+        &self,
+        local: &LocalInbound,
+        dest: PartitionId,
+        version: u64,
+        batch_msgs: Vec<InterPartition>,
+        timeout: std::time::Duration,
+        _durable: &SendTicket,
+        _released: &Released,
+    ) -> Posted {
+        let n = batch_msgs.len();
+        let reject = |status: u16, body: String| Posted {
+            acked: 0,
+            error: Some((
+                n,
+                TransportError::Rejected {
+                    addr: "local".into(),
+                    status,
+                    body,
+                },
+            )),
+        };
+        let wrong_range = |why: String, table: &PartitionTable| {
+            let body = serde_json::to_string(&WrongRangeBody {
+                error: why,
+                code: WRONG_RANGE.into(),
+                table: TableWire::from(table),
+            })
+            .unwrap_or_default();
+            reject(409, body)
+        };
+        cairn_store::failpoint!("transport::send_once", |arg: Option<String>| {
+            Posted {
+                acked: 0,
+                error: Some((
+                    n,
+                    TransportError::Rejected {
+                        addr: "failpoint transport::send_once".into(),
+                        status: arg.as_deref().and_then(|a| a.parse().ok()).unwrap_or(503),
+                        body: String::new(),
+                    },
+                )),
+            }
+        });
+        if n == 0 {
+            return Posted {
+                acked: 0,
+                error: None,
+            };
+        }
+        if version > self.cluster.version() {
+            if let Err(e) = self.cluster.reload().await {
+                return reject(
+                    503,
+                    format!(
+                        "sender uses range table version {version}, this node could not reload it: {e}"
+                    ),
+                );
+            }
+        }
+        let table = self.cluster.table();
+        let range_of = |m: &InterPartition| {
+            *table.range_of_key(cairn_store::partition_key_of(m.destination_id()))
+        };
+        let entry = range_of(&batch_msgs[0]);
+        if version != table.version() {
+            return wrong_range(
+                format!(
+                    "sender routes by range table version {version}, this node uses {}",
+                    table.version()
+                ),
+                &table,
+            );
+        }
+        if dest.0 != entry.id.0 {
+            return wrong_range(
+                format!(
+                    "message belongs to range {}, sender routed it to {}",
+                    entry.id.0, dest.0
+                ),
+                &table,
+            );
+        }
+        if let Some(stray) = batch_msgs.iter().map(range_of).find(|r| r.id != entry.id) {
+            return wrong_range(
+                format!(
+                    "batch mixes a message of range {} into a batch for range {}",
+                    stray.id.0, entry.id.0
+                ),
+                &table,
+            );
+        }
+        if matches!(
+            entry.intent,
+            Some(cairn_store::RangeIntent::Splitting { .. })
+        ) {
+            return wrong_range(format!("range {} is splitting", entry.id.0), &table);
+        }
+        let Some(engine) = local.handles.get(entry.id) else {
+            return reject(
+                503,
+                format!(
+                    "this node is not running the engine of range {} yet",
+                    entry.id.0
+                ),
+            );
+        };
+        cairn_store::probe::mark("inbound.in", n as u64);
+        let fut = async {
+            if batch_msgs.len() == 1 {
+                engine
+                    .inbound(batch_msgs.into_iter().next().expect("len 1"))
+                    .await
+            } else {
+                engine.inbound_batch(batch_msgs).await
+            }
+        };
+        match tokio::time::timeout(timeout, fut).await {
+            Ok(Ok(())) => {
+                cairn_store::probe::mark("inbound.out", n as u64);
+                Posted {
+                    acked: n,
+                    error: None,
+                }
+            }
+            Ok(Err(crate::actor::ActorError::WrongRange)) => {
+                wrong_range(format!("range {} is retiring", entry.id.0), &table)
+            }
+            Ok(Err(crate::actor::ActorError::NotLeader)) => reject(503, "not leader".into()),
+            Ok(Err(e)) => reject(500, e.to_string()),
+            Err(_) => reject(504, "local inbound timed out".into()),
+        }
     }
 
     /// `e` is a `409 wrong_range` with a table whose version is **greater** than ours.
