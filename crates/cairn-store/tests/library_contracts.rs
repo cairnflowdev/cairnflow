@@ -2347,3 +2347,92 @@ async fn g34_embedded_compaction_skips_compactions_ledger_on_l0() -> Result<()> 
     w.seal().await?;
     Ok(())
 }
+
+/// **WP-09**: the prefix bloom filter (`_bf:p=cairn_pk_tbl:wh=0`) skips unrelated L0 SSTs on
+/// `scan_prefix` for a single invocation's journal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wp09_prefix_bloom_skips_unrelated_l0_ssts_on_scan_prefix() -> Result<()> {
+    let raw: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let sem = Arc::new(tokio::sync::Semaphore::new(4));
+    let _pause = Arc::clone(&sem).acquire_many_owned(4).await?;
+    let stores = bare_stores(Arc::clone(&raw)).with_compaction_semaphore(sem);
+    let mut w = writer(&stores, 0).await?;
+
+    // Target invocation lives ONLY in L0 SST #0.
+    let target_inv = cairn_store::make_invocation_id(cairn_store::PartitionKey(10_000), [7u8; 16]);
+    for sst_idx in 0u64..8 {
+        let mut m = Mutations::new();
+        if sst_idx == 0 {
+            m.append_journal(&target_inv, 0, b"target-entry-0");
+            m.append_journal(&target_inv, 1, b"target-entry-1");
+        }
+        // Populate 80 distinct owners per SST (spanning the full pk range so min/max key
+        // bounds alone cannot prune any SST).
+        for k in 0u64..80 {
+            let pk = if k == 0 {
+                1
+            } else if k == 79 {
+                u64::MAX - 1
+            } else {
+                100_000 + sst_idx * 10_000 + k
+            };
+            let inv =
+                cairn_store::make_invocation_id(cairn_store::PartitionKey(pk), [sst_idx as u8; 16]);
+            m.append_journal(&inv, 0, b"noise-payload-for-bloom-test");
+        }
+        w.commit(m).await?;
+        if let Durability::Wait(p) = w.durability()? {
+            p.durable().await?;
+        }
+        w.flush_memtable().await?;
+    }
+    w.seal().await?;
+
+    // Reopen on a fresh ObjectStores (empty in-memory block/meta cache) with compaction
+    // paused so all 8 L0 SSTs stay separate.
+    let faulty = FaultyStore::wrap(Arc::clone(&raw));
+    let sem2 = Arc::new(tokio::sync::Semaphore::new(4));
+    let _pause2 = Arc::clone(&sem2).acquire_many_owned(4).await?;
+    let cold_stores = bare_stores(faulty.clone()).with_compaction_semaphore(sem2);
+    let cold_w = writer(&cold_stores, 0).await?;
+    // Let the paused compactor's startup planning settle before counting scan SST GETs.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Cold scan_prefix: each non-matching SST pruned by prefix bloom costs only 1 filter GET
+    // (skipping index + data blocks); the 1 matching SST costs filter + index + data.
+    // Measure `PathClass::Compacted` specifically so startup manifest/compactions reads are excluded.
+    let before_first = faulty.counts();
+    let rows = cold_w.journal_unbounded(&target_inv).await?;
+    let first_sst_gets = faulty
+        .counts()
+        .since(&before_first)
+        .class(cairn_store::testkit::PathClass::Compacted);
+    ensure!(
+        rows.len() == 2,
+        "expected 2 journal rows, got {}",
+        rows.len()
+    );
+    ensure!(
+        first_sst_gets <= 13,
+        "prefix bloom did not prune unrelated L0 SSTs on cold scan_prefix: {first_sst_gets} SST GETs across 8+1 SSTs"
+    );
+
+    // Second scan for an absent owner whose pk lies inside [1, u64::MAX - 1]: all 8 filter
+    // blocks are now cached, so prefix bloom rejects all 8 filtered SSTs with 0 SST GETs
+    // (at most 1–2 GETs for the tiny 1-key seal SST which sits below MIN_FILTER_KEYS).
+    let absent_inv = cairn_store::make_invocation_id(cairn_store::PartitionKey(55_555), [9u8; 16]);
+    let before_absent = faulty.counts();
+    let absent_rows = cold_w.journal_unbounded(&absent_inv).await?;
+    let absent_sst_gets = faulty
+        .counts()
+        .since(&before_absent)
+        .class(cairn_store::testkit::PathClass::Compacted);
+    ensure!(absent_rows.is_empty());
+    ensure!(
+        absent_sst_gets <= 2,
+        "cached prefix bloom should reject absent owner across all 8 filtered L0 SSTs with ~0 SST GETs, got {absent_sst_gets}"
+    );
+
+    cold_w.seal().await?;
+    Ok(())
+}

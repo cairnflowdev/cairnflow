@@ -302,6 +302,55 @@ pub fn block_cache_policy() -> slatedb::BlockCachePolicy {
         .with_compaction_output_targets(&[CacheTarget::Index, CacheTarget::Filters])
 }
 
+/// Minimum key count in an SST before SlateDB builds bloom filters (SlateDB default: 1000).
+/// 64 keys × 10 bits × 2 filters is only ~160 B, so medium flushes (takeover/seal/periodic)
+/// still get whole-key and prefix bloom filters while tiny 1–10 key barrier flushes skip them.
+pub const MIN_FILTER_KEYS: u32 = 64;
+
+/// Extracts the `(region, owner_pk, table)` prefix (10 bytes for `0x00`/`0x02`) or
+/// `(region, index)` prefix (2 bytes for `0x01`) for SlateDB prefix bloom filters (WP-09).
+///
+/// Satisfies both [`slatedb::PrefixExtractor`] invariants:
+/// - `Point(k)` depends only on byte 0 and `len >= n`;
+/// - `Prefix(p)` returns `Some(n)` only when `p.len() >= n` so every extension `q` of `p`
+///   produces the exact same `n`-byte prefix, and `None` for shorter prefixes (whole-region
+///   or whole-range scans safely bypass the prefix filter with zero false negatives).
+pub struct CairnPrefixExtractor;
+
+impl slatedb::PrefixExtractor for CairnPrefixExtractor {
+    fn name(&self) -> &str {
+        "cairn_pk_tbl"
+    }
+
+    fn prefix_len(&self, target: &slatedb::PrefixTarget) -> Option<usize> {
+        let bytes = match target {
+            slatedb::PrefixTarget::Point(b) | slatedb::PrefixTarget::Prefix(b) => b.as_ref(),
+        };
+        match bytes.first().copied()? {
+            0x00 | 0x02 if bytes.len() >= 10 => Some(10),
+            0x01 if bytes.len() >= 2 => Some(2),
+            _ => None,
+        }
+    }
+}
+
+/// Filter policies registered on every range Db, compactor, and reader:
+/// 1. Default whole-key bloom filter (`"_bf"`, 10 bits/key) for point lookups and full
+///    backward compatibility with SSTs written before prefix bloom filters existed.
+/// 2. Prefix bloom filter (`"_bf:p=cairn_pk_tbl:wh=0"`, 10 bits/key) so `scan_prefix` on a
+///    single owner's journal/state/timers/outbox skips SSTs that hold no keys for that
+///    `(region, owner_pk, table)` prefix.
+pub fn filter_policies() -> Vec<Arc<dyn slatedb::FilterPolicy>> {
+    vec![
+        Arc::new(slatedb::BloomFilterPolicy::new(10)),
+        Arc::new(
+            slatedb::BloomFilterPolicy::new(10)
+                .with_prefix_extractor(Arc::new(CairnPrefixExtractor))
+                .with_whole_key_filtering(false),
+        ),
+    ]
+}
+
 /// L0 view and per-key overlap caps for every range Db (paired with LZ4 SST compression
 /// and the node-wide compaction concurrency semaphore).
 pub const L0_MAX_SSTS: usize = 16;
@@ -523,6 +572,45 @@ pub(super) fn gc_options(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cairn_prefix_extractor_matches_keyspace_regions() {
+        use slatedb::{PrefixExtractor, PrefixTarget};
+        let ext = CairnPrefixExtractor;
+        let hot_key = Bytes::from_static(&[0x00, 1, 2, 3, 4, 5, 6, 7, 8, 0x01, 0xAA]);
+        let bulk_key = Bytes::from_static(&[0x02, 1, 2, 3, 4, 5, 6, 7, 8, 0x02, 0xBB]);
+        let derived_key = Bytes::from_static(&[0x01, 0x05, 0xCC]);
+        assert_eq!(
+            ext.prefix_len(&PrefixTarget::Point(hot_key.clone())),
+            Some(10)
+        );
+        assert_eq!(
+            ext.prefix_len(&PrefixTarget::Prefix(hot_key.slice(..10))),
+            Some(10)
+        );
+        assert_eq!(
+            ext.prefix_len(&PrefixTarget::Prefix(hot_key.slice(..9))),
+            None
+        );
+        assert_eq!(
+            ext.prefix_len(&PrefixTarget::Point(bulk_key.clone())),
+            Some(10)
+        );
+        assert_eq!(ext.prefix_len(&PrefixTarget::Prefix(bulk_key)), Some(10));
+        assert_eq!(
+            ext.prefix_len(&PrefixTarget::Point(derived_key.clone())),
+            Some(2)
+        );
+        assert_eq!(
+            ext.prefix_len(&PrefixTarget::Prefix(derived_key.slice(..2))),
+            Some(2)
+        );
+        assert_eq!(
+            ext.prefix_len(&PrefixTarget::Prefix(derived_key.slice(..1))),
+            None
+        );
+        assert_eq!(ext.prefix_len(&PrefixTarget::Prefix(Bytes::new())), None);
+    }
 
     #[test]
     fn block_cache_policy_keeps_hot_and_derived_only_on_flush() {

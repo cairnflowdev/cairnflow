@@ -150,6 +150,7 @@ impl ObjectStores {
         let settings = slatedb::Settings {
             flush_interval: Some(self.flush_interval),
             manifest_poll_interval: self.polls.manifest,
+            min_filter_keys: MIN_FILTER_KEYS,
             l0_max_ssts: L0_MAX_SSTS,
             l0_max_ssts_per_key: L0_MAX_SSTS_PER_KEY,
             compression_codec: Some(slatedb::config::CompressionCodec::Lz4),
@@ -184,6 +185,7 @@ impl ObjectStores {
                 );
                 let mut cb = slatedb::CompactorBuilder::new(path.clone(), store)
                     .with_options(compactor.clone())
+                    .with_filter_policies(filter_policies())
                     .with_concurrency_semaphore(Arc::clone(&self.compaction_semaphore));
                 if let Some(rt) = &self.background {
                     cb = cb.with_runtime(rt.clone());
@@ -195,6 +197,7 @@ impl ObjectStores {
             let stats = crate::dbstats::DbStats::new();
             let mut builder = Db::builder(path.clone(), self.db_store())
                 .with_settings(settings)
+                .with_filter_policies(filter_policies())
                 .with_db_cache(
                     Arc::clone(&self.db_cache) as Arc<dyn DbCache>,
                     u64::from(range),
@@ -371,6 +374,7 @@ impl ObjectStores {
         };
         crate::format::ensure(self.main.store(), self.main.prefix(), false).await?;
         let builder = DbReader::builder(self.range_path(range), self.db_store())
+            .with_filter_policies(filter_policies())
             .with_db_cache(
                 Arc::clone(&self.db_cache) as Arc<dyn DbCache>,
                 u64::from(range),
@@ -400,6 +404,7 @@ impl ObjectStores {
         // Same shared cache, same `db_cache_id` as the range's writer: reader and
         // writer read the same SSTs of the same Db.
         let mut builder = DbReader::builder(path, self.db_store())
+            .with_filter_policies(filter_policies())
             .with_db_cache(
                 Arc::clone(&self.db_cache) as Arc<dyn DbCache>,
                 u64::from(range),
