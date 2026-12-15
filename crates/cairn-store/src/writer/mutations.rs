@@ -78,6 +78,20 @@ impl Mutations {
     /// means something when committed, so the commit is the right place for the error to
     /// surface — and there is no path that commits a broken batch.
     pub(super) fn put(&mut self, what: &'static str, key: Vec<u8>, value: &[u8]) -> &mut Self {
+        let value = if value.is_empty() {
+            bytes::Bytes::new()
+        } else {
+            bytes::Bytes::copy_from_slice(value)
+        };
+        self.put_bytes(what, key, value)
+    }
+
+    pub(super) fn put_bytes(
+        &mut self,
+        what: &'static str,
+        key: Vec<u8>,
+        value: bytes::Bytes,
+    ) -> &mut Self {
         if self.accept(what, &key) {
             self.bytes += (key.len() + value.len()) as u64;
             if let Some((slot, due)) = super::floors::due_of_index_key(&key) {
@@ -89,7 +103,6 @@ impl Mutations {
                 self.queue_high = Some(self.queue_high.map_or(seq, |q| q.max(seq)));
             }
             let key = bytes::Bytes::from(key);
-            let value = bytes::Bytes::copy_from_slice(value);
             if let Some(slot) = SeqFloor::slot_of(&key) {
                 self.seq_ops.push((slot, true, key.clone()));
             }
@@ -146,10 +159,10 @@ impl Mutations {
         id: &InvocationId,
         meta: &crate::query_index::InvocationMeta,
     ) -> &mut Self {
-        self.put(
+        self.put_bytes(
             "invocation_meta",
             crate::query_index::meta_key(id),
-            &meta.encode(),
+            meta.encode().into(),
         )
     }
 
@@ -470,10 +483,10 @@ impl Mutations {
         completion_id: u32,
         payload: &[u8],
     ) -> &mut Self {
-        self.put(
+        self.put_bytes(
             "timers",
             keyspace::timer(id, completion_id),
-            &keyspace::encode_due(due_ms, payload),
+            keyspace::encode_due(due_ms, payload).into(),
         )
         .put(
             "timer_index",
@@ -643,10 +656,10 @@ impl Mutations {
     /// overwrites. The index row of the old schedule (if the call site does not delete it)
     /// becomes stale — skipped and cleaned up when it comes due.
     pub fn add_retry(&mut self, due_ms: u64, id: &InvocationId, payload: &[u8]) -> &mut Self {
-        self.put(
+        self.put_bytes(
             "retries",
             keyspace::retry(id),
-            &keyspace::encode_due(due_ms, payload),
+            keyspace::encode_due(due_ms, payload).into(),
         )
         .put("retry_index", keyspace::ix_retry(due_ms, id), b"")
     }
@@ -675,8 +688,12 @@ impl Mutations {
     ) -> &mut Self {
         let key = keyspace::signal_outbox(sender, entry_index);
         let ix = keyspace::ix_seq(keyspace::Index::Signal, seq, &key);
-        self.put("signal_outbox", key, &keyspace::encode_seq(seq, payload))
-            .put("signal_index", ix, b"")
+        self.put_bytes(
+            "signal_outbox",
+            key,
+            keyspace::encode_seq(seq, payload).into(),
+        )
+        .put("signal_index", ix, b"")
     }
 
     pub fn pop_signal_outbox(
@@ -700,10 +717,10 @@ impl Mutations {
         completion_id: u32,
         payload: &[u8],
     ) -> &mut Self {
-        self.put(
+        self.put_bytes(
             "delayed",
             keyspace::delayed(id, completion_id),
-            &keyspace::encode_due(due_ms, payload),
+            keyspace::encode_due(due_ms, payload).into(),
         )
         .put(
             "delayed_index",
@@ -1076,10 +1093,10 @@ impl Mutations {
         id: &InvocationId,
     ) -> &mut Self {
         self.put("vqueue", keyspace::ix_vqueue(queue, stage, seq, id), b"")
-            .put(
+            .put_bytes(
                 "vqueue_index",
                 keyspace::vqueue_index(id),
-                &keyspace::encode_vqueue_index(queue, stage, seq),
+                keyspace::encode_vqueue_index(queue, stage, seq).into(),
             )
     }
 
@@ -1134,7 +1151,7 @@ impl Mutations {
     ) -> &mut Self {
         let key = keyspace::outbox(owner_pk, id, completion_id);
         let ix = keyspace::ix_seq(keyspace::Index::Outbox, seq, &key);
-        self.put("outbox", key, &keyspace::encode_seq(seq, payload))
+        self.put_bytes("outbox", key, keyspace::encode_seq(seq, payload).into())
             .put("outbox_index", ix, b"")
     }
 
@@ -1168,7 +1185,7 @@ impl Mutations {
     ) -> &mut Self {
         let key = keyspace::inbound(owner_pk, kind, id, completion_id);
         let ix = keyspace::ix_seq(keyspace::Index::Inbound, seq, &key);
-        self.put("inbound", key, &keyspace::encode_seq(seq, payload))
+        self.put_bytes("inbound", key, keyspace::encode_seq(seq, payload).into())
             .put("inbound_index", ix, b"")
     }
 

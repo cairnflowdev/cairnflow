@@ -334,7 +334,7 @@ impl RangeStore for Db {
         for (key, value) in batch.ops {
             match value {
                 Some(value) => b.put_bytes(key, value),
-                None => b.delete(key),
+                None => b.delete_bytes(key),
             }
         }
         Db::write(self, b).await.map_err(StoreError::from_slate)
