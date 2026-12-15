@@ -470,11 +470,25 @@ pub const COMPACTION_HEARTBEAT_TIMEOUT: std::time::Duration = std::time::Duratio
 pub const DEFAULT_GC_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3600);
 
 /// SlateDB's default GC options, every enabled task running every `polls.gc`, an idle Db
-/// skipping its turn for up to `polls.gc_idle_skip_max` (see [`DEFAULT_GC_INTERVAL`]).
-pub(super) fn gc_options(polls: &PollIntervals) -> slatedb::config::GarbageCollectorOptions {
+/// skipping its turn for up to `polls.gc_idle_skip_max` (see [`DEFAULT_GC_INTERVAL`]),
+/// and an initial startup delay staggered deterministically per range in
+/// `[min(gc/4, 5m), min(gc/4, 5m) + min(gc/4, 10m))`.
+pub(super) fn gc_options(
+    polls: &PollIntervals,
+    range: u32,
+) -> slatedb::config::GarbageCollectorOptions {
     let every = polls.gc;
+    let initial_delay = (!every.is_zero()).then(|| {
+        let base = (every / 4).min(std::time::Duration::from_secs(300));
+        let spread = (every / 4).min(std::time::Duration::from_secs(600));
+        // Deterministic Knuth multiplicative hash spreads ranges evenly without touching
+        // any RNG state (preserves deterministic simulation traces).
+        let frac = u64::from(range.wrapping_mul(2_654_435_761)) % 1024;
+        base + spread.mul_f64(frac as f64 / 1024.0)
+    });
     let mut o = slatedb::config::GarbageCollectorOptions {
         idle_skip_max: (!polls.gc_idle_skip_max.is_zero()).then_some(polls.gc_idle_skip_max),
+        initial_delay,
         ..Default::default()
     };
     for dir in [
