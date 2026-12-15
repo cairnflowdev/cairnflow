@@ -140,7 +140,15 @@ impl StoreLocation {
     /// directory to exist, and making the operator `mkdir` before running the binary is a trap
     /// with no reason to exist.
     pub fn parse(uri: &str) -> Result<Self> {
-        Self::parse_in(uri, None)
+        Self::parse_in(uri, None, false)
+    }
+
+    /// Like [`Self::parse`], tuned for a dedicated WAL object store tier: keeps the same
+    /// HTTP connection-pool idle timeout (`45 s`) and adds tighter connect/request timeouts
+    /// (`2 s` / `5 s`) so small WAL stripe writes fail fast on stalled sockets instead of
+    /// hanging for 30 s.
+    pub fn parse_wal(uri: &str) -> Result<Self> {
+        Self::parse_in(uri, None, true)
     }
 
     /// Like [`Self::parse`], but the S3 client takes its credentials, endpoint, region…
@@ -180,12 +188,16 @@ impl StoreLocation {
             uri: uri.to_string(),
             reason,
         });
-        Self::parse_in(uri, Some((prefix, config)))
+        Self::parse_in(uri, Some((prefix, config)), false)
     }
 
     /// `prefixed`: the chosen separate credential set (prefix, S3 configuration or its error);
     /// `None` = as before, configuration from every environment variable.
-    fn parse_in(uri: &str, prefixed: Option<(&str, Result<S3Config>)>) -> Result<Self> {
+    fn parse_in(
+        uri: &str,
+        prefixed: Option<(&str, Result<S3Config>)>,
+        wal_tier: bool,
+    ) -> Result<Self> {
         let scheme_of = uri.split_once("://").map(|(s, _)| s);
         if let Some((prefix, _)) = &prefixed {
             if !matches!(scheme_of, Some("s3" | "s3a")) {
@@ -260,16 +272,16 @@ impl StoreLocation {
                         };
                         let clock = crate::store_clock::StoreClock::system();
                         let cloud = Arc::new(CloudConfig::S3(url.clone(), config.clone()));
-                        let (store, endpoint) =
-                            s3_store(&url, &clock, config).map_err(|e| bad(e.to_string()))?;
+                        let (store, endpoint) = s3_store(&url, &clock, config, wal_tier)
+                            .map_err(|e| bad(e.to_string()))?;
                         (store, endpoint, Some(clock), Some(cloud))
                     }
                     "gs" => {
                         let config = gcs_config_ambient(std::env::vars());
                         let clock = crate::store_clock::StoreClock::system();
                         let cloud = Arc::new(CloudConfig::Gcs(url.clone(), config.clone()));
-                        let (store, endpoint) =
-                            gcs_store(&url, &clock, config).map_err(|e| bad(e.to_string()))?;
+                        let (store, endpoint) = gcs_store(&url, &clock, config, wal_tier)
+                            .map_err(|e| bad(e.to_string()))?;
                         (store, endpoint, Some(clock), Some(cloud))
                     }
                     _ => (
@@ -609,17 +621,36 @@ fn s3_config_prefixed(
 /// The HTTP client is the default reqwest client wrapped in
 /// [`crate::store_clock::DateConnector`]: every response carrying a `Date` header gives `clock`
 /// a store clock sample — no extra request.
+/// Default HTTP client options for cloud object stores: keep idle sockets below NAT/S3
+/// 60 s idle close (`45 s`) and maintain up to 32 idle connections per host. Dedicated WAL
+/// tiers also apply tighter connect (`2 s`) and request (`5 s`) timeouts so stalled sockets
+/// retry quickly. Applied **before** `with_config` so explicit `AWS_*` / `GOOGLE_*` settings
+/// always override these defaults.
+fn default_client_options(wal_tier: bool) -> slatedb::object_store::ClientOptions {
+    let opts = slatedb::object_store::ClientOptions::new()
+        .with_pool_idle_timeout(Duration::from_secs(45))
+        .with_pool_max_idle_per_host(32);
+    if wal_tier {
+        opts.with_connect_timeout(Duration::from_secs(2))
+            .with_timeout(Duration::from_secs(5))
+    } else {
+        opts
+    }
+}
+
 fn s3_store(
     url: &str,
     clock: &crate::store_clock::StoreClock,
     config: S3Config,
+    wal_tier: bool,
 ) -> std::result::Result<(Arc<dyn ObjectStore>, Option<String>), slatedb::object_store::Error> {
     use slatedb::object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey};
-    let builder = config
-        .into_iter()
-        .fold(AmazonS3Builder::new().with_url(url), |b, (k, v)| {
-            b.with_config(k, v)
-        });
+    let builder = config.into_iter().fold(
+        AmazonS3Builder::new()
+            .with_url(url)
+            .with_client_options(default_client_options(wal_tier)),
+        |b, (k, v)| b.with_config(k, v),
+    );
     let endpoint = builder
         .get_config_value(&AmazonS3ConfigKey::S3Endpoint)
         .or_else(|| builder.get_config_value(&AmazonS3ConfigKey::Endpoint));
@@ -642,10 +673,13 @@ fn gcs_store(
     url: &str,
     clock: &crate::store_clock::StoreClock,
     config: GcsConfig,
+    wal_tier: bool,
 ) -> std::result::Result<(Arc<dyn ObjectStore>, Option<String>), slatedb::object_store::Error> {
     use slatedb::object_store::gcp::{GoogleCloudStorageBuilder, GoogleConfigKey};
     let builder = config.into_iter().fold(
-        GoogleCloudStorageBuilder::new().with_url(url),
+        GoogleCloudStorageBuilder::new()
+            .with_url(url)
+            .with_client_options(default_client_options(wal_tier)),
         |b, (k, v)| b.with_config(k, v),
     );
     let endpoint = builder.get_config_value(&GoogleConfigKey::BaseUrl);
@@ -1003,7 +1037,8 @@ mod gcs_tests {
             ("GOOGLE_BASE_URL", "http://127.0.0.1:4443"),
             ("GOOGLE_ALLOW_HTTP", "true"),
         ]));
-        let (store, endpoint) = gcs_store("gs://my-gcs-bucket", &clock, cfg.clone()).unwrap();
+        let (store, endpoint) =
+            gcs_store("gs://my-gcs-bucket", &clock, cfg.clone(), false).unwrap();
         assert_eq!(endpoint.as_deref(), Some("http://127.0.0.1:4443"));
         let dbg = format!("{store:?}");
         let want = format!("retry_timeout: {:?}", S3_CLIENT_RETRY_TIMEOUT);
@@ -1011,7 +1046,7 @@ mod gcs_tests {
         assert!(dbg.contains("my-gcs-bucket"), "{dbg}");
 
         let default_cfg = gcs_config_ambient(vars(&[("GOOGLE_SERVICE_ACCOUNT_KEY", FAKE_SA_JSON)]));
-        let (_, default_ep) = gcs_store("gs://my-gcs-bucket", &clock, default_cfg).unwrap();
+        let (_, default_ep) = gcs_store("gs://my-gcs-bucket", &clock, default_cfg, false).unwrap();
         assert_eq!(default_ep, None);
     }
 
@@ -1024,7 +1059,8 @@ mod gcs_tests {
             ("GOOGLE_BASE_URL", "http://10.0.0.5:4443"),
             ("GOOGLE_ALLOW_HTTP", "true"),
         ]));
-        let (store, endpoint) = gcs_store("gs://my-gcs-bucket", &clock, cfg.clone()).unwrap();
+        let (store, endpoint) =
+            gcs_store("gs://my-gcs-bucket", &clock, cfg.clone(), false).unwrap();
         let loc = StoreLocation {
             store,
             prefix: Path::from("prod"),

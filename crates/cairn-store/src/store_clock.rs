@@ -160,6 +160,20 @@ impl StoreClock {
         self.0.clock.mono()
     }
 
+    /// Cheap atomic pre-filter for [`Self::record`]: returns `false` when the request RTT
+    /// exceeds [`StoreClockConfig::max_rtt`] or [`StoreClockConfig::sample_every`] has not
+    /// elapsed since the previous sample, allowing [`DateSampler`] to skip HTTP `Date`
+    /// header lookup and parsing on the hot path.
+    pub fn wants_sample(&self, sent: Instant, recv: Instant) -> bool {
+        let cfg = &self.0.cfg;
+        if recv < sent || recv - sent > cfg.max_rtt {
+            return false;
+        }
+        let at = recv.saturating_duration_since(self.0.base).as_millis() as u64 + 1;
+        let last = self.0.last_ms.load(Ordering::Relaxed);
+        last == 0 || at.saturating_sub(last) >= cfg.sample_every.as_millis() as u64
+    }
+
     /// Records a sample (dropped if [`StoreClockConfig::sample_every`] has not passed
     /// since the previous sample, or the request exceeded [`StoreClockConfig::max_rtt`]).
     pub fn record(&self, store: Duration, res: Duration, sent: Instant, recv: Instant) {
@@ -328,13 +342,15 @@ impl HttpService for DateSampler {
         let sent = self.clock.now();
         let resp = self.inner.execute(req).await?;
         let recv = self.clock.now();
-        if let Some(at) = resp
-            .headers()
-            .get("date")
-            .and_then(|v| v.to_str().ok())
-            .and_then(parse_http_date)
-        {
-            self.clock.record(at, Duration::from_secs(1), sent, recv);
+        if self.clock.wants_sample(sent, recv) {
+            if let Some(at) = resp
+                .headers()
+                .get("date")
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_http_date)
+            {
+                self.clock.record(at, Duration::from_secs(1), sent, recv);
+            }
         }
         Ok(resp)
     }

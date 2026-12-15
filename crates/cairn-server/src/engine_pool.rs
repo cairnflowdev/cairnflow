@@ -339,6 +339,10 @@ pub struct EnginePool {
     identity: crate::identity::Identity,
     /// The issuer of segment read URLs for SDK v6.
     value_urls: Arc<crate::value_urls::ValueUrls>,
+    /// Node-wide shared SDK HTTP/h2c client pool — built lazily on first
+    /// range spawn after all builder `.with_*` calls complete so every range
+    /// shares one connection pool instead of one per range.
+    clients: Arc<std::sync::OnceLock<Arc<crate::invoker::Clients>>>,
 }
 
 impl std::fmt::Debug for EnginePool {
@@ -375,6 +379,7 @@ impl EnginePool {
             egress: Default::default(),
             identity: Default::default(),
             value_urls: Default::default(),
+            clients: Arc::new(std::sync::OnceLock::new()),
         })
     }
 
@@ -397,6 +402,7 @@ impl EnginePool {
             egress: Default::default(),
             identity: Default::default(),
             value_urls: Default::default(),
+            clients: Arc::new(std::sync::OnceLock::new()),
         }
     }
 
@@ -467,6 +473,7 @@ impl EnginePool {
     /// Sets the node's egress policy.
     pub fn with_egress(mut self, policy: Arc<crate::egress::EgressPolicy>) -> Self {
         self.egress = policy;
+        self.clients = Arc::new(std::sync::OnceLock::new());
         self
     }
 
@@ -477,6 +484,7 @@ impl EnginePool {
     /// Sets the node's request-identity signer.
     pub fn with_identity(mut self, identity: crate::identity::Identity) -> Self {
         self.identity = identity;
+        self.clients = Arc::new(std::sync::OnceLock::new());
         self
     }
 
@@ -487,11 +495,23 @@ impl EnginePool {
     /// Sets the node's issuer of segment read URLs.
     pub fn with_value_urls(mut self, urls: Arc<crate::value_urls::ValueUrls>) -> Self {
         self.value_urls = urls;
+        self.clients = Arc::new(std::sync::OnceLock::new());
         self
     }
 
     pub fn value_urls(&self) -> &Arc<crate::value_urls::ValueUrls> {
         &self.value_urls
+    }
+
+    /// Returns the node-wide shared SDK HTTP/h2c client pool, building it on
+    /// first use from the final `egress`, `identity`, and `value_urls`.
+    pub fn clients(&self) -> Arc<crate::invoker::Clients> {
+        Arc::clone(self.clients.get_or_init(|| {
+            Arc::new(
+                crate::invoker::Clients::new(Arc::clone(&self.egress), self.identity.clone())
+                    .with_value_urls(Arc::clone(&self.value_urls)),
+            )
+        }))
     }
 
     pub fn threads(&self) -> usize {

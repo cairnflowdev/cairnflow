@@ -226,8 +226,10 @@ Objects of this layer on the bucket (main store):
   has moved to someone else. Every command answer at the leader (`Shared::finish` →
   `Lease::sync_reply`) goes through a conditional GET (`If-None-Match` on the etag of the last
   renewal) of the incarnation's session record, issued **after** the read, **one GET per batch for
-  the whole node** (`session/fence.rs`: a channel + a background loop; whoever arrives while a GET is
-  in flight waits for the next batch). Still our `live` ⇒ answer; ended, gone, a GET failing past
+  the whole node** (`session/fence.rs`: a channel + a background loop with up to 2 GETs in flight;
+  an idle loop fires immediately, while arrivals during an in-flight GET coalesce briefly for 4 ms
+  before launching the second GET, keeping GET counts bounded while cutting miss-the-bus tail
+  latency). Still our `live` ⇒ answer; ended, gone, a GET failing past
   its limit or older than TTL/3 ⇒ `LeaseLost` (the client gets `NotLeader`). A transient GET failure
   is **retried** within the TTL/3 limit (`retry::ops::SESSION_READ_FENCE`): every attempt is still
   issued after the read, so it is evidence just like the first; without retries one 5xx refused the
