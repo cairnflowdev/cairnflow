@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: BUSL-1.1
 //! A soft throttle before the L0 wall.
 //!
-//! "Slow" compaction is built with a `FaultyStore` gate on every PUT under
-//! `compactions/`: the coordinator cannot submit any compaction job, so L0 only
+//! "Slow" compaction is built by acquiring all permits of the node's shared compaction
+//! semaphore: subcompactions block until released, while L0 flushes continue normally so L0
 //! grows. L0 is built deterministically with `EngineHandle::flush_memtable` (each
 //! flush of a non-empty memtable is one L0 view) — independent of SlateDB's memtable
 //! size (64 MiB) or of any cadence.
@@ -32,16 +32,13 @@ mod common;
 use {
     anyhow::{anyhow, ensure, Context, Result},
     cairn_server::node::{NodeConfig, RunningNode},
-    cairn_store::{
-        partition_key_for_target,
-        testkit::{Action, FaultyStore, Gate, OpSet, PathMatch, Rule},
-        ObjectStores, PartitionId, StoreLocation, TenantId,
-    },
+    cairn_store::{partition_key_for_target, ObjectStores, PartitionId, StoreLocation, TenantId},
     common::fake_sdk::{FakeSdk, Step},
     std::{
         sync::Arc,
         time::{Duration, Instant},
     },
+    tokio::sync::{OwnedSemaphorePermit, Semaphore},
 };
 
 /// The boundary between the two ranges of a two-range node: `[0, MID)` and `[MID, MAX]`.
@@ -70,29 +67,40 @@ fn key1(prefix: &str) -> String {
     keys_in(MID, u64::MAX, prefix, 1).remove(0)
 }
 
-/// A lone node, `partitions` ranges, on a `FaultyStore`. `tweak` adjusts the config
-/// before building.
+const COMPACTION_PERMITS: u32 = 4;
+
+/// A lone node, `partitions` ranges, with a controllable compaction semaphore. `tweak`
+/// adjusts the config before building.
 async fn faulty_node(
     partitions: u16,
     tweak: impl FnOnce(&mut NodeConfig),
-) -> Result<(RunningNode, Arc<FaultyStore>)> {
-    let store = FaultyStore::wrap(Arc::new(slatedb::object_store::memory::InMemory::new()));
+) -> Result<(RunningNode, Arc<Semaphore>)> {
+    let store = Arc::new(slatedb::object_store::memory::InMemory::new());
+    let sem = Arc::new(Semaphore::new(COMPACTION_PERMITS as usize));
     let mut cfg = common::solo_config(partitions);
-    cfg.stores = ObjectStores::single(StoreLocation::from_store(store.clone(), "", "memory://"));
+    cfg.stores = ObjectStores::single(StoreLocation::from_store(store, "", "memory://"))
+        .with_compaction_semaphore(Arc::clone(&sem));
     tweak(&mut cfg);
-    Ok((common::start_led(cfg).await?, store))
+    Ok((common::start_led(cfg).await?, sem))
 }
 
-/// Blocks every PUT under `compactions/`: compaction stops running. The gate can be
-/// reopened (at the end of the test, so the Db closes cleanly).
-fn stall_compaction(store: &FaultyStore) -> Gate {
-    let gate = Gate::closed();
-    store.add_rule(Rule::new(
-        OpSet::WRITES,
-        PathMatch::Contains("compactions/".into()),
-        Action::Gate(gate.clone()),
-    ));
-    gate
+struct CompactionGate(OwnedSemaphorePermit);
+
+impl CompactionGate {
+    fn open(self) {
+        drop(self.0);
+    }
+}
+
+/// Acquires every permit of the node's compaction semaphore: compaction stops running until
+/// [`CompactionGate::open`] drops the permits.
+async fn stall_compaction(sem: &Arc<Semaphore>) -> CompactionGate {
+    CompactionGate(
+        Arc::clone(sem)
+            .acquire_many_owned(COMPACTION_PERMITS)
+            .await
+            .expect("compaction semaphore stays open"),
+    )
 }
 
 /// Reads one metric line with a `range` label from `/metrics`.
@@ -196,7 +204,7 @@ async fn l0_metric_follows_memtable_flushes() -> Result<()> {
         .spawn()
         .await?;
     common::register(&node.url(), &sdk.url).await?;
-    let gate = stall_compaction(&store);
+    let gate = stall_compaction(&store).await;
     let engine = node.partitions.get(PartitionId(0)).expect("range 0");
 
     let base = l0_views(&node, 0).await?;
@@ -312,7 +320,7 @@ async fn l0_throttle_sheds_new_work_but_not_in_flight() -> Result<()> {
     }
 
     // (2) L0 up to cap − 1.
-    let gate = stall_compaction(&store);
+    let gate = stall_compaction(&store).await;
     let target = (cairn_server::l0::l0_cap() - 1) as u64;
     let views = build_l0(&node, target).await?;
     ensure!(views >= target, "L0 = {views}");
@@ -490,7 +498,7 @@ async fn background_throttle_does_not_latch_sticky_dispatch() -> Result<()> {
     ensure!(put.status().is_success(), "PUT schedule: {}", put.status());
 
     // Stall compaction and build L0 to cap − 1 (reject_ratio = 0.9).
-    let gate = stall_compaction(&store);
+    let gate = stall_compaction(&store).await;
     let target = (cairn_server::l0::l0_cap() - 1) as u64;
     let soft = cairn_server::l0::DEFAULT_L0_SOFT as u64;
     build_l0(&node, target).await?;

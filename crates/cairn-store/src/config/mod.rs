@@ -235,6 +235,17 @@ impl ObjectStores {
         self.disk_cache.as_ref()
     }
 
+    /// Overrides the node-wide semaphore capping concurrent subcompactions across ranges.
+    pub fn with_compaction_semaphore(mut self, semaphore: Arc<tokio::sync::Semaphore>) -> Self {
+        self.compaction_semaphore = semaphore;
+        self
+    }
+
+    /// The node-wide semaphore capping concurrent subcompactions across ranges.
+    pub fn compaction_semaphore(&self) -> Arc<tokio::sync::Semaphore> {
+        Arc::clone(&self.compaction_semaphore)
+    }
+
     /// The main store **for a range's Db, reader and compactor**: through the disk cache if on.
     /// `Admin`, GC and all of cairn's own I/O use [`StoreLocation::store`] directly — the cache
     /// would skip them anyway (untagged reads), but not wrapping them is clearer.

@@ -2250,3 +2250,100 @@ async fn g26_every_manifest_keeps_sequence_tracker_format_v1() -> Result<()> {
     ensure!(trackers > 0, "no manifest carries a tracker: {manifests:?}");
     Ok(())
 }
+
+/// **G34**: with `embedded_fast_path` enabled (RFC 0005), routine scheduler-proposed L0
+/// compactions run in memory on the embedded coordinator+executor with **zero** writes to
+/// `compactions/`, while external `Admin::submit_compaction` jobs (`submit_full_compaction`
+/// + `wake_compactor`) still flow through `compactions/` and report `Some(true)`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn g34_embedded_compaction_skips_compactions_ledger_on_l0() -> Result<()> {
+    let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let stores = bare_stores(Arc::clone(&inner));
+    let mut w = writer(&stores, 0).await?;
+
+    // Wait briefly for the compactor's startup epoch claim (`compactor_epoch` bump) to settle,
+    // then record the baseline `.compactions` version count before any L0 flush or compaction.
+    let list_compactions = || async {
+        inner
+            .list(None)
+            .map_ok(|m| m.location)
+            .try_filter(|p| futures::future::ready(p.as_ref().ends_with(".compactions")))
+            .try_collect::<Vec<Path>>()
+            .await
+    };
+    let baseline = list_compactions().await?;
+
+    // Flush 6 L0 SSTs so the size-tiered scheduler compacts L0 into a sorted run.
+    write_l0s(&mut w, 0, 6).await?;
+    let admin = AdminBuilder::new(stores.range_path(0), Arc::clone(&inner)).build();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(m) = admin.read_manifest(None).await? {
+            if !m.compacted().is_empty() {
+                break;
+            }
+        }
+        ensure!(
+            tokio::time::Instant::now() < deadline,
+            "routine L0 compaction did not produce a sorted run"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Flush a second batch of 6 L0 SSTs and wait for another routine compaction.
+    let prev_sr = admin
+        .read_manifest(None)
+        .await?
+        .context("manifest")?
+        .compacted()
+        .iter()
+        .map(|r| r.id)
+        .max();
+    write_l0s(&mut w, 50, 6).await?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(m) = admin.read_manifest(None).await? {
+            let max_sr = m.compacted().iter().map(|r| r.id).max();
+            if max_sr > prev_sr {
+                break;
+            }
+        }
+        ensure!(
+            tokio::time::Instant::now() < deadline,
+            "second routine L0 compaction did not advance sorted runs"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Routine compactions wrote zero new `.compactions` objects after startup.
+    let compactions_after = list_compactions().await?;
+    ensure!(
+        compactions_after == baseline,
+        "embedded fast path wrote routine `.compactions` versions: before={baseline:?} after={compactions_after:?}"
+    );
+
+    // External full compaction still runs via `.compactions` and completes on wake.
+    write_l0s(&mut w, 100, 2).await?;
+    let mut watch = stores
+        .submit_full_compaction(0)
+        .await?
+        .requested()
+        .context("expected a requested full compaction")?;
+    w.wake_compactor();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        match stores.full_compaction_done(0, &mut watch).await? {
+            Some(true) => break,
+            Some(false) => anyhow::bail!("external full compaction failed"),
+            None => {
+                ensure!(
+                    tokio::time::Instant::now() < deadline,
+                    "external full compaction did not finish"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+    w.seal().await?;
+    Ok(())
+}

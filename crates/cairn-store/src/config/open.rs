@@ -108,6 +108,14 @@ impl ObjectStores {
             // no tombstone. A full compaction of a tenant purge must rewrite. Off is SlateDB's
             // default; cairn sets it so a change of default cannot turn it on.
             enable_trivial_move: false,
+            // RFC 0005 (WP-06): keep routine scheduler compactions in memory on the embedded
+            // coordinator+executor (0 `.compactions` PUT/GETs per compaction) while keeping
+            // external `Admin::submit_compaction` jobs (`tenant_purge`, `lineage`) on the
+            // `.compactions` ledger. Long-running local jobs spill to `.compactions` after
+            // half of `gc_min_age` so a crash does not race with another process's GC.
+            embedded_fast_path: true,
+            local_job_spill_after: (!self.polls.gc_min_age.is_zero())
+                .then_some(self.polls.gc_min_age / 2),
             ..Default::default()
         };
         if let Some(d) = self.compactor_checkpoint_lifetime {
@@ -152,28 +160,28 @@ impl ObjectStores {
                 } else {
                     crate::entropy::slatedb_clock()
                 };
-            let compactor_builder = self.background.as_ref().map(|rt| {
+            // Always construct a `CompactorBuilder` so every range Db shares the node-wide
+            // `compaction_semaphore` (and wraps the compactor store with the `io_delay`
+            // failpoint when compiled with `failpoints`).
+            let compactor_builder = {
                 // Newly compacted SSTs go into the disk cache right away (`cache_on_compaction`).
                 let store = self.db_store();
-                // Chaos `--l0-pressure`: the compactor is slowed by the
-                // `compactor::io_delay` failpoint, toggled at run time. Only the path with a
-                // background runtime (every real node) — a compactor built inside `Settings`
-                // cannot be wrapped.
                 #[cfg(feature = "failpoints")]
                 let store: Arc<dyn ObjectStore> = crate::failpoint::DelayStore::wrap(
                     store,
                     "compactor::io_delay",
                     crate::failpoint::DelayOps::ReadsAndWrites,
                 );
-                slatedb::CompactorBuilder::new(path.clone(), store)
+                let mut cb = slatedb::CompactorBuilder::new(path.clone(), store)
                     .with_options(compactor.clone())
-                    .with_runtime(rt.clone())
-                    .with_concurrency_semaphore(Arc::clone(&self.compaction_semaphore))
-            });
+                    .with_concurrency_semaphore(Arc::clone(&self.compaction_semaphore));
+                if let Some(rt) = &self.background {
+                    cb = cb.with_runtime(rt.clone());
+                }
+                cb
+            };
             let mut settings = settings.clone();
-            if compactor_builder.is_some() {
-                settings.compactor_options = None;
-            }
+            settings.compactor_options = None;
             let stats = crate::dbstats::DbStats::new();
             let mut builder = Db::builder(path.clone(), self.db_store())
                 .with_settings(settings)
@@ -197,9 +205,7 @@ impl ObjectStores {
             if let Some(window) = boundary_trust_window(&self.polls) {
                 builder = builder.with_boundary_trust_window(window);
             }
-            if let Some(compactor_builder) = compactor_builder {
-                builder = builder.with_compactor_builder(compactor_builder);
-            }
+            builder = builder.with_compactor_builder(compactor_builder);
             if let Some(rt) = &self.background {
                 builder = builder
                     .with_gc_runtime(rt.clone())
