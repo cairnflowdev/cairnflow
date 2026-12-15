@@ -42,6 +42,8 @@ const VERSION: u16 = 1;
 const KIND_DATA: u8 = 1;
 const KIND_SEAL: u8 = 2;
 const PROLOGUE: usize = 4 + 2 + 1 + 4;
+const HEADER_FIXED_BYTES: usize = 8 + 4 + 4; // acked_upto + n + header_crc
+const ENTRY_BYTES: usize = 4 + 8 + 8 + 8 + 8 + 4 + 4 + 4;
 
 /// A range's part of one object = one of the range's "WAL files" in the sense of SlateDB
 /// RFC 0030.
@@ -74,45 +76,67 @@ pub(crate) enum Decoded {
 }
 
 pub(crate) fn encode_data(acked_upto: i64, frames: &[Frame]) -> Bytes {
-    let bodies: Vec<Bytes> = frames.iter().map(|f| encode_rows(&f.rows)).collect();
-    let mut header = BytesMut::new();
-    header.put_i64_le(acked_upto);
-    header.put_u32_le(frames.len() as u32);
+    let header_len = HEADER_FIXED_BYTES + frames.len() * ENTRY_BYTES;
+    let body_len: usize = frames.iter().map(|f| frame_body_len(&f.rows)).sum();
+    let total_len = PROLOGUE + header_len + body_len;
+
+    let mut out = BytesMut::with_capacity(total_len);
+    put_prologue(&mut out, KIND_DATA, header_len);
+    // Reserve header bytes; filled in place as each frame body is written and hashed.
+    out.resize(PROLOGUE + header_len, 0);
+
+    let mut hdr_pos = PROLOGUE;
+    out[hdr_pos..hdr_pos + 8].copy_from_slice(&acked_upto.to_le_bytes());
+    hdr_pos += 8;
+    out[hdr_pos..hdr_pos + 4].copy_from_slice(&(frames.len() as u32).to_le_bytes());
+    hdr_pos += 4;
+
     let mut offset = 0u32;
-    for (f, body) in frames.iter().zip(&bodies) {
-        let first_seq = f.rows.iter().map(|r| r.seq).min().unwrap_or(0);
-        let last_seq = f.rows.iter().map(|r| r.seq).max().unwrap_or(0);
-        header.put_u32_le(f.range);
-        header.put_u64_le(f.epoch);
-        header.put_u64_le(f.wal_file_id);
-        header.put_u64_le(first_seq);
-        header.put_u64_le(last_seq);
-        header.put_u32_le(offset);
-        header.put_u32_le(body.len() as u32);
-        header.put_u32_le(crc32fast::hash(body));
-        offset += body.len() as u32;
+    for f in frames {
+        let body_start = out.len();
+        encode_rows_into(&mut out, &f.rows);
+        let body_end = out.len();
+        let len = (body_end - body_start) as u32;
+        let crc = crc32fast::hash(&out[body_start..body_end]);
+        let (first_seq, last_seq) = if let Some(first) = f.rows.first() {
+            let mut min_s = first.seq;
+            let mut max_s = first.seq;
+            for r in &f.rows[1..] {
+                min_s = min_s.min(r.seq);
+                max_s = max_s.max(r.seq);
+            }
+            (min_s, max_s)
+        } else {
+            (0, 0)
+        };
+        out[hdr_pos..hdr_pos + 4].copy_from_slice(&f.range.to_le_bytes());
+        out[hdr_pos + 4..hdr_pos + 12].copy_from_slice(&f.epoch.to_le_bytes());
+        out[hdr_pos + 12..hdr_pos + 20].copy_from_slice(&f.wal_file_id.to_le_bytes());
+        out[hdr_pos + 20..hdr_pos + 28].copy_from_slice(&first_seq.to_le_bytes());
+        out[hdr_pos + 28..hdr_pos + 36].copy_from_slice(&last_seq.to_le_bytes());
+        out[hdr_pos + 36..hdr_pos + 40].copy_from_slice(&offset.to_le_bytes());
+        out[hdr_pos + 40..hdr_pos + 44].copy_from_slice(&len.to_le_bytes());
+        out[hdr_pos + 44..hdr_pos + 48].copy_from_slice(&crc.to_le_bytes());
+        hdr_pos += ENTRY_BYTES;
+        offset += len;
     }
-    let header_crc = crc32fast::hash(&header);
-    header.put_u32_le(header_crc);
-    let mut out = BytesMut::with_capacity(PROLOGUE + header.len() + offset as usize);
-    put_prologue(&mut out, KIND_DATA, header.len());
-    out.put_slice(&header);
-    for body in bodies {
-        out.put_slice(&body);
-    }
+    let header_crc = crc32fast::hash(&out[PROLOGUE..hdr_pos]);
+    out[hdr_pos..hdr_pos + 4].copy_from_slice(&header_crc.to_le_bytes());
+    debug_assert_eq!(hdr_pos + 4, PROLOGUE + header_len);
+    debug_assert_eq!(out.len(), total_len);
     out.freeze()
 }
 
 pub(crate) fn encode_seal(sealer: &str, floor: u64) -> Bytes {
-    let mut header = BytesMut::new();
-    header.put_u64_le(floor);
-    header.put_u16_le(sealer.len() as u16);
-    header.put_slice(sealer.as_bytes());
-    let crc = crc32fast::hash(&header);
-    header.put_u32_le(crc);
-    let mut out = BytesMut::with_capacity(PROLOGUE + header.len());
-    put_prologue(&mut out, KIND_SEAL, header.len());
-    out.put_slice(&header);
+    let header_len = 8 + 2 + sealer.len() + 4;
+    let mut out = BytesMut::with_capacity(PROLOGUE + header_len);
+    put_prologue(&mut out, KIND_SEAL, header_len);
+    out.put_u64_le(floor);
+    out.put_u16_le(sealer.len() as u16);
+    out.put_slice(sealer.as_bytes());
+    let crc = crc32fast::hash(&out[PROLOGUE..]);
+    out.put_u32_le(crc);
+    debug_assert_eq!(out.len(), PROLOGUE + header_len);
     out.freeze()
 }
 
@@ -198,13 +222,25 @@ fn put_prologue(out: &mut BytesMut, kind: u8, header_len: usize) {
     out.put_u32_le(header_len as u32);
 }
 
-fn encode_rows(rows: &[RowEntry]) -> Bytes {
-    let mut out = BytesMut::new();
+fn frame_body_len(rows: &[RowEntry]) -> usize {
+    let mut len = 4;
+    for r in rows {
+        let v_len = match &r.value {
+            ValueDeletable::Value(v) | ValueDeletable::Merge(v) => v.len(),
+            ValueDeletable::Tombstone => 0,
+        };
+        // seq(8) + create_ts(1+8) + expire_ts(1+8) + key_len(4) + key + val_tag(1) + val_len(4) + val
+        len += 35 + r.key.len() + v_len;
+    }
+    len
+}
+
+fn encode_rows_into(out: &mut BytesMut, rows: &[RowEntry]) {
     out.put_u32_le(rows.len() as u32);
     for r in rows {
         out.put_u64_le(r.seq);
-        put_opt_i64(&mut out, r.create_ts);
-        put_opt_i64(&mut out, r.expire_ts);
+        put_opt_i64(out, r.create_ts);
+        put_opt_i64(out, r.expire_ts);
         out.put_u32_le(r.key.len() as u32);
         out.put_slice(&r.key);
         match &r.value {
@@ -224,7 +260,6 @@ fn encode_rows(rows: &[RowEntry]) -> Bytes {
             }
         }
     }
-    out.freeze()
 }
 
 fn put_opt_i64(out: &mut BytesMut, v: Option<i64>) {

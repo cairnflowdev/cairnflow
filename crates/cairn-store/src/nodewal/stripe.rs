@@ -47,7 +47,7 @@ use {
     std::{
         collections::{BTreeMap, VecDeque},
         sync::{
-            atomic::{AtomicBool, Ordering},
+            atomic::{AtomicBool, AtomicU64, Ordering},
             Arc, Mutex,
         },
     },
@@ -101,6 +101,27 @@ struct Pending {
 
 type Waiter = (u64, oneshot::Sender<Result<(), WalError>>);
 
+/// Lock-free snapshot of the head of `RangeState::unflushed` for `should_flush_memtable`.
+///
+/// Only ever short-circuits to `false` when nothing needs to be popped from `unflushed`
+/// and the oldest durable frame is strictly younger than `frame_age_flush`. Any pop, age
+/// expiry, or concurrent update falls back to `Stripe::state`.
+pub(crate) struct FlushHint {
+    /// `wal_file_id` of `unflushed.front()`, or `u64::MAX` when `unflushed` is empty.
+    oldest_id: AtomicU64,
+    /// Milliseconds since `Stripe::started_at` when `unflushed.front()` became durable.
+    oldest_at_ms: AtomicU64,
+}
+
+impl FlushHint {
+    fn empty() -> Self {
+        Self {
+            oldest_id: AtomicU64::new(u64::MAX),
+            oldest_at_ms: AtomicU64::new(0),
+        }
+    }
+}
+
 struct RangeState {
     /// Registration generation: each time a Db opens the range on the stream is a new
     /// generation; the handle of an old Db (a different generation) counts as closed.
@@ -116,6 +137,7 @@ struct RangeState {
     /// Durable frames that may not be in L0 yet, with the time each became durable — for
     /// forced flush by frame age.
     unflushed: VecDeque<(u64, Instant)>,
+    flush_hint: Arc<FlushHint>,
     closed: bool,
 }
 
@@ -185,6 +207,8 @@ pub(crate) struct Stripe {
     /// The stream has rotated: it dies **without** fail-stop, and its log can be sealed and
     /// replayed by this very incarnation (`NodeWal::take_over`).
     retired: AtomicBool,
+    /// Reference instant for relative millisecond timestamps in [`FlushHint`].
+    started_at: Instant,
     state: Mutex<State>,
     wake: Notify,
     failstop: FailStop,
@@ -239,6 +263,7 @@ impl Stripe {
             atomic_put,
             rotate,
             retired: AtomicBool::new(false),
+            started_at: Instant::now(),
             state: Mutex::new(State {
                 next_seq: 0,
                 acked_tip: -1,
@@ -281,13 +306,26 @@ impl Stripe {
     /// Db: if a frame of the old Db was cut (and possibly acked) between the check in
     /// `take_over` and here, we would not replay it — refuse (C1); the next acquisition
     /// fail-stops.
+    fn sync_flush_hint(&self, rs: &RangeState) {
+        match rs.unflushed.front() {
+            Some((id, at)) => {
+                let ms = at.saturating_duration_since(self.started_at).as_millis() as u64;
+                rs.flush_hint.oldest_at_ms.store(ms, Ordering::Release);
+                rs.flush_hint.oldest_id.store(*id, Ordering::Release);
+            }
+            None => {
+                rs.flush_hint.oldest_id.store(u64::MAX, Ordering::Release);
+            }
+        }
+    }
+
     pub fn register(
         &self,
         range: u32,
         first_wal_id: u64,
         epoch: u64,
         skipped_own: bool,
-    ) -> Result<(u64, u64), WalError> {
+    ) -> Result<(u64, u64, Arc<FlushHint>), WalError> {
         let mut st = self.lock();
         if let Some(e) = &st.dead {
             return Err(e.clone());
@@ -311,6 +349,7 @@ impl Stripe {
         }
         let gen = st.next_gen;
         st.next_gen += 1;
+        let flush_hint = Arc::new(FlushHint::empty());
         st.ranges.insert(
             range,
             RangeState {
@@ -329,6 +368,7 @@ impl Stripe {
                 durable: 0,
                 waiters: Vec::new(),
                 unflushed: VecDeque::new(),
+                flush_hint: Arc::clone(&flush_hint),
                 closed: false,
             },
         );
@@ -343,7 +383,7 @@ impl Stripe {
                 let _ = tx.send(Err(WalError::Closed));
             }
         }
-        Ok((first_wal_id, gen))
+        Ok((first_wal_id, gen, flush_hint))
     }
 
     /// Ranges with durable frames older than `age` that are not yet in L0, with the age and
@@ -368,12 +408,17 @@ impl Stripe {
     pub fn forget_flushed(&self, range: u32, replay_after_wal_id: u64) {
         let mut st = self.lock();
         if let Some(rs) = st.ranges.get_mut(&range) {
+            let mut popped = false;
             while rs
                 .unflushed
                 .front()
                 .is_some_and(|(id, _)| *id <= replay_after_wal_id)
             {
                 rs.unflushed.pop_front();
+                popped = true;
+            }
+            if popped {
+                self.sync_flush_hint(rs);
             }
         }
     }
@@ -477,15 +522,18 @@ impl Stripe {
                         .map(|r| st.windows.get(r).copied().unwrap_or(self.cfg.window))
                         .min()
                         .unwrap_or(self.cfg.window);
-                    // Linger: the first row waits an extra L — `0` gives exactly the old
-                    // deadline. Clamped to `MAX_LINGER`: `t + L` does not overflow
-                    // `Instant` (a huge L once panicked the stream's task).
+                    // Adaptive linger: when the stream is idle (0 PUTs in flight), wait only
+                    // `linger` so sparse commits pay minimal latency; when a PUT is already in
+                    // flight (W > 1), wait a full `window` (unless `flush_requested` or
+                    // `object_cap` cuts early) to coalesce bursts instead of cutting tiny
+                    // follow-up objects. Clamped to `MAX_LINGER` so `t + L` never overflows.
                     let linger = self.cfg.linger.min(super::MAX_LINGER);
+                    let wait = if inflight.is_empty() { linger } else { window };
                     st.oldest_pending.map(|t| {
                         if st.flush_requested || st.pending_bytes >= self.cfg.object_cap {
                             Instant::now()
                         } else {
-                            let first = t + linger;
+                            let first = t + wait;
                             st.last_due.map_or(first, |d| first.max(d + window))
                         }
                     })
@@ -577,7 +625,9 @@ impl Stripe {
         }
         let seq = st.next_seq;
         st.next_seq += 1;
-        let bytes = format::encode_data(st.acked_tip, &frames);
+        let acked_tip = st.acked_tip;
+        drop(st);
+        let bytes = format::encode_data(acked_tip, &frames);
         Some(Cut {
             seq,
             bytes,
@@ -852,7 +902,11 @@ impl Stripe {
                     rs.status.last_flushed_seq =
                         Some(rs.status.last_flushed_seq.unwrap_or(0).max(*s));
                 }
+                let was_empty = rs.unflushed.is_empty();
                 rs.unflushed.push_back((*id, now));
+                if was_empty {
+                    self.sync_flush_hint(rs);
+                }
                 events.push((rs.listeners.clone(), rs.status.clone()));
                 let durable = rs.durable;
                 let (done, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut rs.waiters)
@@ -1124,18 +1178,43 @@ impl Stripe {
         Ok(())
     }
 
-    fn should_flush_memtable(&self, key: Key, replay_after_wal_id: u64) -> bool {
+    fn should_flush_memtable(&self, key: Key, hint: &FlushHint, replay_after_wal_id: u64) -> bool {
+        // Lock-free fast path: skip the stripe mutex when nothing needs to be popped from
+        // `unflushed` and the oldest frame is strictly younger than `frame_age_flush`.
+        let id1 = hint.oldest_id.load(Ordering::Acquire);
+        if id1 == u64::MAX {
+            return false;
+        }
+        if id1 > replay_after_wal_id {
+            let at_ms = hint.oldest_at_ms.load(Ordering::Acquire);
+            let id2 = hint.oldest_id.load(Ordering::Acquire);
+            if id1 == id2 {
+                let frame_age_ms = self.cfg.frame_age_flush.as_millis() as u64;
+                if frame_age_ms > 1 {
+                    let now_ms = self.started_at.elapsed().as_millis() as u64;
+                    if now_ms.saturating_sub(at_ms).saturating_add(1) < frame_age_ms {
+                        return false;
+                    }
+                }
+            }
+        }
+
         let mut st = self.lock();
         let held = st.age_freeze_holds.contains_key(&key.0);
         let Some(rs) = st.ranges.get_mut(&key.0).filter(|rs| rs.gen == key.1) else {
             return false;
         };
+        let mut popped = false;
         while rs
             .unflushed
             .front()
             .is_some_and(|(id, _)| *id <= replay_after_wal_id)
         {
             rs.unflushed.pop_front();
+            popped = true;
+        }
+        if popped {
+            self.sync_flush_hint(rs);
         }
         !held
             && rs
@@ -1196,6 +1275,7 @@ pub(crate) struct RangeWal {
     pub stripe: Arc<Stripe>,
     /// (range, registration generation).
     pub key: Key,
+    pub flush_hint: Arc<FlushHint>,
 }
 
 #[async_trait]
@@ -1210,7 +1290,7 @@ impl WalWriter for RangeWal {
 
     fn should_flush_memtable(&self, replay_after_wal_id: u64) -> bool {
         self.stripe
-            .should_flush_memtable(self.key, replay_after_wal_id)
+            .should_flush_memtable(self.key, &self.flush_hint, replay_after_wal_id)
     }
 
     fn observer(&self) -> Box<dyn WalObserver> {

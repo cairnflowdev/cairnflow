@@ -22,12 +22,16 @@ clusters.
   `crates/cairn-store/tests/shared_wal.rs::ack_in_order_with_two_puts_in_flight`,
   `crates/cairn-model/tests/m3.rs::nw1_ack_before_put_or_out_of_order_loses_an_ack`.
   **When to cut is not an invariant.** The cut rule (`Stripe::run`: deadline `max(head of queue +
-  L, previous deadline + window)`, at once on `flush()` or the size limit) only chooses *when* an
-  object is built; content, seq, ack after the PUT and in order do not depend on it, and M3 treats
-  `Action::Cut` as a free action. Linger L defaults to 1 ms since 2026-10-21
-  (`NodeWalConfig::linger`, `--wal-linger-us`). Tests:
+  wait, previous deadline + window)`, at once on `flush()` or the size limit, where `wait` is
+  `linger` when 0 PUTs are in flight and `window` when a PUT is already in flight for `W > 1`)
+  only chooses *when* an object is built; content, seq, ack after the PUT and in order do not
+  depend on it, and M3 treats `Action::Cut` as a free action. Linger L defaults to 1 ms since
+  2026-10-21 (`NodeWalConfig::linger`, `--wal-linger-us`). `Stripe::cut` releases the stripe
+  mutex before single-allocation object encoding (`format::encode_data`), and
+  `RangeWal::should_flush_memtable` uses an atomic `FlushHint` fast path before locking. Tests:
   `shared_wal.rs::default_linger_is_1ms_and_halves_puts_of_a_sparse_burst`,
   `linger_coalesces_commits_arriving_close_after_idle`,
+  `adaptive_linger_batches_for_window_while_put_is_inflight`,
   `criterion6_saturated_node_puts_per_window_per_stripe` (L never cuts more densely than the
   window).
   **M3's assumption `ack_needs_live_grant`** (`crates/cairn-model/src/m3.rs`): the `commit` of a

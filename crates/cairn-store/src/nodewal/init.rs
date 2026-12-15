@@ -55,7 +55,7 @@ impl WriterInit for SharedWriterInit {
         .into_iter()
         .max()
         .unwrap_or(1);
-        let (first, gen) =
+        let (first, gen, flush_hint) =
             self.stripe
                 .register(self.range, first, manifest.epoch(), self.skipped_own)?;
         let _ = self.first.set(first);
@@ -64,6 +64,7 @@ impl WriterInit for SharedWriterInit {
             wal_writer: Box::new(RangeWal {
                 stripe: Arc::clone(&self.stripe),
                 key: (self.range, gen),
+                flush_hint,
             }),
         })
     }
