@@ -26,17 +26,25 @@ use {
     },
     datafusion::{
         arrow::{array::RecordBatch, datatypes::SchemaRef},
+        catalog::{
+            CatalogProvider, CatalogProviderList, MemoryCatalogProvider, MemoryCatalogProviderList,
+            MemorySchemaProvider,
+        },
         execution::{
             disk_manager::{DiskManagerBuilder, DiskManagerMode},
             memory_pool::{GreedyMemoryPool, MemoryConsumer},
             object_store::ObjectStoreUrl,
             runtime_env::RuntimeEnvBuilder,
-            SessionStateBuilder,
+            FunctionRegistry, SessionState, SessionStateBuilder,
         },
         prelude::{SQLOptions, SessionConfig, SessionContext},
+        sql::parser::Statement as DFStatement,
     },
     futures::StreamExt,
-    std::{sync::Arc, time::Duration},
+    std::{
+        sync::{Arc, LazyLock},
+        time::Duration,
+    },
 };
 
 /// Cap on the text length of one query: checked **before** any parsing, even
@@ -184,8 +192,13 @@ pub fn check_sql_text(sql: &str) -> Result<(), QueryError> {
 /// Layer (2) of [`check_sql`]: on the AST, after CTE inlining. Parses and walks
 /// recursively — runs on a large-stack thread (the query runtime or the child
 /// process), not on the ingress thread.
+/// Layer (2) of [`check_sql`]: parse once and validate the AST cost caps.
 fn check_sql_ast(sql: &str) -> Result<(), QueryError> {
-    let cost = crate::sql_check::query_cost(sql)?;
+    check_and_parse_ast(sql).map(|_| ())
+}
+
+fn check_and_parse_ast(sql: &str) -> Result<DFStatement, QueryError> {
+    let (stmt, cost) = crate::sql_check::parse_and_check(sql)?;
     let after = "counting each use of a WITH query in full";
     if cost.relations > MAX_SQL_RELATIONS as u64 {
         return Err(QueryError::Sql(format!(
@@ -213,7 +226,7 @@ fn check_sql_ast(sql: &str) -> Result<(), QueryError> {
             crate::sql_check::MAX_SQL_CELLS
         )));
     }
-    Ok(())
+    Ok(stmt)
 }
 
 /// Filter **before parsing**: count joined relations and blocks on the token
@@ -327,32 +340,18 @@ pub fn tables() -> Vec<&'static str> {
     t
 }
 
-/// Build a locked-down session with the tables of `ctx`.
-pub fn session(ctx: &QueryCtx, limits: &Limits) -> Result<SessionContext, QueryError> {
-    let mut config = SessionConfig::new()
-        .with_target_partitions(2)
-        .with_batch_size(256)
-        .with_information_schema(true);
-    {
-        let o = config.options_mut();
-        o.execution.enable_recursive_ctes = false;
-        o.execution.sort_pushdown_buffer_capacity = 8 << 20;
-    }
-    let runtime = RuntimeEnvBuilder::new()
-        .with_memory_pool(Arc::new(GreedyMemoryPool::new(limits.memory_bytes)))
-        .with_disk_manager_builder(
-            DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
-        )
-        .build_arc()
-        .map_err(QueryError::from)?;
-    let state = SessionStateBuilder::new()
-        .with_config(config)
-        .with_runtime_env(runtime)
+/// Pre-built locked-down DataFusion [`SessionState`] template: registers all
+/// built-in scalar/aggregate/window functions once per process, removes the
+/// unbounded-allocation UDFs and clears table factories/functions. Each query
+/// forks from this template with a **fresh** per-query `RuntimeEnv` (isolated
+/// `GreedyMemoryPool`) and a **fresh** per-query `CatalogProviderList`.
+static BASE_STATE: LazyLock<SessionState> = LazyLock::new(|| {
+    let mut state = SessionStateBuilder::new()
+        .with_config(base_config())
         .with_default_features()
         .with_table_factories(empty())
         .with_table_functions(empty())
         .build();
-    let sc = SessionContext::new_with_state(state);
     // Functions that allocate by argument, outside the pool. The array-generating
     // functions (`range`, `generate_series`, `array_repeat`, `array_resize` and
     // the `list_*` aliases) are not registered today (feature
@@ -367,9 +366,52 @@ pub fn session(ctx: &QueryCtx, limits: &Limits) -> Result<SessionContext, QueryE
         "array_repeat",
         "array_resize",
     ] {
-        sc.deregister_udf(f);
+        let _ = state.deregister_udf(f);
     }
-    let _ = sc.deregister_object_store(ObjectStoreUrl::local_filesystem().as_ref());
+    state
+});
+
+fn base_config() -> SessionConfig {
+    let mut config = SessionConfig::new()
+        .with_target_partitions(2)
+        .with_batch_size(256)
+        .with_information_schema(true);
+    {
+        let o = config.options_mut();
+        o.execution.enable_recursive_ctes = false;
+        o.execution.sort_pushdown_buffer_capacity = 8 << 20;
+    }
+    config
+}
+
+fn fresh_catalog_list(config: &SessionConfig) -> Arc<dyn CatalogProviderList> {
+    let cat_list = Arc::new(MemoryCatalogProviderList::new());
+    let cat = Arc::new(MemoryCatalogProvider::new());
+    let _ = cat.register_schema(
+        &config.options().catalog.default_schema,
+        Arc::new(MemorySchemaProvider::new()),
+    );
+    cat_list.register_catalog(config.options().catalog.default_catalog.clone(), cat);
+    cat_list
+}
+
+/// Build a locked-down session with the tables of `ctx`.
+pub fn session(ctx: &QueryCtx, limits: &Limits) -> Result<SessionContext, QueryError> {
+    let config = base_config();
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::new(GreedyMemoryPool::new(limits.memory_bytes)))
+        .with_disk_manager_builder(
+            DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
+        )
+        .build_arc()
+        .map_err(QueryError::from)?;
+    let _ = runtime.deregister_object_store(ObjectStoreUrl::local_filesystem().as_ref());
+    let state = SessionStateBuilder::new_from_existing(BASE_STATE.clone())
+        .with_config(config.clone())
+        .with_runtime_env(runtime)
+        .with_catalog_list(fresh_catalog_list(&config))
+        .build();
+    let sc = SessionContext::new_with_state(state);
     sc.register_table(
         "sys_invocation",
         Arc::new(InvocationTable::new(ctx.clone())),
@@ -496,15 +538,21 @@ pub async fn run_with_params(
     params: &[Param],
     limits: Limits,
 ) -> Result<QueryOutput, QueryError> {
-    check_sql(sql)?;
+    check_sql_text(sql)?;
+    let stmt = check_and_parse_ast(sql)?;
     ctx.read_budget = limits.read_budget;
     let sc = session(&ctx, &limits)?;
     // One deadline for both planning and running, as before parameters existed.
     let until = tokio::time::Instant::now() + limits.deadline;
     let late = || QueryError::Budget(format!("query ran over {:?}", limits.deadline));
-    let df = tokio::time::timeout_at(until, sc.sql_with_options(sql, sql_options()))
+    let plan = tokio::time::timeout_at(until, sc.state().statement_to_plan(stmt))
         .await
         .map_err(|_| late())?
+        .map_err(QueryError::from)?;
+    sql_options().verify_plan(&plan).map_err(QueryError::from)?;
+    let df = sc
+        .execute_logical_plan(plan)
+        .await
         .map_err(QueryError::from)?;
     let df = bind(df, params)?;
     let schema: SchemaRef = Arc::new(df.schema().as_arrow().clone());

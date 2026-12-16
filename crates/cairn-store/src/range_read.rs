@@ -174,14 +174,46 @@ fn read_options() -> ReadOptions {
     }
 }
 
-/// Query index scans: small, hot blocks (index heads, the "latest" page) — cached. Scans of
-/// hot tables (the main path, fallback) are not.
+/// Query index scans: small, hot blocks (index heads, the "latest" page) — cached, with
+/// 256 KiB read-ahead and 2 fetch tasks so multi-block scans pipeline S3 block GETs.
+/// Scans of hot tables (the main path, fallback) do not pollute the block cache.
 fn scan_options(cache_blocks: bool, order: IterationOrder) -> ScanOptions {
     ScanOptions {
         durability_filter: DurabilityLevel::Remote,
         cache_blocks,
         order,
+        read_ahead_bytes: 256 << 10,
+        max_fetch_tasks: 2,
         ..Default::default()
+    }
+}
+
+/// A streaming scan iterator over one [`RangeSnapshot`]: holds a single `DbIterator`
+/// across batches so callers pull chunks without closing/re-seeking every batch.
+pub struct RangeScanIter<'a> {
+    snap: &'a RangeSnapshot,
+    it: slatedb::DbIterator,
+    seen: usize,
+}
+
+impl RangeScanIter<'_> {
+    /// Pulls at most `limit` rows from the underlying iterator, checking `alive` and
+    /// yielding every 256 rows.
+    pub async fn next_batch(&mut self, limit: usize) -> Result<Vec<(Bytes, Bytes)>> {
+        self.snap.check()?;
+        let mut out = Vec::with_capacity(limit.min(256));
+        while out.len() < limit {
+            if self.seen > 0 && self.seen.is_multiple_of(256) {
+                self.snap.check()?;
+                tokio::task::yield_now().await;
+            }
+            let Some(kv) = self.it.next().await.map_err(StoreError::from_slate)? else {
+                break;
+            };
+            self.seen += 1;
+            out.push((kv.key, kv.value));
+        }
+        Ok(out)
     }
 }
 
@@ -207,6 +239,33 @@ impl RangeSnapshot {
             .map_err(StoreError::from_slate)
     }
 
+    /// Opens a streaming iterator over `[lo, hi)` at the `Remote` level so callers can pull
+    /// multiple batches without re-seeking SlateDB every batch.
+    pub async fn scan_iter(
+        &self,
+        lo: Vec<u8>,
+        hi: Vec<u8>,
+        descending: bool,
+        cache_blocks: bool,
+    ) -> Result<RangeScanIter<'_>> {
+        self.check()?;
+        let order = if descending {
+            IterationOrder::Descending
+        } else {
+            IterationOrder::Ascending
+        };
+        let it = self
+            .snap
+            .scan_with_options(lo..hi, &scan_options(cache_blocks, order))
+            .await
+            .map_err(StoreError::from_slate)?;
+        Ok(RangeScanIter {
+            snap: self,
+            it,
+            seen: 0,
+        })
+    }
+
     /// At most `limit` rows in `[lo, hi)` in key order (`descending` = reversed), at the
     /// `Remote` level. `alive` is checked before opening and every 256 rows.
     pub async fn scan(
@@ -217,29 +276,8 @@ impl RangeSnapshot {
         descending: bool,
         cache_blocks: bool,
     ) -> Result<Vec<(Bytes, Bytes)>> {
-        self.check()?;
-        let order = if descending {
-            IterationOrder::Descending
-        } else {
-            IterationOrder::Ascending
-        };
-        let mut it = self
-            .snap
-            .scan_with_options(lo..hi, &scan_options(cache_blocks, order))
-            .await
-            .map_err(StoreError::from_slate)?;
-        let mut out = Vec::new();
-        while out.len() < limit {
-            if out.len() % 256 == 255 {
-                self.check()?;
-                tokio::task::yield_now().await;
-            }
-            let Some(kv) = it.next().await.map_err(StoreError::from_slate)? else {
-                break;
-            };
-            out.push((kv.key, kv.value));
-        }
-        Ok(out)
+        let mut it = self.scan_iter(lo, hi, descending, cache_blocks).await?;
+        it.next_batch(limit).await
     }
 
     /// The `readable` descriptors according to this snapshot's marks.

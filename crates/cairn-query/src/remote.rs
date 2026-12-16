@@ -27,8 +27,16 @@ use {
     serde::{Deserialize, Serialize},
 };
 
-/// Version of the `ScanRequest`/`ScanResponse` body (JSON).
+/// Version of the `ScanRequest`/`ScanResponse` body (JSON / binary).
 pub const WIRE_VERSION: u32 = 1;
+
+/// Content-Type for the compact binary encoding of [`ScanResponse`].
+/// Peers negotiate it via `Accept: application/x-cairn-query-bin` and fall back
+/// transparently to JSON for older nodes during rolling upgrades.
+pub const BIN_CONTENT_TYPE: &str = "application/x-cairn-query-bin";
+
+const BIN_MAGIC: &[u8; 4] = b"CFQR";
+const BIN_FORMAT_V1: u8 = 1;
 
 /// Scan path of a remote request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,6 +145,12 @@ pub trait RemoteScan: Send + Sync {
     fn node(&self) -> &str;
     /// Ranges this node leads by the coordinating node's routing table.
     fn ranges(&self) -> &[u32];
+    /// Optional `(range_id, start_pk, end_pk)` bounds of the ranges this remote leads,
+    /// enabling single-owner partition-key routing for point/keyed queries. Empty means
+    /// unknown (fall back to broadcasting to every range in [`Self::ranges`]).
+    fn range_spans(&self) -> &[(u32, u64, u64)] {
+        &[]
+    }
     /// Send the request. `Err(Budget)` ⇒ the whole query is over the cap; any
     /// other error ⇒ this node's ranges are `partial`.
     async fn scan(&self, req: ScanRequest) -> Result<ScanResponse, QueryError>;
@@ -148,12 +162,36 @@ pub(crate) async fn fan_out(
     ctx: &QueryCtx,
     scan: impl Fn() -> Scan,
 ) -> Result<Vec<ScanResponse>, QueryError> {
-    let asks = ctx.remotes.iter().map(|r| {
-        let req = ScanRequest::new(ctx, r.ranges(), scan());
-        async move { (r, r.scan(req).await) }
-    });
+    fan_out_pks(ctx, None, scan).await
+}
+
+/// Like [`fan_out`], but when `pks` is `Some(target_pks)` skips remote nodes (and
+/// remote ranges) whose known [`RemoteScan::range_spans`] do not contain any target
+/// partition key — avoiding cluster-wide broadcasts on point/entity queries.
+pub(crate) async fn fan_out_pks(
+    ctx: &QueryCtx,
+    pks: Option<&[u64]>,
+    scan: impl Fn() -> Scan,
+) -> Result<Vec<ScanResponse>, QueryError> {
+    let mut asks = Vec::new();
+    for r in &ctx.remotes {
+        let target_ranges: Vec<u32> = match pks {
+            Some(target_pks) if !r.range_spans().is_empty() => r
+                .range_spans()
+                .iter()
+                .filter(|&&(_, start, end)| target_pks.iter().any(|&pk| pk >= start && pk <= end))
+                .map(|&(id, _, _)| id)
+                .collect(),
+            _ => r.ranges().to_vec(),
+        };
+        if target_ranges.is_empty() {
+            continue;
+        }
+        let req = ScanRequest::new(ctx, &target_ranges, scan());
+        asks.push(async move { (r, target_ranges, r.scan(req).await) });
+    }
     let mut out = Vec::new();
-    for (r, res) in futures::future::join_all(asks).await {
+    for (r, target_ranges, res) in futures::future::join_all(asks).await {
         match res {
             Ok(resp) => {
                 for w in &resp.warnings {
@@ -164,8 +202,8 @@ pub(crate) async fn fan_out(
             }
             Err(e @ QueryError::Budget(_)) => return Err(e),
             Err(e) => {
-                for range in r.ranges() {
-                    ctx.warn_partial(Some(*range), &format_args!("node {}: {e}", r.node()));
+                for range in target_ranges {
+                    ctx.warn_partial(Some(range), &format_args!("node {}: {e}", r.node()));
                 }
             }
         }
@@ -272,5 +310,249 @@ pub(crate) mod class_names {
                     .collect()
             })
             .transpose()
+    }
+}
+
+/// Compact bounds-checked binary encoding for [`ScanResponse`].
+pub(crate) mod bin {
+    pub fn put_u8(out: &mut Vec<u8>, v: u8) {
+        out.push(v);
+    }
+    pub fn put_u32(out: &mut Vec<u8>, v: u32) {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    pub fn put_u64(out: &mut Vec<u8>, v: u64) {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    pub fn put_i64(out: &mut Vec<u8>, v: i64) {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    pub fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
+        put_u32(out, b.len() as u32);
+        out.extend_from_slice(b);
+    }
+    pub fn put_str(out: &mut Vec<u8>, s: &str) {
+        put_bytes(out, s.as_bytes());
+    }
+    pub fn put_opt_str(out: &mut Vec<u8>, s: Option<&str>) {
+        match s {
+            Some(v) => {
+                put_u8(out, 1);
+                put_str(out, v);
+            }
+            None => put_u8(out, 0),
+        }
+    }
+
+    pub struct Reader<'a>(&'a [u8]);
+
+    impl<'a> Reader<'a> {
+        pub fn new(b: &'a [u8]) -> Self {
+            Self(b)
+        }
+        pub fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+            let (head, tail) = self.0.split_at_checked(n)?;
+            self.0 = tail;
+            Some(head)
+        }
+        pub fn u8(&mut self) -> Option<u8> {
+            Some(self.take(1)?[0])
+        }
+        pub fn u32(&mut self) -> Option<u32> {
+            Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+        }
+        pub fn u64(&mut self) -> Option<u64> {
+            Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+        }
+        pub fn i64(&mut self) -> Option<i64> {
+            Some(i64::from_le_bytes(self.take(8)?.try_into().ok()?))
+        }
+        pub fn bytes(&mut self) -> Option<&'a [u8]> {
+            let n = self.u32()? as usize;
+            self.take(n)
+        }
+        pub fn str(&mut self) -> Option<String> {
+            std::str::from_utf8(self.bytes()?).ok().map(str::to_owned)
+        }
+        pub fn opt_str(&mut self) -> Option<Option<String>> {
+            match self.u8()? {
+                0 => Ok(None),
+                1 => Ok(Some(self.str()?)),
+                _ => Err(()),
+            }
+            .ok()
+        }
+        pub fn is_empty(&self) -> bool {
+            self.0.is_empty()
+        }
+    }
+}
+
+impl ScanResponse {
+    /// Encodes `self` into the compact binary wire format ([`BIN_CONTENT_TYPE`]).
+    pub fn encode_bin(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(
+            64 + self.rows.len() * 128 + self.cells.len() * 64 + self.counts.len() * 64,
+        );
+        out.extend_from_slice(BIN_MAGIC);
+        bin::put_u8(&mut out, BIN_FORMAT_V1);
+        bin::put_u32(&mut out, self.v);
+        bin::put_u64(&mut out, self.read);
+        bin::put_u32(&mut out, self.warnings.len() as u32);
+        for w in &self.warnings {
+            match w.range {
+                Some(r) => {
+                    bin::put_u8(&mut out, 1);
+                    bin::put_u32(&mut out, r);
+                }
+                None => bin::put_u8(&mut out, 0),
+            }
+            bin::put_str(&mut out, &w.reason);
+        }
+        bin::put_u32(&mut out, self.counts.len() as u32);
+        for c in &self.counts {
+            bin::put_str(&mut out, &c.tenant);
+            bin::put_str(&mut out, &c.service);
+            bin::put_str(&mut out, &c.handler);
+            bin::put_str(&mut out, &c.class);
+            bin::put_u8(&mut out, u8::from(c.root));
+            bin::put_u64(&mut out, c.n);
+        }
+        bin::put_u32(&mut out, self.artifact_bytes.len() as u32);
+        for a in &self.artifact_bytes {
+            bin::put_str(&mut out, &a.tenant);
+            bin::put_u64(&mut out, a.bytes);
+        }
+        bin::put_u32(&mut out, self.rows.len() as u32);
+        for r in &self.rows {
+            r.encode_bin(&mut out);
+        }
+        bin::put_u32(&mut out, self.cells.len() as u32);
+        for row in &self.cells {
+            bin::put_u32(&mut out, row.len() as u32);
+            for cell in row {
+                cell.encode_bin(&mut out);
+            }
+        }
+        out
+    }
+
+    /// Decodes a [`ScanResponse`] from [`Self::encode_bin`]. Returns `None` on malformed input.
+    pub fn decode_bin(raw: &[u8]) -> Option<Self> {
+        let mut r = bin::Reader::new(raw);
+        if r.take(4)? != BIN_MAGIC || r.u8()? != BIN_FORMAT_V1 {
+            return None;
+        }
+        let v = r.u32()?;
+        let read = r.u64()?;
+        let nw = r.u32()? as usize;
+        let mut warnings = Vec::with_capacity(nw.min(1024));
+        for _ in 0..nw {
+            let range = match r.u8()? {
+                0 => None,
+                1 => Some(r.u32()?),
+                _ => return None,
+            };
+            let reason = r.str()?;
+            warnings.push(Warning { range, reason });
+        }
+        let nc = r.u32()? as usize;
+        let mut counts = Vec::with_capacity(nc.min(1024));
+        for _ in 0..nc {
+            counts.push(WireCount {
+                tenant: r.str()?,
+                service: r.str()?,
+                handler: r.str()?,
+                class: r.str()?,
+                root: r.u8()? != 0,
+                n: r.u64()?,
+            });
+        }
+        let na = r.u32()? as usize;
+        let mut artifact_bytes = Vec::with_capacity(na.min(1024));
+        for _ in 0..na {
+            artifact_bytes.push(WireArtifactBytes {
+                tenant: r.str()?,
+                bytes: r.u64()?,
+            });
+        }
+        let nr = r.u32()? as usize;
+        let mut rows = Vec::with_capacity(nr.min(4096));
+        for _ in 0..nr {
+            rows.push(invocation::WireRow::decode_bin(&mut r)?);
+        }
+        let ncells = r.u32()? as usize;
+        let mut cells = Vec::with_capacity(ncells.min(4096));
+        for _ in 0..ncells {
+            let ncols = r.u32()? as usize;
+            let mut row = Vec::with_capacity(ncols.min(64));
+            for _ in 0..ncols {
+                row.push(crate::keyed::Cell::decode_bin(&mut r)?);
+            }
+            cells.push(row);
+        }
+        if !r.is_empty() {
+            return None;
+        }
+        Some(Self {
+            v,
+            rows,
+            counts,
+            artifact_bytes,
+            cells,
+            warnings,
+            read,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bin_wire_round_trips_and_rejects_truncation() {
+        let resp = ScanResponse {
+            v: WIRE_VERSION,
+            rows: Vec::new(),
+            counts: vec![WireCount {
+                tenant: "acme".into(),
+                service: "Echo".into(),
+                handler: "go".into(),
+                class: "completed".into(),
+                root: true,
+                n: 42,
+            }],
+            artifact_bytes: vec![WireArtifactBytes {
+                tenant: "acme".into(),
+                bytes: 12345,
+            }],
+            cells: vec![vec![
+                crate::keyed::Cell::Str("hello".into()),
+                crate::keyed::Cell::Int(-7),
+                crate::keyed::Cell::Bool(true),
+                crate::keyed::Cell::Null,
+            ]],
+            warnings: vec![Warning {
+                range: Some(3),
+                reason: "indexing".into(),
+            }],
+            read: 99,
+        };
+        let encoded = resp.encode_bin();
+        let decoded = ScanResponse::decode_bin(&encoded).expect("valid binary ScanResponse");
+        assert_eq!(decoded.v, resp.v);
+        assert_eq!(decoded.read, resp.read);
+        assert_eq!(decoded.counts, resp.counts);
+        assert_eq!(decoded.artifact_bytes, resp.artifact_bytes);
+        assert_eq!(decoded.cells, resp.cells);
+        assert_eq!(decoded.warnings, resp.warnings);
+        // Every prefix truncation must fail cleanly with `None` (never panic).
+        for cut in 0..encoded.len() {
+            assert!(
+                ScanResponse::decode_bin(&encoded[..cut]).is_none(),
+                "truncated at {cut} decoded unexpectedly"
+            );
+        }
     }
 }

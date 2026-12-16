@@ -357,6 +357,7 @@ struct HttpRemote {
     node: String,
     addr: String,
     ranges: Vec<u32>,
+    spans: Vec<(u32, u64, u64)>,
     client: reqwest::Client,
     secret: crate::auth::ClusterSecret,
 }
@@ -371,12 +372,24 @@ impl cairn_query::remote::RemoteScan for HttpRemote {
         &self.ranges
     }
 
+    fn range_spans(&self) -> &[(u32, u64, u64)] {
+        &self.spans
+    }
+
     async fn scan(
         &self,
         req: cairn_query::remote::ScanRequest,
     ) -> Result<cairn_query::remote::ScanResponse, QueryError> {
         let url = format!("{}/internal/query/scan", self.addr.trim_end_matches('/'));
-        let rb = self.client.post(url).timeout(MAX_TIMEOUT).json(&req);
+        let rb = self
+            .client
+            .post(url)
+            .timeout(MAX_TIMEOUT)
+            .header(
+                reqwest::header::ACCEPT,
+                cairn_query::remote::BIN_CONTENT_TYPE,
+            )
+            .json(&req);
         let resp = self
             .secret
             .send(&self.client, rb)
@@ -392,17 +405,33 @@ impl cairn_query::remote::RemoteScan for HttpRemote {
         if !code.is_success() {
             return Err(QueryError::Internal(format!("node returned {code}")));
         }
-        resp.json()
-            .await
-            .map_err(|e| QueryError::Internal(e.to_string()))
+        let is_bin = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.starts_with(cairn_query::remote::BIN_CONTENT_TYPE));
+        if is_bin {
+            let bytes = resp
+                .bytes()
+                .await
+                .map_err(|e| QueryError::Internal(e.to_string()))?;
+            cairn_query::remote::ScanResponse::decode_bin(&bytes)
+                .ok_or_else(|| QueryError::Internal("malformed binary ScanResponse".into()))
+        } else {
+            resp.json()
+                .await
+                .map_err(|e| QueryError::Internal(e.to_string()))
+        }
     }
 }
 
 /// `POST /internal/query/scan` — the remote node's side: runs the leaf on the
 /// ranges it has open. Accepts only requests signed with the cluster secret
-/// (internal port).
+/// (internal port). Negotiates binary encoding when the peer sends
+/// `Accept: application/x-cairn-query-bin`, falling back to JSON for older nodes.
 pub async fn internal_scan(
     State(st): State<crate::ingress::AppState>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<cairn_query::remote::ScanRequest>,
 ) -> axum::response::Response {
     let Some(svc) = st.query().cloned() else {
@@ -411,6 +440,10 @@ pub async fn internal_scan(
             "query layer is not enabled on this node",
         );
     };
+    let wants_bin = headers
+        .get(axum::http::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.contains(cairn_query::remote::BIN_CONTENT_TYPE));
     let job = cairn_query::remote::serve(svc.ranges.handles(), req);
     let served = svc
         .runtime
@@ -418,6 +451,14 @@ pub async fn internal_scan(
         .await
         .unwrap_or_else(|e| Err(QueryError::Internal(format!("scan stopped: {e}"))));
     match served {
+        Ok(resp) if wants_bin => (
+            [(
+                axum::http::header::CONTENT_TYPE,
+                cairn_query::remote::BIN_CONTENT_TYPE,
+            )],
+            resp.encode_bin(),
+        )
+            .into_response(),
         Ok(resp) => Json(resp).into_response(),
         Err(e @ QueryError::Budget(_)) => err(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -523,21 +564,33 @@ impl QueryService {
                     .is_some_and(|e| e.start == r.start && e.end == r.end)
             })
             .collect();
+        struct FarNode {
+            addr: String,
+            ranges: Vec<u32>,
+            spans: Vec<(u32, u64, u64)>,
+        }
         let peers = st.query_peers();
-        let mut far: BTreeMap<String, (String, Vec<u32>)> = BTreeMap::new();
+        let mut far: BTreeMap<String, FarNode> = BTreeMap::new();
         let mut lost = Vec::new();
         for p in table {
             if handles.iter().any(|h| h.range().id == p) {
                 continue;
             }
+            let span = self.cluster.range(p).map(|e| (p.0, e.start, e.end));
             match peers.leaders.get(&p.0) {
                 Some(l) if Some(&l.node_id) != peers.me.as_ref() && peers.secret.is_some() => {
                     match &l.address {
-                        Some(addr) => far
-                            .entry(l.node_id.clone())
-                            .or_insert_with(|| (addr.clone(), Vec::new()))
-                            .1
-                            .push(p.0),
+                        Some(addr) => {
+                            let entry = far.entry(l.node_id.clone()).or_insert_with(|| FarNode {
+                                addr: addr.clone(),
+                                ranges: Vec::new(),
+                                spans: Vec::new(),
+                            });
+                            entry.ranges.push(p.0);
+                            if let Some(s) = span {
+                                entry.spans.push(s);
+                            }
+                        }
                         None => {
                             lost.push((p.0, "partial: the leader did not advertise an address"))
                         }
@@ -549,10 +602,11 @@ impl QueryService {
         let remotes = match &peers.secret {
             Some(secret) => far
                 .into_iter()
-                .map(|(node, (addr, ranges))| HttpRemote {
+                .map(|(node, f)| HttpRemote {
                     node,
-                    addr,
-                    ranges,
+                    addr: f.addr,
+                    ranges: f.ranges,
+                    spans: f.spans,
                     client: peers.client.clone(),
                     secret: secret.clone(),
                 })
@@ -750,10 +804,19 @@ impl QueryService {
         let mut targets = Vec::new();
         if !topo.handles.is_empty() {
             let ranges = topo.handles.iter().map(|h| h.range().id.0).collect();
+            let spans = topo
+                .handles
+                .iter()
+                .map(|h| {
+                    let r = h.range();
+                    (r.id.0, r.start, r.end)
+                })
+                .collect();
             targets.push((
                 Target {
                     node: "local".into(),
                     ranges,
+                    spans,
                 },
                 Serve::Local(topo.handles),
             ));
@@ -763,6 +826,7 @@ impl QueryService {
                 Target {
                     node: r.node.clone(),
                     ranges: r.ranges.clone(),
+                    spans: r.spans.clone(),
                 },
                 Serve::Far(Arc::new(r)),
             ));

@@ -24,7 +24,7 @@ use {
     crate::{
         ctx::{QueryCtx, TenantScope},
         filter::{self, Pred},
-        remote::{Scan, WirePath},
+        remote::{bin, Scan, WirePath},
     },
     cairn_engine::InvocationStatus,
     cairn_store::{
@@ -33,7 +33,7 @@ use {
             self as qi, attr, Class, Fixed, IndexRow, InvocationMeta, Placement, QueryIndex,
         },
         range_read::{RangeReadHandle, RangeSnapshot},
-        InvocationId,
+        InvocationId, PartitionKey,
     },
     datafusion::{
         arrow::compute::SortOptions,
@@ -59,6 +59,7 @@ use {
             DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
         },
     },
+    futures::StreamExt,
     std::{fmt, sync::Arc},
 };
 
@@ -607,14 +608,24 @@ impl ExecutionPlan for InvocationScanExec {
         let plan = self.plan.clone();
         let schema = self.schema.clone();
         let out_schema = schema.clone();
-        let fut = async move {
+        let stream = futures::stream::once(async move {
             let rows = run(&ctx, &plan).await?;
-            to_batch(&out_schema, &plan.projection, &rows)
-        };
-        Ok(Box::pin(RecordBatchStreamAdapter::new(
-            schema,
-            futures::stream::once(fut),
-        )))
+            if rows.is_empty() {
+                return Ok::<_, DataFusionError>(vec![to_batch(
+                    &out_schema,
+                    &plan.projection,
+                    &rows,
+                )?]);
+            }
+            rows.chunks(BATCH)
+                .map(|chunk| to_batch(&out_schema, &plan.projection, chunk))
+                .collect::<Result<Vec<_>>>()
+        })
+        .flat_map(|res| match res {
+            Ok(batches) => futures::stream::iter(batches.into_iter().map(Ok)).left_stream(),
+            Err(e) => futures::stream::once(async move { Err(e) }).right_stream(),
+        });
+        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
     }
 }
 
@@ -722,9 +733,14 @@ impl Row {
 }
 
 /// One row on the wire (remote scan).
+///
+/// Serializes as hex strings over JSON for rolling-upgrade compatibility with older nodes,
+/// while [`Self::encode_bin`] / [`Self::decode_bin`] write raw 24-byte ids and raw
+/// `InvocationMeta` bytes directly without hex conversion.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WireRow {
-    id: String,
+    #[serde(with = "wire_id")]
+    id: InvocationId,
     tenant: String,
     service: String,
     handler: String,
@@ -735,18 +751,65 @@ pub struct WireRow {
     root: bool,
     created_ms: u64,
     t: u64,
-    /// `InvocationMeta::encode`, hex.
-    meta: Option<String>,
+    /// `InvocationMeta::encode` bytes (hex on JSON, raw bytes on binary wire).
+    #[serde(default, with = "wire_opt_bytes")]
+    meta: Option<Vec<u8>>,
     range: u32,
     /// Absent on old nodes (lenient read).
     #[serde(default)]
     extra: Extra,
 }
 
+mod wire_id {
+    use {
+        super::*,
+        serde::{Deserialize, Deserializer, Serializer},
+    };
+    pub fn serialize<S: Serializer>(
+        v: &InvocationId,
+        s: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        s.serialize_str(&id_hex(v))
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> std::result::Result<InvocationId, D::Error> {
+        let hex = String::deserialize(d)?;
+        id_from_hex(&hex).ok_or_else(|| serde::de::Error::custom("invalid invocation id hex"))
+    }
+}
+
+mod wire_opt_bytes {
+    use {
+        super::*,
+        serde::{Deserialize, Deserializer, Serializer},
+    };
+    pub fn serialize<S: Serializer>(
+        v: &Option<Vec<u8>>,
+        s: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        match v {
+            Some(b) => s.serialize_some(&hex(b)),
+            None => s.serialize_none(),
+        }
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> std::result::Result<Option<Vec<u8>>, D::Error> {
+        let opt = Option::<String>::deserialize(d)?;
+        match opt {
+            None => Ok(None),
+            Some(h) => unhex(&h)
+                .map(Some)
+                .ok_or_else(|| serde::de::Error::custom("invalid meta hex")),
+        }
+    }
+}
+
 impl WireRow {
     fn of(r: &Row) -> Self {
         Self {
-            id: id_hex(&r.id),
+            id: r.id,
             tenant: r.tenant.clone(),
             service: r.service.clone(),
             handler: r.handler.clone(),
@@ -757,7 +820,7 @@ impl WireRow {
             root: r.root,
             created_ms: r.created_ms,
             t: r.t,
-            meta: r.meta.as_ref().map(|m| hex(&m.encode())),
+            meta: r.meta.as_ref().map(InvocationMeta::encode),
             range: r.range,
             extra: r.extra.clone(),
         }
@@ -765,7 +828,7 @@ impl WireRow {
 
     fn into_row(self) -> Option<Row> {
         let meta = match self.meta {
-            Some(h) => Some(InvocationMeta::decode(&unhex(&h)?)?),
+            Some(b) => Some(InvocationMeta::decode(&b)?),
             None => None,
         };
         let class = match self.class {
@@ -773,7 +836,7 @@ impl WireRow {
             None => None,
         };
         Some(Row {
-            id: id_from_hex(&self.id)?,
+            id: self.id,
             tenant: self.tenant,
             service: self.service,
             handler: self.handler,
@@ -787,6 +850,156 @@ impl WireRow {
             meta,
             range: self.range,
             extra: self.extra,
+        })
+    }
+
+    pub(crate) fn encode_bin(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.id);
+        bin::put_str(out, &self.tenant);
+        bin::put_str(out, &self.service);
+        bin::put_str(out, &self.handler);
+        bin::put_str(out, &self.key);
+        bin::put_u8(out, self.kind);
+        bin::put_opt_str(out, self.class.as_deref());
+        bin::put_opt_str(out, self.status.as_deref());
+        bin::put_u8(out, u8::from(self.root));
+        bin::put_u64(out, self.created_ms);
+        bin::put_u64(out, self.t);
+        match &self.meta {
+            Some(b) => {
+                bin::put_u8(out, 1);
+                bin::put_bytes(out, b);
+            }
+            None => bin::put_u8(out, 0),
+        }
+        bin::put_u32(out, self.range);
+        let mut flags = 0u8;
+        if self.extra.failure.is_some() {
+            flags |= 1 << 0;
+        }
+        if self.extra.retry.is_some() {
+            flags |= 1 << 1;
+        }
+        if self.extra.last_failure.is_some() {
+            flags |= 1 << 2;
+        }
+        if self.extra.purge_at.is_some() {
+            flags |= 1 << 3;
+        }
+        if self.extra.chain_len.is_some() {
+            flags |= 1 << 4;
+        }
+        if self.extra.pinned.is_some() {
+            flags |= 1 << 5;
+        }
+        if self.extra.journal_len.is_some() {
+            flags |= 1 << 6;
+        }
+        bin::put_u8(out, flags);
+        if let Some((code, msg)) = &self.extra.failure {
+            bin::put_u32(out, *code);
+            bin::put_str(out, msg);
+        }
+        if let Some((due, attempts)) = self.extra.retry {
+            bin::put_u64(out, due);
+            bin::put_u32(out, attempts);
+        }
+        if let Some((code, msg, at)) = &self.extra.last_failure {
+            bin::put_u32(out, *code);
+            bin::put_str(out, msg);
+            bin::put_u64(out, *at);
+        }
+        if let Some(purge_at) = self.extra.purge_at {
+            bin::put_u64(out, purge_at);
+        }
+        if let Some(chain_len) = self.extra.chain_len {
+            bin::put_u32(out, chain_len);
+        }
+        if let Some(pinned) = &self.extra.pinned {
+            bin::put_str(out, pinned);
+        }
+        if let Some(journal_len) = self.extra.journal_len {
+            bin::put_u32(out, journal_len);
+        }
+    }
+
+    pub(crate) fn decode_bin(r: &mut bin::Reader<'_>) -> Option<Self> {
+        let id: InvocationId = r.take(24)?.try_into().ok()?;
+        let tenant = r.str()?;
+        let service = r.str()?;
+        let handler = r.str()?;
+        let key = r.str()?;
+        let kind = r.u8()?;
+        let class = r.opt_str()?;
+        let status = r.opt_str()?;
+        let root = r.u8()? != 0;
+        let created_ms = r.u64()?;
+        let t = r.u64()?;
+        let meta = match r.u8()? {
+            0 => None,
+            1 => Some(r.bytes()?.to_vec()),
+            _ => return None,
+        };
+        let range = r.u32()?;
+        let flags = r.u8()?;
+        let failure = if flags & (1 << 0) != 0 {
+            Some((r.u32()?, r.str()?))
+        } else {
+            None
+        };
+        let retry = if flags & (1 << 1) != 0 {
+            Some((r.u64()?, r.u32()?))
+        } else {
+            None
+        };
+        let last_failure = if flags & (1 << 2) != 0 {
+            Some((r.u32()?, r.str()?, r.u64()?))
+        } else {
+            None
+        };
+        let purge_at = if flags & (1 << 3) != 0 {
+            Some(r.u64()?)
+        } else {
+            None
+        };
+        let chain_len = if flags & (1 << 4) != 0 {
+            Some(r.u32()?)
+        } else {
+            None
+        };
+        let pinned = if flags & (1 << 5) != 0 {
+            Some(r.str()?)
+        } else {
+            None
+        };
+        let journal_len = if flags & (1 << 6) != 0 {
+            Some(r.u32()?)
+        } else {
+            None
+        };
+        Some(Self {
+            id,
+            tenant,
+            service,
+            handler,
+            key,
+            kind,
+            class,
+            status,
+            root,
+            created_ms,
+            t,
+            meta,
+            range,
+            extra: Extra {
+                failure,
+                retry,
+                last_failure,
+                purge_at,
+                chain_len,
+                pinned,
+                journal_len,
+            },
         })
     }
 }
@@ -833,13 +1046,32 @@ fn tenants_of(ctx: &QueryCtx, pred: &Pred, h: &RangeReadHandle) -> Option<Vec<St
     }
 }
 
-/// Rows of the query: local ranges, then ranges on other nodes
+/// Partition keys targeted by a `Path::Point` query (`id = ...` / `id IN (...)`).
+/// Returns `Some(pks)` for `Path::Point` (possibly empty if no valid hex id), `None` otherwise.
+fn point_pks(plan: &Plan) -> Option<Vec<u64>> {
+    if plan.path != Path::Point {
+        return None;
+    }
+    let pks: Vec<u64> = plan
+        .pred
+        .ids
+        .iter()
+        .flatten()
+        .filter_map(|hex| id_from_hex(hex).map(|id| cairn_store::partition_key_of(&id).0))
+        .collect();
+    Some(pks)
+}
+
+/// Rows of the query: local ranges and remote ranges in parallel
 /// ([`crate::remote`]); merged in the declared order, cut at `fetch`.
 async fn run(ctx: &QueryCtx, plan: &Plan) -> Result<Vec<Row>> {
-    let mut rows = local_rows(ctx, plan).await?;
-    if ctx.remotes.is_empty() || plan.pred.impossible {
-        return Ok(rows);
+    if plan.pred.impossible {
+        return Ok(Vec::new());
     }
+    if ctx.remotes.is_empty() {
+        return local_rows(ctx, plan).await;
+    }
+    let pks = point_pks(plan);
     let path = match &plan.path {
         Path::Point => WirePath::Point,
         Path::Meta => WirePath::Meta,
@@ -848,15 +1080,18 @@ async fn run(ctx: &QueryCtx, plan: &Plan) -> Result<Vec<Row>> {
             version: ix.version,
         },
     };
-    let remote = crate::remote::fan_out(ctx, || Scan::Invocation {
-        pred: Box::new(plan.pred.clone()),
-        order: plan.order,
-        path: path.clone(),
-        fetch: plan.fetch,
-        projection: plan.projection.clone(),
-    })
-    .await
-    .map_err(df_err)?;
+    let (local_res, remote_res) = tokio::join!(
+        local_rows(ctx, plan),
+        crate::remote::fan_out_pks(ctx, pks.as_deref(), || Scan::Invocation {
+            pred: Box::new(plan.pred.clone()),
+            order: plan.order,
+            path: path.clone(),
+            fetch: plan.fetch,
+            projection: plan.projection.clone(),
+        }),
+    );
+    let mut rows = local_res?;
+    let remote = remote_res.map_err(df_err)?;
     for w in remote.into_iter().flat_map(|r| r.rows) {
         match w.into_row() {
             Some(r) if ctx.sees(&r.tenant) => rows.push(r),
@@ -919,26 +1154,41 @@ pub(crate) async fn serve_rows(
     Ok(rows.iter().map(WireRow::of).collect())
 }
 
-/// Leaf over the local ranges of `ctx`.
+/// Leaf over the local ranges of `ctx`, scanning ranges concurrently.
 async fn local_rows(ctx: &QueryCtx, plan: &Plan) -> Result<Vec<Row>> {
     let mut rows = Vec::new();
     if plan.pred.impossible {
         return Ok(rows);
     }
-    for h in &ctx.ranges {
-        let range = h.range().id.0;
-        let snap = match h.snapshot() {
-            Ok(s) => s,
-            Err(e) => {
-                ctx.warn_partial(Some(range), &e);
-                continue;
-            }
-        };
-        let got = match &plan.path {
-            Path::Point => point_rows(ctx, plan, &snap).await,
-            Path::Meta => fallback_rows(ctx, plan, &snap).await,
-            Path::Index(ix) => index_rows(ctx, plan, ix, &snap).await,
-        };
+    let pks = point_pks(plan);
+    let handles: Vec<RangeReadHandle> = ctx
+        .ranges
+        .iter()
+        .filter(|h| match &pks {
+            Some(target_pks) => target_pks
+                .iter()
+                .any(|&pk| h.range().contains_key(PartitionKey(pk))),
+            None => true,
+        })
+        .cloned()
+        .collect();
+    let n_ranges = handles.len().clamp(1, 16);
+    let mut stream = futures::stream::iter(handles)
+        .map(|h| async move {
+            let range = h.range().id.0;
+            let snap = match h.snapshot() {
+                Ok(s) => s,
+                Err(e) => return (range, Err(crate::QueryError::from(e))),
+            };
+            let got = match &plan.path {
+                Path::Point => point_rows(ctx, plan, &snap).await,
+                Path::Meta => fallback_rows(ctx, plan, &snap, n_ranges).await,
+                Path::Index(ix) => index_rows(ctx, plan, ix, &snap, n_ranges).await,
+            };
+            (range, got)
+        })
+        .buffer_unordered(16);
+    while let Some((range, got)) = stream.next().await {
         match got {
             Ok(r) => rows.extend(r),
             Err(e @ crate::QueryError::Budget(_)) => return Err(df_err(e)),
@@ -1097,6 +1347,7 @@ async fn index_rows(
     plan: &Plan,
     ix: &'static QueryIndex,
     snap: &RangeSnapshot,
+    n_ranges: usize,
 ) -> Result<Vec<Row>, crate::QueryError> {
     let range = snap.handle().range().id.0;
     let readable = snap.readable_indexes().await?;
@@ -1108,54 +1359,58 @@ async fn index_rows(
         tenants,
     ) else {
         ctx.warn(Some(range), "indexing");
-        return fallback_rows(ctx, plan, snap).await;
+        return fallback_rows(ctx, plan, snap, n_ranges).await;
     };
     // A stream on the same axis as the order ⇒ stop at `fetch` matching rows per stream.
     let same_axis = (ix.axis() == Some(qi::Axis::Transition)) == plan.order.transition()
         && ix.code != qi::BY_ATTR.code;
     let stop = plan.fetch.filter(|_| same_axis);
     let descending_scan = !plan.order.descending();
-    let mut out = Vec::new();
-    for (lo, hi) in streams(ix, plan, &tenants) {
-        let mut found = 0usize;
-        let (mut lo, mut hi) = (lo, hi);
-        loop {
+    let stream_bounds = streams(ix, plan, &tenants);
+    let mut per_stream = futures::stream::iter(stream_bounds)
+        .map(|(lo, hi)| async move {
             ctx.stats
                 .seeks
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            // A stream that can stop at `fetch`: the first chunk is exactly that
-            // big (the newest page reads `n` rows per stream), later chunks are full size.
-            let want = match stop {
-                Some(n) if found == 0 => n.clamp(1, BATCH),
-                _ => BATCH,
-            };
-            let batch = snap
-                .scan(lo.clone(), hi.clone(), want, descending_scan, true)
-                .await?;
-            ctx.charge(batch.len() as u64, 0)?;
-            for (k, v) in &batch {
-                let Some(ir) = qi::decode_row(ix, k, v) else {
-                    continue;
+            // Keep one `DbIterator` open across chunks (WP-16) instead of closing and
+            // re-seeking every 256 rows.
+            let mut it = snap.scan_iter(lo, hi, descending_scan, true).await?;
+            let mut found = 0usize;
+            let mut stream_out = Vec::new();
+            loop {
+                // A stream that can stop at `fetch`: the first chunk is exactly that
+                // big (the newest page reads `n` rows per stream), later chunks are full size.
+                let want = match stop {
+                    Some(n) if found == 0 => n.clamp(1, BATCH),
+                    _ => BATCH,
                 };
-                let Some(row) = row_of(ctx, snap, ix, ir).await? else {
-                    continue;
-                };
-                if ctx.sees(&row.tenant) && row.admits(&plan.pred) {
-                    out.push(row);
-                    found += 1;
+                let batch = it.next_batch(want).await?;
+                ctx.charge(batch.len() as u64, 0)?;
+                for (k, v) in &batch {
+                    let Some(ir) = qi::decode_row(ix, k, v) else {
+                        continue;
+                    };
+                    let Some(row) = row_of(ctx, snap, ix, ir).await? else {
+                        continue;
+                    };
+                    if ctx.sees(&row.tenant) && row.admits(&plan.pred) {
+                        stream_out.push(row);
+                        found += 1;
+                        if stop.is_some_and(|n| found >= n) {
+                            break;
+                        }
+                    }
+                }
+                if batch.len() < want || stop.is_some_and(|n| found >= n) {
+                    break;
                 }
             }
-            if batch.len() < want || stop.is_some_and(|n| found >= n) {
-                break;
-            }
-            let last = batch.last().map(|(k, _)| k.to_vec()).unwrap_or_default();
-            if descending_scan {
-                hi = last;
-            } else {
-                lo = last;
-                lo.push(0);
-            }
-        }
+            Ok::<_, crate::QueryError>(stream_out)
+        })
+        .buffer_unordered(8);
+    let mut out = Vec::new();
+    while let Some(res) = per_stream.next().await {
+        out.extend(res?);
     }
     Ok(out)
 }
@@ -1200,16 +1455,24 @@ async fn fallback_rows(
     ctx: &QueryCtx,
     plan: &Plan,
     snap: &RangeSnapshot,
+    n_ranges: usize,
 ) -> Result<Vec<Row>, crate::QueryError> {
     let range = snap.handle().range().id.0;
-    let (mut lo, hi) = (vec![0x00], vec![0x01]);
+    let mut it = snap.scan_iter(vec![0x00], vec![0x01], false, false).await?;
     let mut scanned = 0usize;
     let mut out = Vec::new();
     loop {
-        let want = BATCH.min(FALLBACK_SCAN_MAX - scanned);
-        let batch = snap
-            .scan(lo.clone(), hi.clone(), want, false, false)
-            .await?;
+        let rem = ctx.read_budget.saturating_sub(ctx.stats.units()) as usize;
+        // When many ranges scan concurrently under a tight budget, split the
+        // per-batch cap across ranges so total rows read stay within one `BATCH`
+        // past `read_budget`.
+        let budget_cap = if rem < BATCH {
+            (rem / n_ranges.max(1)).saturating_add(1)
+        } else {
+            BATCH
+        };
+        let want = BATCH.min(FALLBACK_SCAN_MAX - scanned).min(budget_cap);
+        let batch = it.next_batch(want).await?;
         scanned += batch.len();
         ctx.stats
             .fallback_rows
@@ -1236,14 +1499,17 @@ async fn fallback_rows(
             ctx.warn(Some(range), "partial: the fallback scan hit its row cap");
             return Ok(out);
         }
-        lo = batch.last().map(|(k, _)| k.to_vec()).unwrap_or_default();
-        lo.push(0);
     }
 }
 
 /// Extra reads for the selected rows (after the `fetch` cut): metadata when
 /// its columns are projected, detailed status when `status` is projected and
 /// the class is `active`. A list page that projects none of them reads nothing.
+///
+/// Opens **one** `RangeSnapshot` per unique range referenced by `rows` (avoiding
+/// per-row snapshot registration on `TransactionManager` and giving every row in
+/// the same range a consistent view) and executes point GETs concurrently
+/// (`buffer_unordered(16)`).
 async fn complete(ctx: &QueryCtx, plan: &Plan, rows: &mut [Row]) -> Result<()> {
     let want_meta = plan.projection.iter().any(|c| col::META.contains(c));
     let want_status = plan.projection.contains(&col::STATUS);
@@ -1260,98 +1526,136 @@ async fn complete(ctx: &QueryCtx, plan: &Plan, rows: &mut [Row]) -> Result<()> {
     if !want_meta && !want_status && !want_extra {
         return Ok(());
     }
-    for r in rows.iter_mut() {
-        let Some(h) = ctx.ranges.iter().find(|h| h.range().id.0 == r.range) else {
+    let mut snaps: std::collections::BTreeMap<u32, Arc<RangeSnapshot>> =
+        std::collections::BTreeMap::new();
+    for r in rows.iter() {
+        if snaps.contains_key(&r.range) {
             continue;
-        };
-        let snap = h.snapshot().map_err(df_err)?;
-        if want_meta && r.meta.is_none() {
-            ctx.charge(0, 1).map_err(df_err)?;
-            r.meta = snap
-                .get(&qi::meta_key(&r.id))
-                .await
-                .map_err(df_err)?
-                .and_then(|raw| InvocationMeta::decode(&raw));
         }
-        // One point read per projected group.
-        let get = |key: Vec<u8>| {
-            let snap = &snap;
-            async move {
-                ctx.charge(0, 1).map_err(df_err)?;
-                snap.get(&key).await.map_err(df_err)
-            }
-        };
-        // Only class `failed`/`paused` carries an error code.
-        let may_fail = !matches!(r.class, Some(Class::Active | Class::Completed));
-        if want_detail && may_fail && r.extra.failure.is_none() {
-            r.extra.failure = get(cairn_store::keys::invocation_status(&r.id))
-                .await?
-                .and_then(InvocationStatus::decode)
-                .and_then(|s| match s {
-                    InvocationStatus::Failed { code, message }
-                    | InvocationStatus::Paused { code, message } => Some((code, message)),
-                    _ => None,
-                });
+        if let Some(h) = ctx.ranges.iter().find(|h| h.range().id.0 == r.range) {
+            snaps.insert(r.range, Arc::new(h.snapshot().map_err(df_err)?));
         }
-        if want_retry && r.extra.retry.is_none() {
-            r.extra.retry = get(cairn_store::keys::retry(&r.id))
-                .await?
-                .and_then(|v| cairn_lifecycle::RetryRow::decode_value(&v).ok())
-                .map(|row| (row.due, row.attempt));
-        }
-        if want_last && r.extra.last_failure.is_none() {
-            r.extra.last_failure = get(cairn_store::keys::last_failure(&r.id))
-                .await?
-                .and_then(|v| cairn_store::keys::LastFailure::decode(&v))
-                .map(|f| (f.code, f.message, f.at_ms));
-        }
-        if want_purge && r.extra.purge_at.is_none() {
-            r.extra.purge_at = get(cairn_store::keys::purge(&r.id))
-                .await?
-                .and_then(|v| cairn_store::keys::decode_due(&v).map(|(due, _)| due));
-        }
-        if want_chain && r.extra.chain_len.is_none() {
-            r.extra.chain_len = get(cairn_store::keys::chain(&r.id))
-                .await?
-                .and_then(|v| cairn_store::keys::decode_chain(&v))
-                .map(|(len, _)| len);
-        }
-        // The journal is append-only until purge (which deletes the whole journal
-        // at once), so the index of the last entry + 1 is the length: one reverse
-        // scan takes one key, without reading the whole journal (console question 32).
-        if want_jlen && r.extra.journal_len.is_none() {
-            ctx.charge(0, 1).map_err(df_err)?;
-            let prefix = cairn_store::keys::journal_prefix(&r.id);
-            let last = snap
-                .scan(prefix.clone(), qi::prefix_end(&prefix), 1, true, true)
-                .await
-                .map_err(df_err)?;
-            r.extra.journal_len = Some(match last.first() {
-                Some((k, _)) if k.len() >= 4 => {
-                    u32::from_be_bytes(k[k.len() - 4..].try_into().expect("4 byte")) + 1
-                }
-                _ => 0,
-            });
-        }
-        if want_pin && r.extra.pinned.is_none() {
-            r.extra.pinned = get(cairn_store::keys::pin(&r.id))
-                .await?
-                .map(|v| String::from_utf8_lossy(&v).into_owned());
-        }
-        if want_status && r.status.is_none() {
-            r.status = match r.class {
-                Some(Class::Active) => {
+    }
+    let jobs: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, r)| {
+            let snap = snaps.get(&r.range).cloned()?;
+            Some((
+                idx,
+                snap,
+                r.id,
+                r.class,
+                r.meta.is_none(),
+                r.status.is_none(),
+                r.extra.clone(),
+            ))
+        })
+        .collect();
+    let mut stream = futures::stream::iter(jobs)
+        .map(
+            |(idx, snap, id, class, need_meta, need_status, mut extra)| async move {
+                let mut meta = None;
+                if want_meta && need_meta {
                     ctx.charge(0, 1).map_err(df_err)?;
-                    snap.get(&cairn_store::keys::invocation_status(&r.id))
+                    meta = snap
+                        .get(&qi::meta_key(&id))
                         .await
                         .map_err(df_err)?
-                        .and_then(InvocationStatus::decode)
-                        .map(|s| s.name().to_string())
+                        .and_then(|raw| InvocationMeta::decode(&raw));
                 }
-                Some(c) => Some(c.name().to_string()),
-                None => None,
-            };
+                let get = |key: Vec<u8>| {
+                    let snap = Arc::clone(&snap);
+                    async move {
+                        ctx.charge(0, 1).map_err(df_err)?;
+                        snap.get(&key).await.map_err(df_err)
+                    }
+                };
+                // Only class `failed`/`paused` carries an error code.
+                let may_fail = !matches!(class, Some(Class::Active | Class::Completed));
+                if want_detail && may_fail && extra.failure.is_none() {
+                    extra.failure = get(cairn_store::keys::invocation_status(&id))
+                        .await?
+                        .and_then(InvocationStatus::decode)
+                        .and_then(|s| match s {
+                            InvocationStatus::Failed { code, message }
+                            | InvocationStatus::Paused { code, message } => Some((code, message)),
+                            _ => None,
+                        });
+                }
+                if want_retry && extra.retry.is_none() {
+                    extra.retry = get(cairn_store::keys::retry(&id))
+                        .await?
+                        .and_then(|v| cairn_lifecycle::RetryRow::decode_value(&v).ok())
+                        .map(|row| (row.due, row.attempt));
+                }
+                if want_last && extra.last_failure.is_none() {
+                    extra.last_failure = get(cairn_store::keys::last_failure(&id))
+                        .await?
+                        .and_then(|v| cairn_store::keys::LastFailure::decode(&v))
+                        .map(|f| (f.code, f.message, f.at_ms));
+                }
+                if want_purge && extra.purge_at.is_none() {
+                    extra.purge_at = get(cairn_store::keys::purge(&id))
+                        .await?
+                        .and_then(|v| cairn_store::keys::decode_due(&v).map(|(due, _)| due));
+                }
+                if want_chain && extra.chain_len.is_none() {
+                    extra.chain_len = get(cairn_store::keys::chain(&id))
+                        .await?
+                        .and_then(|v| cairn_store::keys::decode_chain(&v))
+                        .map(|(len, _)| len);
+                }
+                // The journal is append-only until purge (which deletes the whole journal
+                // at once), so the index of the last entry + 1 is the length: one reverse
+                // scan takes one key, without reading the whole journal (console question 32).
+                if want_jlen && extra.journal_len.is_none() {
+                    ctx.charge(0, 1).map_err(df_err)?;
+                    let prefix = cairn_store::keys::journal_prefix(&id);
+                    let last = snap
+                        .scan(prefix.clone(), qi::prefix_end(&prefix), 1, true, true)
+                        .await
+                        .map_err(df_err)?;
+                    extra.journal_len = Some(match last.first() {
+                        Some((k, _)) if k.len() >= 4 => {
+                            u32::from_be_bytes(k[k.len() - 4..].try_into().expect("4 byte")) + 1
+                        }
+                        _ => 0,
+                    });
+                }
+                if want_pin && extra.pinned.is_none() {
+                    extra.pinned = get(cairn_store::keys::pin(&id))
+                        .await?
+                        .map(|v| String::from_utf8_lossy(&v).into_owned());
+                }
+                let mut status = None;
+                if want_status && need_status {
+                    status = match class {
+                        Some(Class::Active) => {
+                            ctx.charge(0, 1).map_err(df_err)?;
+                            snap.get(&cairn_store::keys::invocation_status(&id))
+                                .await
+                                .map_err(df_err)?
+                                .and_then(InvocationStatus::decode)
+                                .map(|s| s.name().to_string())
+                        }
+                        Some(c) => Some(c.name().to_string()),
+                        None => None,
+                    };
+                }
+                Ok::<_, DataFusionError>((idx, meta, status, extra))
+            },
+        )
+        .buffer_unordered(16);
+    while let Some(res) = stream.next().await {
+        let (idx, meta, status, extra) = res?;
+        if let Some(m) = meta {
+            rows[idx].meta = Some(m);
         }
+        if let Some(s) = status {
+            rows[idx].status = Some(s);
+        }
+        rows[idx].extra = extra;
     }
     Ok(())
 }

@@ -160,11 +160,23 @@ impl<S: RangeStore> Engine<S> {
         // ── 1. Codes that must be wiped first: codes removed from the table,
         //       and descriptors whose mark records a **different** version (an
         //       old layout under the same code).
+        //
+        //       When the ready marker already carries the active code set (`m.codes`),
+        //       only codes present in `m.codes` but absent from `indexes` (plus
+        //       version-changed descriptors) are swept — avoiding 110 empty LSM scans
+        //       across `QUERY_CODES` on every leader change. Legacy markers without
+        //       `m.codes` (and uninitialized ranges) fall back to sweeping all unused
+        //       codes once and then upgrading the marker.
         let in_table = |code: u8| indexes.iter().any(|ix| ix.code == code);
-        let mut to_sweep: Vec<u8> = query_index::QUERY_CODES.filter(|c| !in_table(*c)).collect();
+        let mut to_sweep: Vec<u8> = match marker.as_ref().and_then(|m| m.codes.as_ref()) {
+            Some(recorded) => recorded.iter().copied().filter(|c| !in_table(*c)).collect(),
+            None => query_index::QUERY_CODES.filter(|c| !in_table(*c)).collect(),
+        };
         if let Some(m) = &marker {
             for ix in indexes {
-                if m.version_of(ix.name).is_some_and(|v| v != ix.version) {
+                if m.version_of(ix.name).is_some_and(|v| v != ix.version)
+                    && !to_sweep.contains(&ix.code)
+                {
                     to_sweep.push(ix.code);
                 }
             }
@@ -200,6 +212,18 @@ impl<S: RangeStore> Engine<S> {
             })
             .collect();
         if building.is_empty() {
+            // Upgrade legacy markers (missing `code_*`) or prune removed codes from the
+            // marker once step 1 finished sweeping them, so subsequent opens skip step 1.
+            let codes_stale = marker.as_ref().is_some_and(|m| match &m.codes {
+                None => true,
+                Some(recorded) => recorded.iter().any(|c| !in_table(*c)),
+            });
+            if codes_stale {
+                let mut muts = Mutations::new();
+                muts.set_query_marker(self.query_marker(indexes).as_bytes());
+                self.writer.commit(muts).await?;
+                cursor.swept.clear();
+            }
             // Counters on demand: nobody has asked yet ⇒ rest (building them costs a full scan).
             if self.counts_on_demand && !self.query_counts.wanted() {
                 return Ok(BuildStep::Idle);
@@ -221,15 +245,23 @@ impl<S: RangeStore> Engine<S> {
         if !cursor.built {
             let metas = self
                 .writer
-                .meta_rows_after(cursor.after.as_ref(), limit)
+                .meta_and_status_rows_after(cursor.after.as_ref(), limit)
                 .await?;
             let mut muts = Mutations::new();
             let mut rows = 0;
-            for (id, raw) in &metas {
-                let (Some(meta), Some((status, at))) = (
-                    query_index::InvocationMeta::decode(raw),
-                    self.status_at(id).await?,
-                ) else {
+            for (id, raw, raw_status) in &metas {
+                let Some(meta) = query_index::InvocationMeta::decode(raw) else {
+                    continue;
+                };
+                let status_pair = match raw_status {
+                    Some(sraw) => {
+                        let at = InvocationStatus::decode_at(sraw);
+                        InvocationStatus::decode(sraw.clone()).map(|s| (s, at))
+                    }
+                    // Status lay before `cursor.after` (e.g. large VO spanning a chunk boundary).
+                    None => self.status_at(id).await?,
+                };
+                let Some((status, at)) = status_pair else {
                     continue;
                 };
                 let p = Placement::new(status.class(), at.unwrap_or(0), &meta);
@@ -240,7 +272,7 @@ impl<S: RangeStore> Engine<S> {
                     }
                 }
             }
-            cursor.after = metas.last().map(|(id, _)| *id).or(cursor.after);
+            cursor.after = metas.last().map(|(id, _, _)| *id).or(cursor.after);
             cursor.built = metas.len() < limit;
             if !muts.is_empty() {
                 self.writer.commit(muts).await?;
