@@ -50,9 +50,10 @@ async fn heal_stale_close(stores: &ObjectStores, cluster: &ClusterConfig, partit
     }
 }
 
-/// Wait after taking a range before warming the disk cache: the open and the first turns
-/// go first, the warm-up does not compete with them for bandwidth.
-pub(super) const WARM_DELAY: Duration = Duration::from_secs(5);
+/// Delay before background SST metadata and disk-cache warm-up starts after taking
+/// leadership (RFC 0007): 0 s so warm-up runs immediately on the background runtime
+/// without stalling range open.
+pub(super) const WARM_DELAY: Duration = Duration::ZERO;
 
 /// Warm the disk cache for a range just taken only if the range is still in the table,
 /// carries no intent and is not in the middle of a split/merge of this node.
@@ -218,12 +219,31 @@ impl RangeSpawner {
                 // of this node is running ⇒ the coordinator is dead (we just took the range from
                 // it). The core decides (`Found(Opener)`) before opening — the parent range has
                 // not been touched since the quiesce.
+                let (main_store, main_prefix) =
+                    (me.stores.main().store(), me.stores.main().prefix());
+                let knows = cairn_store::migrate::latest(me.migrations);
+                let mut prefetched_cv: Option<cairn_store::migrate::ClusterVersion> = None;
                 let mut view = View::default();
                 loop {
                     match opening(&view, false) {
                         Plan::Need(Need::Entry) => {
                             if bypass {
                                 let _ = me.cluster.reload().await;
+                            } else if prefetched_cv.is_none() {
+                                // Parallelize the two independent read-only object-store GETs
+                                // (`cluster.conf` + `cluster-version`, RFC 0007). If the range
+                                // turns out `Plan::Gone`, `cv` is simply discarded.
+                                let (_, cv) = tokio::try_join!(
+                                    open_io("range table", Some(&keeper), || me.cluster.reload()),
+                                    open_io("cluster-version", Some(&keeper), || {
+                                        cairn_store::migrate::ensure_known(
+                                            main_store,
+                                            main_prefix,
+                                            knows,
+                                        )
+                                    }),
+                                )?;
+                                prefetched_cv = Some(cv);
                             } else {
                                 open_io("range table", Some(&keeper), || me.cluster.reload())
                                     .await?;
@@ -293,13 +313,15 @@ impl RangeSpawner {
                 // has upgraded the cluster the range does not open), and the range's `data`
                 // from the owner record (keeper). A Db at a newer version than the binary ⇒
                 // does not open.
-                let (main_store, main_prefix) =
-                    (me.stores.main().store(), me.stores.main().prefix());
-                let knows = cairn_store::migrate::latest(me.migrations);
-                let cv = open_io("cluster-version", Some(&keeper), || {
-                    cairn_store::migrate::ensure_known(main_store, main_prefix, knows)
-                })
-                .await?;
+                let cv = match prefetched_cv {
+                    Some(cv) => cv,
+                    None => {
+                        open_io("cluster-version", Some(&keeper), || {
+                            cairn_store::migrate::ensure_known(main_store, main_prefix, knows)
+                        })
+                        .await?
+                    }
+                };
                 let cluster_version = cv.version;
                 // The batching gate is read from this same GET: the engine keeps it for life,
                 // never re-read on the turn path.
@@ -317,6 +339,7 @@ impl RangeSpawner {
                 let queues_dlq = cv.queues_dlq_on();
                 let queues_coalesce = cv.queues_coalesce_on();
                 let outputs_bulk = cv.outputs_bulk_on();
+                let running_index = cv.running_index_on();
                 let data = keeper.data();
                 cairn_store::migrate::check_range_data(partition.0, data, knows)?;
                 // Missing range-Db-level steps: they touch the manifest and the owner record,
@@ -471,6 +494,7 @@ impl RangeSpawner {
                     .with_queues_dlq(queues_dlq)
                     .with_queues_coalesce(queues_coalesce)
                     .with_outputs_bulk(outputs_bulk)
+                    .with_running_index(running_index)
                     .with_audit_store(Some(cairn_store::audit::AuditStore::new(
                         Arc::clone(me.stores.main().store()),
                         me.stores.main().prefix(),
@@ -533,7 +557,9 @@ impl RangeSpawner {
             self.cluster.clone(),
         );
         let handle = stores.spawn_background(async move {
-            cairn_store::pace::beat(WARM_DELAY).await;
+            if !WARM_DELAY.is_zero() {
+                cairn_store::pace::beat(WARM_DELAY).await;
+            }
             let entry = crate::split::core::entry(&cluster.table(), partition);
             if !warm_allowed(
                 entry.in_table,
@@ -573,7 +599,9 @@ impl RangeSpawner {
             self.cluster.clone(),
         );
         let handle = self.stores.spawn_background(async move {
-            cairn_store::pace::beat(WARM_DELAY).await;
+            if !WARM_DELAY.is_zero() {
+                cairn_store::pace::beat(WARM_DELAY).await;
+            }
             let entry = crate::split::core::entry(&cluster.table(), partition);
             if !warm_allowed(
                 entry.in_table,

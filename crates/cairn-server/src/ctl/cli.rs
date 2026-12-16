@@ -122,6 +122,10 @@ fn usage() -> ! {
          \x20                                     enable the bulk invocation outputs gate (one-way, step 16):\n\
          \x20                                     checks every session knows step 16, sets min_binary=16, writes\n\
          \x20                                     outputs_bulk=on; ranges spill outputs > 4 KiB from their next open\n\
+         \x20 cluster enable-running-index [--apply]\n\
+         \x20                                     enable the running index fast-restore gate (one-way, step 17):\n\
+         \x20                                     checks every session knows step 17, sets min_binary=17, writes\n\
+         \x20                                     running_index=on; ranges recover from Index::Running from their next open\n\
          \x20 keys create <tenant> <role> [--apply]\n\
          \x20                                     create an API key directly in the auth/keys registry (role: invoke | view |\n\
          \x20                                     admin | provision | cluster-admin; view/provision need\n\
@@ -776,7 +780,8 @@ async fn run(
         | "enable-queues"
         | "enable-queues-dlq"
         | "enable-queues-coalesce"
-        | "enable-outputs-bulk")] => {
+        | "enable-outputs-bulk"
+        | "enable-running-index")] => {
             let r = match *gate {
                 "enable-call-prefix" => ctl.enable_call_prefix(&repair).await?,
                 "enable-streams" => ctl.enable_streams(&repair).await?,
@@ -789,6 +794,7 @@ async fn run(
                 "enable-queues-dlq" => ctl.enable_queues_dlq(&repair).await?,
                 "enable-queues-coalesce" => ctl.enable_queues_coalesce(&repair).await?,
                 "enable-outputs-bulk" => ctl.enable_outputs_bulk(&repair).await?,
+                "enable-running-index" => ctl.enable_running_index(&repair).await?,
                 _ => ctl.enable_key_roles(&repair).await?,
             };
             keep(serde_json::to_value(&r));

@@ -293,10 +293,10 @@ pub(super) async fn restore_flow(sh: &Shared, started: tokio::time::Instant) -> 
     cairn_store::failpoint!("actor::restore_flow", err);
     let (mut rows_seen, mut requeued, mut stale, mut locks) = (0usize, 0usize, 0usize, 0usize);
     let mut max_seq = 0u64;
-    let mut after: Option<InvocationId> = None;
+    let mut after: Option<cairn_engine::RestoreCursor> = None;
     loop {
         let (rows, next) = engine
-            .restore_chunk(after.as_ref(), sh.restore_chunk)
+            .restore_flow_chunk(after.as_ref(), sh.restore_chunk)
             .await?;
         rows_seen += rows.len();
         let mut writes = Vec::new();

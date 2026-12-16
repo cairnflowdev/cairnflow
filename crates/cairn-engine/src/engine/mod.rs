@@ -60,7 +60,7 @@ pub use tenant_purge::{TenantPurgeCursor, TenantRowsStep};
 mod vqueue;
 mod warm;
 pub use entry::*;
-pub use vqueue::{RowWrite, StageWrite};
+pub use vqueue::{RestoreCursor, RowWrite, StageWrite};
 pub use warm::{set_warm_check, warm_check_on, WarmUse, WARM_CAP_BYTES};
 
 /// The driver of one partition. Holds a [`PartitionWriter`] so it is `!Send` —
@@ -203,6 +203,11 @@ pub struct Engine<S: RangeStore = cairn_store::SlateDb> {
     /// on ⇒ inline completion outputs > [`crate::INLINE_OUTPUT_CAP`] spill to
     /// `Table::InvocationOutput` (`0x29`, `Region::Bulk`).
     outputs_bulk: bool,
+    /// The `index/running` gate as it was at range open (RFC 0007).
+    /// Off ⇒ `recover` and `restore_flow` fall back to scanning `Index::Invocations`;
+    /// on (and `0x01 ‖ 0xFB` ready) ⇒ `recover` reads `Index::Running` (`0x82`) and
+    /// `restore_flow` reads `Index::VQueue` (`0x08`) directly.
+    running_index: bool,
     /// The segments the shell just PUT for the frame currently going through
     /// [`Self::step_sealed`] — `(sha, gen)`; empty outside that.
     sealed_fresh: Vec<([u8; 32], u64)>,
@@ -332,6 +337,7 @@ impl<S: RangeStore> Engine<S> {
             queues_dlq: false,
             queues_coalesce: false,
             outputs_bulk: false,
+            running_index: false,
             sealed_fresh: Vec::new(),
             sealed_old_bytes: 0,
             value_store: None,
@@ -629,6 +635,25 @@ impl<S: RangeStore> Engine<S> {
     /// The `outputs/bulk` gate this engine was opened with (RFC 0006).
     pub fn outputs_bulk(&self) -> bool {
         self.outputs_bulk
+    }
+
+    /// The cluster's `index/running` gate as it was at range open
+    /// ([`cairn_store::migrate::ClusterVersion::running_index_on`]). Off by default.
+    pub fn with_running_index(mut self, on: bool) -> Self {
+        self.running_index = on;
+        self
+    }
+
+    /// The `index/running` gate this engine was opened with (RFC 0007).
+    pub fn running_index(&self) -> bool {
+        self.running_index
+    }
+
+    /// Whether `Index::Running` (`0x82`) and direct `Index::VQueue` restore can be trusted
+    /// on this range: **both** gate 17 (`index/running`, guaranteeing `min_binary >= 17`)
+    /// **and** the `0x01 ‖ 0xFB` ready marker must hold (RFC 0007).
+    pub fn running_index_active(&self) -> bool {
+        self.running_index && self.writer.running_index_ready()
     }
 
     /// The `queues/` chunk store for this range (shared with the shell for `&Released` I/O).

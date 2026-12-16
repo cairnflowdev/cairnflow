@@ -4,6 +4,15 @@
 
 use super::*;
 
+/// Cursor across chunks of [`Engine::restore_flow_chunk`] (RFC 0007): either a direct
+/// `Index::VQueue` key cursor (when gate `index/running` is active) or an `InvocationId`
+/// cursor over `Index::Invocations` (fallback).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RestoreCursor {
+    ById(InvocationId),
+    VQueue(Vec<u8>),
+}
+
 /// A stage change the lifecycle core's shell hands to [`Engine::apply_lifecycle`]
 /// (`cairn_lifecycle::StageChange` except `Insert` — building an entry goes
 /// through [`Engine::create`]/[`Engine::enqueue_existing`], which need the queue and a `seq`).
@@ -410,6 +419,52 @@ impl<S: RangeStore> Engine<S> {
             }
         }
         Ok((rows, next))
+    }
+
+    /// One chunk of `restore_flow` (RFC 0007): when `running_index_active()` is true, scans
+    /// `Index::VQueue` (`0x01 ‖ 0x08`) directly with zero `VQueueIndex` point-GETs and zero
+    /// `Completed`/`Failed` history scanning; otherwise falls back to [`Self::restore_chunk`]
+    /// over `Index::Invocations`.
+    pub async fn restore_flow_chunk(
+        &self,
+        after: Option<&RestoreCursor>,
+        limit: usize,
+    ) -> Result<(Vec<VQueueRow>, Option<RestoreCursor>)> {
+        let limit = limit.max(1);
+        let use_vqueue = self.running_index_active()
+            && !matches!(after, Some(RestoreCursor::ById(_)));
+        if use_vqueue {
+            let after_key = match after {
+                Some(RestoreCursor::VQueue(k)) => Some(k.as_slice()),
+                _ => None,
+            };
+            let raw = self
+                .writer
+                .vqueue_after(after_key, limit, RECOVER_SCAN)
+                .await?;
+            let next = (raw.len() >= limit)
+                .then(|| raw.last().map(|r| RestoreCursor::VQueue(r.5.clone())))
+                .flatten();
+            let rows = raw
+                .into_iter()
+                .map(|(name, queue, stage, seq, id, _)| VQueueRow {
+                    slot: VQueueSlot {
+                        name,
+                        queue,
+                        stage,
+                        seq,
+                    },
+                    id,
+                })
+                .collect();
+            return Ok((rows, next));
+        }
+        let after_id = match after {
+            Some(RestoreCursor::ById(id)) => Some(id),
+            _ => None,
+        };
+        let (rows, next) = self.restore_chunk(after_id, limit).await?;
+        Ok((rows, next.map(RestoreCursor::ById)))
     }
 
     /// The VO lock rebuild has walked every chunk ([`Self::restore_chunk`]):

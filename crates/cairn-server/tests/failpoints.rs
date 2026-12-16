@@ -9668,6 +9668,80 @@ async fn enable_outputs_bulk_reruns_after_death_between_min_binary_and_gate() ->
     Ok(())
 }
 
+/// Dying between raising `min_binary=17` and writing `running_index=on` in
+/// `cairn-ctl cluster enable-running-index` (RFC 0007): old step-16 binaries are already
+/// blocked and the gate is not on yet; a rerun enables it, keeping all other gates intact,
+/// and `lower_min_binary` refuses to lower below step 17.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn enable_running_index_reruns_after_death_between_min_binary_and_gate() -> Result<()> {
+    use {
+        cairn_store::migrate::{self, OUTPUTS_BULK, RUNNING_INDEX},
+        slatedb::object_store::{
+            memory::InMemory, path::Path as ObjPath, ObjectStore, ObjectStoreExt, PutPayload,
+        },
+        std::sync::Arc,
+    };
+    let ctl = StepController::new();
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    store
+        .put(
+            &ObjPath::from("cluster-version"),
+            PutPayload::from(
+                "cairnflow-cluster-version/1\nversion=2\nmin_binary=16\ncall_prefix=on\ncall_placement=on\nstreams=on\nschedules=on\nkey_roles=on\ntenant_state=on\naudit=on\ntenant_purge=on\nvalues=on\nqueues=on\nqueues_dlq=on\nqueues_coalesce=on\noutputs_bulk=on\n",
+            ),
+        )
+        .await?;
+    let cli = cairn_server::ctl::Ctl::new(cairn_store::ObjectStores::single(
+        cairn_store::StoreLocation::from_store(store.clone(), "", "memory://"),
+    ))
+    .with_clock(Arc::new(common::JumpClock::default()));
+    let opts = cairn_server::ctl::RepairOptions {
+        apply: true,
+        force: false,
+        who: "test@failpoints".into(),
+        command: "cairn-ctl cluster enable-running-index --apply".into(),
+        expect_version: None,
+        now_ms: cairn_store::entropy::now_ms(),
+    };
+    let cv_now = || {
+        let store = store.clone();
+        async move {
+            Ok::<_, anyhow::Error>(
+                migrate::read_cluster_version(&store, &ObjPath::default())
+                    .await?
+                    .map(|(cv, _)| cv)
+                    .unwrap_or_default(),
+            )
+        }
+    };
+    {
+        let _die = ctl.fail("ctl::enable_running_index::raised", "1*return(die)");
+        let r = cli.enable_running_index(&opts).await;
+        ensure!(r.is_err(), "failpoint did not fire: {r:?}");
+    }
+    let cv = cv_now().await?;
+    ensure!(
+        cv.min_binary == RUNNING_INDEX && !cv.running_index_on(),
+        "died mid-step: {cv:?}"
+    );
+    ensure!(
+        migrate::ensure_known(&store, &ObjPath::default(), OUTPUTS_BULK)
+            .await
+            .is_err(),
+        "a step-16 binary passed the check after min_binary=17 was written"
+    );
+    let rep = cli.enable_running_index(&opts).await?;
+    ensure!(rep.applied, "{rep:?}");
+    let cv = cv_now().await?;
+    ensure!(cv.running_index_on() && cv.outputs_bulk_on(), "{cv:?}");
+    let lower = cli.lower_min_binary(&opts).await?;
+    ensure!(
+        !lower.applied && cv_now().await?.min_binary == RUNNING_INDEX,
+        "lower_min_binary below RUNNING_INDEX should stay pinned at 17: {lower:?}"
+    );
+    Ok(())
+}
+
 // ─────────────────── cross-range messages lost after a restore
 
 /// A one-node cluster with two ranges, SDK: `Caller/run` (object) = `ctx.call(Leaf/echo,

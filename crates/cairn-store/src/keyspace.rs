@@ -440,6 +440,15 @@ pub enum Index {
     /// `deleting == true`), serving as the feeder schedule, deletion reaper queue, and range
     /// queue list without scanning the hot region.
     QueueDue = 0x81,
+    /// `id → empty` — invocations whose current status tag is `STATUS_RUNNING` (`0`),
+    /// maintained alongside [`Table::InvocationStatus`] (RFC 0007). Enables `O(live_running)`
+    /// recovery without scanning retained `Completed`/`Failed` history in [`Index::Invocations`].
+    Running = 0x82,
+    /// The mark "`Index::Running` (`0x82`) has been populated for this Db": `(range_id, gen)`,
+    /// matching [`Index::Ready`] (RFC 0007). Separate from `Ready` (`0xFF`) so upgrading an
+    /// existing range backfills `0x82` in one lightweight pass instead of triggering a full
+    /// `rebuild_derived` of `Region::Hot`.
+    RunningReady = 0xFB,
     /// **Durable progress marks**: a single key (`0x01 ‖ 0xFD`) carrying the scan marks of
     /// the four due-ordered indexes and the three order indexes, stamped with the
     /// `writer_epoch` of the writer that wrote it. Lenient read: absent, broken, or a stamp
@@ -459,8 +468,8 @@ pub enum Index {
 }
 
 impl Index {
-    /// Every index ([`Self::REBUILT`] and the three range keys).
-    pub const ALL: [Index; 16] = [
+    /// Every index ([`Self::REBUILT`] and the four range keys).
+    pub const ALL: [Index; 18] = [
         Index::Timer,
         Index::Retry,
         Index::Purge,
@@ -474,6 +483,8 @@ impl Index {
         Index::ScheduleDue,
         Index::Audit,
         Index::QueueDue,
+        Index::Running,
+        Index::RunningReady,
         Index::Floors,
         Index::SealBarrier,
         Index::Ready,
@@ -484,7 +495,7 @@ impl Index {
     }
 
     /// The indexes rebuildable from the hot region.
-    pub const REBUILT: [Index; 13] = [
+    pub const REBUILT: [Index; 14] = [
         Index::Timer,
         Index::Retry,
         Index::Purge,
@@ -498,6 +509,7 @@ impl Index {
         Index::ScheduleDue,
         Index::Audit,
         Index::QueueDue,
+        Index::Running,
     ];
 }
 
@@ -870,6 +882,10 @@ pub fn parse_invocation_output(key: &[u8]) -> Option<InvocationId> {
     c.is_empty().then_some(id)
 }
 
+/// Status tag byte of `Running` in `Table::InvocationStatus` (first byte of encoded status).
+/// Shared between `cairn-store` (`Index::Running` maintenance) and `cairn-engine` (`status.rs`).
+pub const STATUS_RUNNING: u8 = 0;
+
 /// A row of [`Index::Invocations`]: `id → status code`.
 ///
 /// The status code is **the first byte of the status value** — the storage layer does not
@@ -880,6 +896,17 @@ pub fn ix_invocation(id: &InvocationId) -> Vec<u8> {
 
 pub fn parse_ix_invocation(key: &[u8]) -> Option<InvocationId> {
     Cursor(index_body(key, Index::Invocations)?).id()
+}
+
+/// A row of [`Index::Running`]: `0x01 ‖ 0x82 ‖ id[24] → empty` (RFC 0007).
+pub fn ix_running(id: &InvocationId) -> Vec<u8> {
+    index(Index::Running, id)
+}
+
+pub fn parse_ix_running(key: &[u8]) -> Option<InvocationId> {
+    let mut c = Cursor(index_body(key, Index::Running)?);
+    let id = c.id()?;
+    c.is_empty().then_some(id)
 }
 
 // ─────────────────────────────────────────────────────── pins (2.4)
@@ -2665,6 +2692,11 @@ pub fn derived_ready() -> Vec<u8> {
     index(Index::Ready, &[])
 }
 
+/// The key of the mark "`Index::Running` (`0x82`) has been populated for this Db" (`0x01 ‖ 0xFB`).
+pub fn running_ready() -> Vec<u8> {
+    index(Index::RunningReady, &[])
+}
+
 /// The key of the durable progress marks (`0x01 ‖ 0xFD`) — see [`Index::Floors`].
 pub fn floors() -> Vec<u8> {
     index(Index::Floors, &[])
@@ -2802,12 +2834,13 @@ pub fn row_owner(key: &[u8]) -> RowOwner<'_> {
         Index::QueueDue => id(parse_ix_queue_due(key).map(|(_, id)| id)),
         Index::VQueue => id(parse_ix_vqueue(key).map(|(.., id)| id)),
         Index::Invocations => id(parse_ix_invocation(key)),
+        Index::Running => id(parse_ix_running(key)),
         Index::Deployment => id(parse_ix_deployment(key).map(|(_, id)| id)),
         Index::Outbox | Index::Signal | Index::Inbound => {
             parse_ix_seq(key, ix).map_or(RowOwner::Unknown, |(_, entity)| RowOwner::Entity(entity))
         }
         Index::Audit => parse_ix_audit(key).map_or(RowOwner::Unknown, RowOwner::Entity),
-        Index::Floors | Index::SealBarrier | Index::Ready => RowOwner::Range,
+        Index::RunningReady | Index::Floors | Index::SealBarrier | Index::Ready => RowOwner::Range,
     }
 }
 
@@ -2884,6 +2917,7 @@ mod tests {
             ix_queue_due(5, &A),
             ix_vqueue(b"q", Stage::Inbox, 1, &A),
             ix_invocation(&A),
+            ix_running(&A),
             ix_deployment("d", &A),
         ] {
             assert_eq!(named(k), Owned::Id(A, None), "index by id");
@@ -2897,6 +2931,7 @@ mod tests {
         assert_eq!(row_owner(&ix_audit(&au)), RowOwner::Entity(&au));
         for k in [
             derived_ready(),
+            running_ready(),
             floors(),
             seal_barrier(),
             query_index_marker(),
@@ -3040,6 +3075,8 @@ mod tests {
             ix_schedule_due(9, &A),
             ix_audit(&audit(&A, 1, 2)),
             ix_queue_due(9, &A),
+            ix_running(&A),
+            running_ready(),
             derived_ready(),
         ]
     }
@@ -3150,6 +3187,8 @@ mod tests {
                 .concat(),
             ),
             (ix_invocation(&A), [&[0x01, 0x09][..], &A].concat()),
+            (ix_running(&A), [&[0x01, 0x82][..], &A].concat()),
+            (running_ready(), vec![0x01, 0xFB]),
             (floors(), vec![0x01, 0xFD]),
             (seal_barrier(), vec![0x01, 0xFE]),
             (derived_ready(), vec![0x01, 0xFF]),
@@ -3748,6 +3787,8 @@ mod tests {
         assert_eq!(parse_invocation_output(&invocation_status(&A)), None);
         assert_eq!(parse_invocation_status(&invocation_output(&A)), None);
         assert_eq!(parse_ix_invocation(&ix_invocation(&A)), Some(A));
+        assert_eq!(parse_ix_running(&ix_running(&A)), Some(A));
+        assert_eq!(parse_ix_running(&ix_invocation(&A)), None);
         assert_eq!(parse_journal_index(&journal_entry(&A, 300)), Some(300));
         assert_eq!(
             parse_state_user_key(&state(O, &dt(), Some(&bob), "S", "k", b"user/key")),

@@ -751,8 +751,8 @@ async fn gate_steps_are_skipped_by_the_cluster_runner() {
     assert_eq!((latest_data(TAIL), latest_data(MIDDLE)), (1, 3));
     assert_eq!(
         (migrate::VERSION, migrate::KNOWS),
-        (migrate::QUIET_LEASE - 1, migrate::OUTPUTS_BULK),
-        "real ledger: fourteen gate steps lease/quiet..outputs/bulk at the tail"
+        (migrate::QUIET_LEASE - 1, migrate::RUNNING_INDEX),
+        "real ledger: fifteen gate steps lease/quiet..index/running at the tail"
     );
 
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -1350,11 +1350,13 @@ async fn fresh_bucket_enables_queues_dlq_and_coalesce_gates_and_min_binary_15() 
             && cv.queues_dlq_on()
             && cv.queues_coalesce_on()
             && cv.outputs_bulk_on()
-            && cv.min_binary >= migrate::OUTPUTS_BULK
+            && cv.running_index_on()
+            && cv.min_binary >= migrate::RUNNING_INDEX
             && encoded.contains("queues=on\n")
             && encoded.contains("queues_dlq=on\n")
             && encoded.contains("queues_coalesce=on\n")
-            && encoded.contains("outputs_bulk=on\n"),
-        "expected queues=on, queues_dlq=on, queues_coalesce=on, outputs_bulk=on and min_binary >= 16 on fresh bucket, got:\n{encoded}"
+            && encoded.contains("outputs_bulk=on\n")
+            && encoded.contains("running_index=on\n"),
+        "expected queues..running_index=on and min_binary >= 17 on fresh bucket, got:\n{encoded}"
     );
 }

@@ -142,15 +142,20 @@ impl Mutations {
     }
 
     /// Writes the status, plus the [`keyspace::Index::Invocations`] row carrying its first
-    /// byte (the status code) — one commit, so `recover` and `/invocations` read the
-    /// derived region instead of scanning the entity region.
+    /// byte (the status code) and maintains [`keyspace::Index::Running`] (`0x82`, RFC 0007)
+    /// — one commit, so `recover` reads `O(live_running)` without scanning completed history.
     pub fn set_invocation_status(&mut self, id: &InvocationId, status: &[u8]) -> &mut Self {
         let tag: &[u8] = status.get(..1).unwrap_or(&[]);
         if let Some(&t) = tag.first() {
             self.status_writes.push((*id, t));
         }
         self.put("invocation_status", keyspace::invocation_status(id), status)
-            .put("invocation_index", keyspace::ix_invocation(id), tag)
+            .put("invocation_index", keyspace::ix_invocation(id), tag);
+        if tag == [keyspace::STATUS_RUNNING] {
+            self.put("running_index", keyspace::ix_running(id), &[])
+        } else {
+            self.delete("running_index", keyspace::ix_running(id))
+        }
     }
 
     /// The immutable metadata row of `id` — in the creating commit.
@@ -363,6 +368,7 @@ impl Mutations {
     pub fn clear_invocation_status(&mut self, id: &InvocationId) -> &mut Self {
         self.delete("invocation_status", keyspace::invocation_status(id))
             .delete("invocation_index", keyspace::ix_invocation(id))
+            .delete("running_index", keyspace::ix_running(id))
     }
 
     /// Writes the spilled bulk completion output row for `id` (RFC 0006, `Table::InvocationOutput`).
