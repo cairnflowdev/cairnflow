@@ -1142,22 +1142,37 @@ pub fn ready_key() -> Vec<u8> {
     keyspace::query_index_marker()
 }
 
-/// The marker `"query range={id} gen={gen} ByCreated=1 …"` for `indexes`.
+/// The marker `"query range={id} gen={gen} ByCreated=1 … code_0d=1 …"` for `indexes`.
+///
+/// The `code_<hex>=1` tokens (or `code_none=1` when `indexes` is empty) record the exact
+/// active query-index code set so `query_build_step` skips sweeping the ~110 unused codes
+/// in [`QUERY_CODES`] on every leader change. Every token still has `key=u16` form so
+/// older binaries parse the marker leniently.
 pub fn ready_marker(range: u64, gen: u64, indexes: &[QueryIndex]) -> String {
     let mut s = format!("query range={range} gen={gen}");
     for ix in indexes {
         s.push_str(&format!(" {}={}", ix.name, ix.version));
     }
+    if indexes.is_empty() {
+        s.push_str(" code_none=1");
+    } else {
+        for ix in indexes {
+            s.push_str(&format!(" code_{:02x}=1", ix.code));
+        }
+    }
     s
 }
 
-/// A decoded status marker: range, generation, and the version of each descriptor whose
-/// build has finished.
+/// A decoded status marker: range, generation, the version of each descriptor whose
+/// build has finished, and (when stamped by a newer binary) the active code set.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReadyMarker {
     pub range: u64,
     pub gen: u64,
     pub versions: Vec<(String, u16)>,
+    /// Active index codes recorded when the marker was written. `None` on legacy markers
+    /// written before code-set tracking (caller sweeps every unused code in `QUERY_CODES`).
+    pub codes: Option<Vec<u8>>,
 }
 
 impl ReadyMarker {
@@ -1181,14 +1196,24 @@ pub fn parse_ready_marker(raw: &[u8]) -> Option<ReadyMarker> {
     let range = it.next()?.strip_prefix("range=")?.parse().ok()?;
     let gen = it.next()?.strip_prefix("gen=")?.parse().ok()?;
     let mut versions = Vec::new();
+    let mut codes: Option<Vec<u8>> = None;
     for kv in it {
         let (k, v) = kv.split_once('=')?;
-        versions.push((k.to_string(), v.parse().ok()?));
+        let val: u16 = v.parse().ok()?;
+        if k == "code_none" {
+            codes.get_or_insert_with(Vec::new);
+        } else if let Some(hex) = k.strip_prefix("code_") {
+            let code = u8::from_str_radix(hex, 16).ok()?;
+            codes.get_or_insert_with(Vec::new).push(code);
+        } else {
+            versions.push((k.to_string(), val));
+        }
     }
     Some(ReadyMarker {
         range,
         gen,
         versions,
+        codes,
     })
 }
 
@@ -1415,11 +1440,19 @@ mod tests {
         let s = ready_marker(3, 7, QUERY_INDEXES);
         assert_eq!(
             s,
-            "query range=3 gen=7 ByCreated=1 ByService=1 ByTransition=1 ByAttr=1 ObjectKeys=1"
+            "query range=3 gen=7 ByCreated=1 ByService=1 ByTransition=1 ByAttr=1 ObjectKeys=1 code_0d=1 code_0e=1 code_0f=1 code_10=1 code_12=1"
         );
         let m = parse_ready_marker(s.as_bytes()).unwrap();
         assert_eq!((m.range, m.gen, m.versions.len()), (3, 7, 5));
         assert_eq!(m.version_of("ByAttr"), Some(1));
+        assert_eq!(m.codes, Some(vec![0x0d, 0x0e, 0x0f, 0x10, 0x12]));
+
+        // Legacy markers without `code_*` still parse with `codes == None`.
+        let legacy =
+            b"query range=3 gen=7 ByCreated=1 ByService=1 ByTransition=1 ByAttr=1 ObjectKeys=1";
+        let m_old = parse_ready_marker(legacy).unwrap();
+        assert_eq!((m_old.range, m_old.gen, m_old.versions.len()), (3, 7, 5));
+        assert_eq!(m_old.codes, None);
     }
 
     #[test]

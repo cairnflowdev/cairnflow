@@ -18,6 +18,7 @@
 use {
     crate::{
         ctx::{QueryCtx, TenantScope},
+        remote::bin,
         QueryError,
     },
     cairn_store::{
@@ -30,15 +31,25 @@ use {
     },
     datafusion::{
         arrow::{
-            array::{ArrayRef, BooleanBuilder, Int64Builder, RecordBatch, StringBuilder},
+            array::{
+                ArrayRef, BooleanBuilder, Int64Builder, RecordBatch, RecordBatchOptions,
+                StringBuilder,
+            },
             datatypes::{DataType, Field, Schema, SchemaRef},
         },
         catalog::{Session, TableProvider},
-        common::{DataFusionError, Result, ScalarValue},
-        datasource::{memory::MemorySourceConfig, TableType},
+        common::{tree_node::TreeNodeRecursion, DataFusionError, Result, ScalarValue},
+        datasource::TableType,
+        execution::{SendableRecordBatchStream, TaskContext},
         logical_expr::{BinaryExpr, Expr, Operator, TableProviderFilterPushDown},
-        physical_plan::ExecutionPlan,
+        physical_expr::{EquivalenceProperties, PhysicalExpr},
+        physical_plan::{
+            execution_plan::{Boundedness, EmissionType},
+            stream::RecordBatchStreamAdapter,
+            DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
+        },
     },
+    futures::StreamExt,
     serde::{Deserialize, Serialize},
     std::{collections::BTreeMap, fmt, sync::Arc},
 };
@@ -53,6 +64,36 @@ pub enum Cell {
     Str(String),
     Int(i64),
     Bool(bool),
+}
+
+impl Cell {
+    pub(crate) fn encode_bin(&self, out: &mut Vec<u8>) {
+        match self {
+            Self::Null => bin::put_u8(out, 0),
+            Self::Str(s) => {
+                bin::put_u8(out, 1);
+                bin::put_str(out, s);
+            }
+            Self::Int(n) => {
+                bin::put_u8(out, 2);
+                bin::put_i64(out, *n);
+            }
+            Self::Bool(b) => {
+                bin::put_u8(out, 3);
+                bin::put_u8(out, u8::from(*b));
+            }
+        }
+    }
+
+    pub(crate) fn decode_bin(r: &mut bin::Reader<'_>) -> Option<Self> {
+        match r.u8()? {
+            0 => Some(Self::Null),
+            1 => Some(Self::Str(r.str()?)),
+            2 => Some(Self::Int(r.i64()?)),
+            3 => Some(Self::Bool(r.u8()? != 0)),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -238,9 +279,10 @@ impl TableProvider for KeyedTable {
         _state: &dyn Session,
         projection: Option<&Vec<usize>>,
         filters: &[Expr],
-        _limit: Option<usize>,
+        limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let mut args = Args::new();
+        let mut impossible = false;
         for f in filters {
             if let Some((col, v)) = equality(f) {
                 if !self.spec.key_column(&col) {
@@ -248,61 +290,264 @@ impl TableProvider for KeyedTable {
                 }
                 // Two different `=` on the same column: no rows.
                 if args.get(&col).is_some_and(|old| *old != v) {
-                    return empty(self.spec, projection);
+                    impossible = true;
+                    break;
                 }
                 args.insert(col, v);
             }
         }
-        if !self.spec.satisfied(&args) {
+        if !impossible && !self.spec.satisfied(&args) {
             return Err(self.spec.refusal());
         }
         // A table (or a keyless path) only for cluster-admin: refuse before asking
         // any range — a node holding no range would turn the remote error into just `partial`.
         let bulk = self.spec.name == "sys_inbound"
             || (self.spec.name == "sys_outbox" && !args.contains_key("id"));
-        if bulk {
+        if !impossible && bulk {
             cluster_admin_only(&self.ctx, self.spec.name).map_err(df)?;
         }
-        // One entity: read right at planning time (a few rows, read-capped),
-        // return an in-memory source.
-        let mut rows = local(&self.ctx, self.spec, &args).await.map_err(df)?;
-        let far = crate::remote::fan_out(&self.ctx, || crate::remote::Scan::Keyed {
-            name: self.spec.name.to_string(),
-            args: args.clone(),
-        })
-        .await
-        .map_err(df)?;
-        rows.extend(far.into_iter().flat_map(|r| r.cells));
-        if rows.is_empty()
-            && !args.contains_key("scope")
-            && matches!(
-                self.spec.name,
-                "sys_state" | "sys_value" | "sys_promise" | "sys_promise_waiter"
-            )
-        {
-            warn_if_scoped(&self.ctx, &args).await;
-        }
-        let batch = to_batch(self.spec, &rows)?;
-        Ok(MemorySourceConfig::try_new_exec(
-            &[vec![batch]],
-            self.spec.schema(),
-            projection.cloned(),
-        )?)
+        let projection = projection
+            .cloned()
+            .unwrap_or_else(|| (0..self.spec.columns.len()).collect());
+        Ok(Arc::new(KeyedExec::new(
+            self.spec,
+            self.ctx.clone(),
+            args,
+            projection,
+            limit,
+            impossible,
+        )?))
     }
 }
 
-fn empty(spec: &Spec, projection: Option<&Vec<usize>>) -> Result<Arc<dyn ExecutionPlan>> {
-    let batch = to_batch(spec, &[])?;
-    Ok(MemorySourceConfig::try_new_exec(
-        &[vec![batch]],
-        spec.schema(),
-        projection.cloned(),
-    )?)
+/// Lazy execution plan for [`KeyedTable`]: performs zero I/O at planning time
+/// (`EXPLAIN` does no store or network reads), routes single-entity queries to the
+/// owning range/node by partition key, and respects `projection` and `fetch`.
+struct KeyedExec {
+    spec: &'static Spec,
+    ctx: QueryCtx,
+    args: Args,
+    projection: Vec<usize>,
+    fetch: Option<usize>,
+    impossible: bool,
+    schema: SchemaRef,
+    props: Arc<PlanProperties>,
 }
 
-fn to_batch(spec: &Spec, rows: &[Vec<Cell>]) -> Result<RecordBatch> {
-    let mut cols: Vec<ArrayRef> = Vec::with_capacity(spec.columns.len());
-    for (i, col) in spec.columns.iter().enumerate() {
+impl KeyedExec {
+    fn new(
+        spec: &'static Spec,
+        ctx: QueryCtx,
+        args: Args,
+        projection: Vec<usize>,
+        fetch: Option<usize>,
+        impossible: bool,
+    ) -> Result<Self> {
+        let schema = Arc::new(spec.schema().project(&projection)?);
+        let props = Arc::new(PlanProperties::new(
+            EquivalenceProperties::new(schema.clone()),
+            Partitioning::UnknownPartitioning(1),
+            EmissionType::Final,
+            Boundedness::Bounded,
+        ));
+        Ok(Self {
+            spec,
+            ctx,
+            args,
+            projection,
+            fetch,
+            impossible,
+            schema,
+            props,
+        })
+    }
+}
+
+impl fmt::Debug for KeyedExec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CairnKeyedExec")
+            .field("table", &self.spec.name)
+            .field("fetch", &self.fetch)
+            .finish()
+    }
+}
+
+impl DisplayAs for KeyedExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "CairnKeyedExec: table={}", self.spec.name)?;
+        if let Some(n) = self.fetch {
+            write!(f, ", fetch={n}")?;
+        }
+        Ok(())
+    }
+}
+
+impl ExecutionPlan for KeyedExec {
+    fn name(&self) -> &str {
+        "CairnKeyedExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.props
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![]
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        _children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        Ok(self)
+    }
+
+    fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
+        Self::new(
+            self.spec,
+            self.ctx.clone(),
+            self.args.clone(),
+            self.projection.clone(),
+            limit,
+            self.impossible,
+        )
+        .ok()
+        .map(|exec| Arc::new(exec) as Arc<dyn ExecutionPlan>)
+    }
+
+    fn fetch(&self) -> Option<usize> {
+        self.fetch
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        _context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        if partition != 0 {
+            return Err(DataFusionError::Internal(format!(
+                "CairnKeyedExec has only partition 0, asked for {partition}"
+            )));
+        }
+        let spec = self.spec;
+        let ctx = self.ctx.clone();
+        let args = self.args.clone();
+        let projection = self.projection.clone();
+        let fetch = self.fetch;
+        let impossible = self.impossible;
+        let schema = self.schema.clone();
+        let out_schema = schema.clone();
+        let fut = async move {
+            if impossible {
+                return to_batch_projected(spec, &out_schema, &projection, &[]);
+            }
+            let pks = target_pks(&ctx, spec, &args);
+            let mut rows = if ctx.remotes.is_empty() {
+                local(&ctx, spec, &args).await.map_err(df)?
+            } else {
+                let (local_res, remote_res) = tokio::join!(
+                    local(&ctx, spec, &args),
+                    crate::remote::fan_out_pks(&ctx, pks.as_deref(), || {
+                        crate::remote::Scan::Keyed {
+                            name: spec.name.to_string(),
+                            args: args.clone(),
+                        }
+                    }),
+                );
+                let mut rows = local_res.map_err(df)?;
+                let far = remote_res.map_err(df)?;
+                rows.extend(far.into_iter().flat_map(|r| r.cells));
+                rows
+            };
+            if rows.is_empty()
+                && !args.contains_key("scope")
+                && matches!(
+                    spec.name,
+                    "sys_state" | "sys_value" | "sys_promise" | "sys_promise_waiter"
+                )
+            {
+                warn_if_scoped(&ctx, &args).await;
+            }
+            if let Some(n) = fetch {
+                rows.truncate(n);
+            }
+            to_batch_projected(spec, &out_schema, &projection, &rows)
+        };
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            futures::stream::once(fut),
+        )))
+    }
+}
+
+/// Partition key(s) owned by a single-entity keyed query, if statically derivable from
+/// `args`. `None` means the query may span multiple ranges (broadcast).
+fn target_pks(ctx: &QueryCtx, spec: &Spec, args: &Args) -> Option<Vec<u64>> {
+    match spec.name {
+        "sys_journal" | "sys_artifact" | "sys_log" | "sys_timer" | "sys_stream"
+        | "sys_stream_record" | "sys_attachment" | "sys_span" => {
+            let pks = args
+                .get("id")
+                .and_then(|h| id_from_hex(h))
+                .map(|id| vec![partition_key_of(&id).0])
+                .unwrap_or_default();
+            Some(pks)
+        }
+        "sys_outbox" if args.contains_key("id") => {
+            let pks = args
+                .get("id")
+                .and_then(|h| id_from_hex(h))
+                .map(|id| vec![partition_key_of(&id).0])
+                .unwrap_or_default();
+            Some(pks)
+        }
+        "sys_state" | "sys_value" | "sys_promise" | "sys_promise_waiter" => {
+            let tenant = match (args.get("tenant"), &ctx.tenant) {
+                (Some(t), _) => t.clone(),
+                (None, TenantScope::One(t)) => t.clone(),
+                (None, TenantScope::All) => TenantId::default().as_str().to_string(),
+            };
+            if !ctx.sees(&tenant) {
+                return Some(Vec::new());
+            }
+            let Ok(tenant) = TenantId::new(&tenant) else {
+                return Some(Vec::new());
+            };
+            let scope = match args.get("scope") {
+                Some(sc) => match Scope::new(sc) {
+                    Ok(s) => Some(s),
+                    Err(_) => return Some(Vec::new()),
+                },
+                None => None,
+            };
+            let (Some(service), Some(key)) = (args.get("service"), args.get("key")) else {
+                return None;
+            };
+            let pks = keys::object_owner(&tenant, scope.as_ref(), service, key)
+                .map(|pk| vec![pk.0])
+                .unwrap_or_default();
+            Some(pks)
+        }
+        _ => None,
+    }
+}
+
+fn to_batch_projected(
+    spec: &Spec,
+    schema: &SchemaRef,
+    projection: &[usize],
+    rows: &[Vec<Cell>],
+) -> Result<RecordBatch> {
+    let mut cols: Vec<ArrayRef> = Vec::with_capacity(projection.len());
+    for &i in projection {
+        let col = &spec.columns[i];
         let cell = |r: &Vec<Cell>| r.get(i).cloned().unwrap_or(Cell::Null);
         cols.push(match col.ty {
             Ty::Str => {
@@ -337,43 +582,65 @@ fn to_batch(spec: &Spec, rows: &[Vec<Cell>]) -> Result<RecordBatch> {
             }
         });
     }
-    Ok(RecordBatch::try_new(spec.schema(), cols)?)
+    Ok(RecordBatch::try_new_with_options(
+        schema.clone(),
+        cols,
+        &RecordBatchOptions::new().with_row_count(Some(rows.len())),
+    )?)
 }
 
 // ─────────────────────────────────────────────────────── reads
 
-/// Read on the local ranges of `ctx` (also the serving side of a remote scan).
+/// Read on the local ranges of `ctx` (also the serving side of a remote scan),
+/// skipping non-owning local ranges for single-entity queries and scanning matching
+/// ranges concurrently.
 pub(crate) async fn local(ctx: &QueryCtx, spec: &Spec, args: &Args) -> Result<Rows, QueryError> {
+    let pks = target_pks(ctx, spec, args);
+    let handles: Vec<cairn_store::range_read::RangeReadHandle> = ctx
+        .ranges
+        .iter()
+        .filter(|h| match &pks {
+            Some(target_pks) => target_pks
+                .iter()
+                .any(|&pk| h.range().contains_key(PartitionKey(pk))),
+            None => true,
+        })
+        .cloned()
+        .collect();
+    let results: Vec<(u32, std::result::Result<Rows, QueryError>)> = futures::stream::iter(handles)
+        .map(|h| async move {
+            let range = h.range().id.0;
+            let snap = match h.snapshot() {
+                Ok(s) => s,
+                Err(e) => return (range, Err(QueryError::from(e))),
+            };
+            let got = match spec.name {
+                "sys_journal" => journal(ctx, &snap, args).await,
+                "sys_state" => state(ctx, &snap, args).await,
+                "sys_value" => value_refs(ctx, &snap, args).await,
+                "sys_promise" => promise(ctx, &snap, args).await,
+                "sys_artifact" => artifact(ctx, &snap, args).await,
+                "sys_log" => log(ctx, &snap, args).await,
+                "sys_vqueue_entry" => vqueue_entry(ctx, &snap, args).await,
+                "sys_delayed" => delayed(ctx, &snap).await,
+                "sys_timer" => timer(ctx, &snap, args).await,
+                "sys_stream" => stream(ctx, &snap, args).await,
+                "sys_stream_record" => stream_record(ctx, &snap, args).await,
+                "sys_promise_waiter" => promise_waiter(ctx, &snap, args).await,
+                "sys_outbox" => outbox(ctx, &snap, args).await,
+                "sys_inbound" => inbound(ctx, &snap).await,
+                "sys_attachment" => attachment(ctx, &snap, args).await,
+                "sys_span" => span(ctx, &snap, args).await,
+                "sys_object" => object(ctx, &snap, args).await,
+                other => Err(QueryError::Internal(format!("no table {other}"))),
+            };
+            (range, got)
+        })
+        .buffer_unordered(16)
+        .collect()
+        .await;
     let mut out = Vec::new();
-    for h in &ctx.ranges {
-        let range = h.range().id.0;
-        let snap = match h.snapshot() {
-            Ok(s) => s,
-            Err(e) => {
-                ctx.warn_partial(Some(range), &e);
-                continue;
-            }
-        };
-        let got = match spec.name {
-            "sys_journal" => journal(ctx, &snap, args).await,
-            "sys_state" => state(ctx, &snap, args).await,
-            "sys_value" => value_refs(ctx, &snap, args).await,
-            "sys_promise" => promise(ctx, &snap, args).await,
-            "sys_artifact" => artifact(ctx, &snap, args).await,
-            "sys_log" => log(ctx, &snap, args).await,
-            "sys_vqueue_entry" => vqueue_entry(ctx, &snap, args).await,
-            "sys_delayed" => delayed(ctx, &snap).await,
-            "sys_timer" => timer(ctx, &snap, args).await,
-            "sys_stream" => stream(ctx, &snap, args).await,
-            "sys_stream_record" => stream_record(ctx, &snap, args).await,
-            "sys_promise_waiter" => promise_waiter(ctx, &snap, args).await,
-            "sys_outbox" => outbox(ctx, &snap, args).await,
-            "sys_inbound" => inbound(ctx, &snap).await,
-            "sys_attachment" => attachment(ctx, &snap, args).await,
-            "sys_span" => span(ctx, &snap, args).await,
-            "sys_object" => object(ctx, &snap, args).await,
-            other => Err(QueryError::Internal(format!("no table {other}"))),
-        };
+    for (range, got) in results {
         match got {
             Ok(rows) => out.extend(rows),
             // An error of the query (cap, role) belongs to the whole query, not to one range.

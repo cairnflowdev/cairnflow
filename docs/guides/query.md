@@ -38,9 +38,15 @@ The query layer has two halves:
   Tests: `query_meta.rs::created_at_is_stable_across_transitions`,
   `cairn-engine/tests/derived_rebuild.rs::derived_region_rebuilds_to_same_bytes`.
 - **Q-4. The path chooser only uses the descriptors that are `readable` in that range.** The mark
-  `0x01 ‖ 0xFC` carries name + version; missing/different ⇒ `building`; that range takes the
-  fallback + an `indexing` warning. The fallback walks the range's hot region in chunks and charges
-  each chunk to the read budget before reading the next, so it never holds the hot region in memory.
+  `0x01 ‖ 0xFC` carries name + version plus the active code set (`code_<hex>=1`, backwards-compatible
+  with older parsers) so `query_build_step` skips sweeping the ~110 unused `QUERY_CODES` on every
+  leader change; missing/different ⇒ `building`; that range takes the fallback + an `indexing`
+  warning. During background build, `meta_and_status_rows_after` reads `Table::InvocationStatus`
+  and `Table::InvocationMeta` in one `Region::Hot` scan (falling back to `status_at(id)` only when a
+  large virtual object spans a chunk boundary). The fallback walks the range's hot region via a
+  single streaming `RangeScanIter` (`256 KiB` read-ahead, `max_fetch_tasks = 2`) in chunks and
+  charges each chunk to the read budget before reading the next, so it never holds the hot region in
+  memory.
   Tests: `query_meta.rs::adding_an_index_builds_in_background`,
   `::dropped_index_rows_are_swept`, `::query_index_rebuilds_after_split`,
   `cairn-query/tests/sql.rs::fallback_scan_stops_at_the_read_budget`.
@@ -78,16 +84,23 @@ The query layer has two halves:
   `::result_counts_against_the_pool`, `query_api.rs::query_budget_is_enforced`.
 
 - **Q-12. Ranges on other nodes run exactly the same leaf code, without duplicates and without
-  silently missing anything.** The coordinating node reads the ranges open on it (only handles
-  matching the id **and** the bounds of the current table — the parent of a split does not read
-  together with its children), sends the rest to the leading node through `POST
-  /internal/query/scan` (`remote::serve` runs `local_rows` like a local leaf), merges and cuts
-  `fetch`. A node not answering ⇒ `partial` + the range names; a descriptor of a different version
-  on a remote node ⇒ a metadata scan + `indexing`.
+  silently missing anything.** The coordinating node scans local ranges and streams concurrently
+  (sharing one `RangeSnapshot` per range in `complete()` and one `RangeScanIter` per stream with no
+  256-row re-seek; only handles matching the id **and** the bounds of the current table — the parent
+  of a split does not read together with its children), and in parallel sends the rest to leading
+  nodes through `POST /internal/query/scan` (negotiating compact binary encoding
+  `application/x-cairn-query-bin` with JSON fallback for older nodes; single-entity `Path::Point`
+  and keyed queries route by partition key via `RemoteScan::range_spans` to the single owning node).
+  `remote::serve` runs `local_rows` like a local leaf, then the coordinator merges and cuts `fetch`.
+  `SessionState` forks from a process-wide locked-down template (`BASE_STATE`) with a fresh per-query
+  `RuntimeEnv` and `CatalogProviderList`, and SQL is parsed once (`sql_check::parse_and_check`).
+  A node not answering ⇒ `partial` + the range names; a descriptor of a different version on a remote
+  node ⇒ a metadata scan + `indexing`.
   Cancelling a query (deadline, request dropped) releases every snapshot; the handle of a leader
   that stepped down never returns an old snapshot as a complete answer.
   Tests: `cairn-query/tests/sql.rs::query_spans_nodes_in_process`, `::remote_down_is_partial`,
   `::mixed_index_versions_report_indexing`, `::query_cancel_releases_snapshot`,
+  `::explain_keyed_table_does_zero_io`, `::pk_routing_skips_non_owning_remotes`,
   `cairn-server/tests/query_cluster.rs::query_spans_nodes`, `::query_during_split`,
   `::query_on_deposed_leader`.
 

@@ -854,6 +854,60 @@ impl<S: RangeStore> PartitionWriter<S> {
         Ok(out)
     }
 
+    /// Metadata rows from `after` (exclusive) on, at most `limit`, together with each
+    /// invocation's raw `Table::InvocationStatus` bytes when seen in the same `Region::Hot`
+    /// scan (because `Table::InvocationStatus` (`0x01`) sorts immediately before
+    /// `Table::InvocationMeta` (`0x1B`) under every partition key).
+    ///
+    /// Returns `None` for the status of any row whose `Table::InvocationStatus` lay before
+    /// `after` (e.g. a large virtual object spanning a chunk boundary) — callers fall back to
+    /// a point GET for those rows.
+    pub async fn meta_and_status_rows_after(
+        &self,
+        after: Option<&InvocationId>,
+        limit: usize,
+    ) -> Result<Vec<(InvocationId, bytes::Bytes, Option<bytes::Bytes>)>> {
+        let lo = match after {
+            Some(id) => {
+                let mut k = crate::query_index::meta_key(id);
+                k.push(0);
+                k
+            }
+            None => keyspace::entity(PartitionKey(0), Table::InvocationStatus, &[]),
+        };
+        let (_, hi) = keyspace::Region::Hot.bounds();
+        let mut s = self.scan_range(lo, hi, false).await?;
+        let mut out = Vec::with_capacity(limit.min(1024));
+        let mut cur_pk: Option<PartitionKey> = None;
+        let mut cur_statuses: crate::entropy::HashMap<InvocationId, bytes::Bytes> =
+            Default::default();
+        let status_cap = limit.saturating_mul(2).max(64);
+        while out.len() < limit {
+            let Some(kv) = s.next().await? else { break };
+            if let Some(id) = keyspace::parse_invocation_status(&kv.key) {
+                let pk = crate::partition_key_of(&id);
+                if cur_pk != Some(pk) {
+                    cur_statuses.clear();
+                    cur_pk = Some(pk);
+                }
+                if cur_statuses.len() < status_cap {
+                    cur_statuses.insert(id, kv.value);
+                }
+            } else if let Some(id) = crate::query_index::parse_meta_key(&kv.key) {
+                let pk = crate::partition_key_of(&id);
+                let status = if cur_pk == Some(pk) {
+                    cur_statuses.remove(&id)
+                } else {
+                    cur_statuses.clear();
+                    cur_pk = Some(pk);
+                    None
+                };
+                out.push((id, kv.value, status));
+            }
+        }
+        Ok(out)
+    }
+
     /// Metadata rows from `after` (exclusive) on, at most `limit` — the background build
     /// of the query indexes proceeds in chunks.
     pub async fn meta_rows_after(

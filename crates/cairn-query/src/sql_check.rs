@@ -104,10 +104,10 @@ fn refuse(why: impl Into<String>) -> QueryError {
     QueryError::Sql(why.into())
 }
 
-/// Parse `sql` like the DataFusion session and return the cost after CTE
-/// inlining. A query that does not parse, several statements, not a query, or
-/// one carrying a structure outside the allow list ⇒ a client error.
-pub fn query_cost(sql: &str) -> Result<Cost, QueryError> {
+/// Parse `sql` like the DataFusion session, check the AST allow-list and return
+/// both the parsed [`DFStatement`] and its cost after CTE inlining so callers do
+/// not need to parse the SQL string a second time.
+pub fn parse_and_check(sql: &str) -> Result<(DFStatement, Cost), QueryError> {
     let options = ConfigOptions::default();
     let dialect = dialect_from_str(options.sql_parser.dialect)
         .ok_or_else(|| refuse("unsupported SQL dialect"))?;
@@ -120,18 +120,18 @@ pub fn query_cost(sql: &str) -> Result<Cost, QueryError> {
     if statements.len() != 1 {
         return Err(refuse("send exactly one SQL statement"));
     }
+    let root = statements
+        .pop_front()
+        .ok_or_else(|| refuse("send exactly one SQL statement"))?;
     // `EXPLAIN [ANALYZE] [VERBOSE] <query>` wraps exactly one query: check the
     // inner query as usual (DataFusion accepts it before the AST checker;
     // `ANALYZE` executes the query — like running it).
-    let statement = match statements.pop_front() {
-        Some(DFStatement::Explain(e)) => *e.statement,
-        other => match other {
-            Some(s) => s,
-            None => return Err(refuse("send exactly one SQL statement")),
-        },
+    let inner = match &root {
+        DFStatement::Explain(e) => e.statement.as_ref(),
+        other => other,
     };
-    let query = match statement {
-        DFStatement::Statement(s) => match *s {
+    let query = match inner {
+        DFStatement::Statement(s) => match s.as_ref() {
             Statement::Query(q) => q,
             _ => return Err(refuse("only SELECT queries are allowed")),
         },
@@ -142,8 +142,15 @@ pub fn query_cost(sql: &str) -> Result<Cost, QueryError> {
         normalize: options.sql_parser.enable_ident_normalization,
     };
     let mut scopes = Vec::new();
-    let (cost, _) = checker.query(&query, &mut scopes)?;
-    Ok(cost)
+    let (cost, _) = checker.query(query, &mut scopes)?;
+    Ok((root, cost))
+}
+
+/// Parse `sql` like the DataFusion session and return the cost after CTE
+/// inlining. A query that does not parse, several statements, not a query, or
+/// one carrying a structure outside the allow list ⇒ a client error.
+pub fn query_cost(sql: &str) -> Result<Cost, QueryError> {
+    parse_and_check(sql).map(|(_, cost)| cost)
 }
 
 struct Checker {

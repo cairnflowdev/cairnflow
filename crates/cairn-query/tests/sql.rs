@@ -4256,3 +4256,117 @@ async fn sys_state_warns_when_scope_omitted_but_scoped_object_exists() -> Result
     ensure!(strings(&out.batches, 1) == vec!["chat-1".to_string()]);
     Ok(())
 }
+
+/// **Lazy `KeyedTable` (`CairnKeyedExec`)**: `EXPLAIN` over a keyed table does zero store
+/// or remote I/O (`WP-16`).
+#[tokio::test]
+async fn explain_keyed_table_does_zero_io() -> Result<()> {
+    let fx = fixture(12, mixed).await?;
+    let id = fx.truth[0].id.clone();
+    let ctx = fx.ctx(TenantScope::All);
+    let stats = ctx.stats.clone();
+    let out = run(
+        ctx,
+        &format!("EXPLAIN SELECT index, ty FROM sys_journal WHERE id = '{id}' LIMIT 5"),
+        Limits::default(),
+    )
+    .await?;
+    ensure!(out.read == 0, "EXPLAIN read {} units", out.read);
+    ensure!(
+        stats.snapshot() == (0, 0, 0),
+        "EXPLAIN touched store: {:?}",
+        stats.snapshot()
+    );
+    let plan = strings(&out.batches, 1).join("\n");
+    ensure!(
+        plan.contains("CairnKeyedExec: table=sys_journal") && plan.contains("fetch=5"),
+        "expected lazy CairnKeyedExec with fetch pushdown in EXPLAIN:\n{plan}"
+    );
+    Ok(())
+}
+
+/// **Partition-key routing (`WP-16`)**: when remote nodes expose `range_spans`, point
+/// `sys_invocation` queries (`id = ...`) and keyed entity queries (`sys_journal WHERE id = ...`)
+/// contact only the single owning node and skip every non-owning remote.
+#[tokio::test]
+async fn pk_routing_skips_non_owning_remotes() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingRemote {
+        node: String,
+        handles: Vec<RangeReadHandle>,
+        ranges: Vec<u32>,
+        spans: Vec<(u32, u64, u64)>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl cairn_query::remote::RemoteScan for CountingRemote {
+        fn node(&self) -> &str {
+            &self.node
+        }
+        fn ranges(&self) -> &[u32] {
+            &self.ranges
+        }
+        fn range_spans(&self) -> &[(u32, u64, u64)] {
+            &self.spans
+        }
+        async fn scan(
+            &self,
+            req: cairn_query::remote::ScanRequest,
+        ) -> Result<cairn_query::remote::ScanResponse, QueryError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            cairn_query::remote::serve(self.handles.clone(), req).await
+        }
+    }
+
+    let fx = fixture(12, mixed).await?;
+    let mut calls = Vec::new();
+    let mut remotes: Vec<Arc<dyn cairn_query::remote::RemoteScan>> = Vec::new();
+    let handles = fx.ctx(TenantScope::All).ranges;
+    for (i, h) in handles.iter().enumerate() {
+        let r = h.range();
+        let c = Arc::new(AtomicUsize::new(0));
+        calls.push((r.id.0, c.clone()));
+        remotes.push(Arc::new(CountingRemote {
+            node: format!("node-{i}"),
+            handles: vec![h.clone()],
+            ranges: vec![r.id.0],
+            spans: vec![(r.id.0, r.start, r.end)],
+            calls: c,
+        }));
+    }
+    let id = fx.truth[0].id.clone();
+    // 1. Point lookup on `sys_invocation` hits exactly 1 remote node.
+    let ctx = QueryCtx::new(TenantScope::All, Vec::new()).with_remotes(remotes.clone());
+    let out = run(
+        ctx,
+        &format!("SELECT id FROM sys_invocation WHERE id = '{id}'"),
+        Limits::default(),
+    )
+    .await?;
+    ensure!(strings(&out.batches, 0) == vec![id.clone()]);
+    let total_point: usize = calls.iter().map(|(_, c)| c.load(Ordering::Relaxed)).sum();
+    ensure!(
+        total_point == 1,
+        "expected exactly 1 remote call for point sys_invocation, got {total_point}"
+    );
+
+    // 2. Keyed lookup on `sys_journal` hits exactly 1 remote node.
+    for (_, c) in &calls {
+        c.store(0, Ordering::Relaxed);
+    }
+    let ctx = QueryCtx::new(TenantScope::All, Vec::new()).with_remotes(remotes);
+    let _out = run(
+        ctx,
+        &format!("SELECT index FROM sys_journal WHERE id = '{id}'"),
+        Limits::default(),
+    )
+    .await?;
+    let total_keyed: usize = calls.iter().map(|(_, c)| c.load(Ordering::Relaxed)).sum();
+    ensure!(
+        total_keyed == 1,
+        "expected exactly 1 remote call for keyed sys_journal, got {total_keyed}"
+    );
+    Ok(())
+}

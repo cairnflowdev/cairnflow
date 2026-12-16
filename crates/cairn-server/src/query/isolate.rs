@@ -831,6 +831,7 @@ mod tests {
                 Target {
                     node: "n2".into(),
                     ranges: vec![3, 4],
+                    spans: Vec::new(),
                 },
                 Serve::Far(remote),
             )],

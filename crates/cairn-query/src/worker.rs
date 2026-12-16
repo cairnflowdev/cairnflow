@@ -85,6 +85,9 @@ pub const MAX_KEYED_ARGS: usize = 16;
 pub struct Target {
     pub node: String,
     pub ranges: Vec<u32>,
+    /// Optional `(range_id, start_pk, end_pk)` bounds for single-owner PK routing.
+    #[serde(default)]
+    pub spans: Vec<(u32, u64, u64)>,
 }
 
 /// The query the child must run.
@@ -740,6 +743,7 @@ struct ParentRemote {
     target: u32,
     node: String,
     ranges: Vec<u32>,
+    spans: Vec<(u32, u64, u64)>,
 }
 
 #[async_trait::async_trait]
@@ -750,6 +754,10 @@ impl RemoteScan for ParentRemote {
 
     fn ranges(&self) -> &[u32] {
         &self.ranges
+    }
+
+    fn range_spans(&self) -> &[(u32, u64, u64)] {
+        &self.spans
     }
 
     async fn scan(&self, req: ScanRequest) -> Result<ScanResponse, QueryError> {
@@ -797,6 +805,7 @@ async fn answer(job: Job, link: Arc<Link>) -> Result<WorkerAnswer, QueryError> {
                 target: i as u32,
                 node: t.node,
                 ranges: t.ranges,
+                spans: t.spans,
             }) as Arc<dyn RemoteScan>
         })
         .collect();
