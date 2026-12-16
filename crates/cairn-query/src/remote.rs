@@ -176,12 +176,17 @@ pub(crate) async fn fan_out_pks(
     let mut asks = Vec::new();
     for r in &ctx.remotes {
         let target_ranges: Vec<u32> = match pks {
-            Some(target_pks) if !r.range_spans().is_empty() => r
-                .range_spans()
-                .iter()
-                .filter(|&&(_, start, end)| target_pks.iter().any(|&pk| pk >= start && pk <= end))
-                .map(|&(id, _, _)| id)
-                .collect(),
+            Some(target_pks)
+                if !r.range_spans().is_empty() && r.range_spans().len() == r.ranges().len() =>
+            {
+                r.range_spans()
+                    .iter()
+                    .filter(|&&(_, start, end)| {
+                        target_pks.iter().any(|&pk| pk >= start && pk <= end)
+                    })
+                    .map(|&(id, _, _)| id)
+                    .collect()
+            }
             _ => r.ranges().to_vec(),
         };
         if target_ranges.is_empty() {

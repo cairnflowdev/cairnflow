@@ -371,6 +371,7 @@ impl LeaseKeeper {
             retired,
             wal: self.released_wal(),
             held: self.wal.segments.clone(),
+            wal_clean: self.wal_clean,
             data: self.data,
         }
     }

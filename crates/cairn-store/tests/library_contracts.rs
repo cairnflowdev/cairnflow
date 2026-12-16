@@ -1768,7 +1768,7 @@ async fn g28_clone_after_full_compaction_references_no_deleted_bytes() -> Result
 /// **G24**: a compaction requested through `Admin::submit_compaction`
 /// (`ObjectStores::submit_full_compaction`) is **not** signalled to anything in the
 /// process — it sits in `Submitted` until the coordinator's next poll
-/// (`DEFAULT_POLLS.compactor` = 1 h). `Db::wake_compactor` (fork) raises the `l0_flushed`
+/// (`DEFAULT_POLLS.compactor` = 1 h). `Db::wake_compactor` (fork) raises the `external_wake`
 /// signal: the coordinator re-reads the compaction state as on a poll and runs the
 /// compaction at once. The tenant purge (phase B) calls it right after requesting a full
 /// compaction.
@@ -2348,10 +2348,10 @@ async fn g34_embedded_compaction_skips_compactions_ledger_on_l0() -> Result<()> 
     Ok(())
 }
 
-/// **WP-09**: the prefix bloom filter (`_bf:p=cairn_pk_tbl:wh=0`) skips unrelated L0 SSTs on
+/// Prefix bloom filter (`_bf:p=cairn_pk_tbl:wh=0`) skips unrelated L0 SSTs on
 /// `scan_prefix` for a single invocation's journal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn wp09_prefix_bloom_skips_unrelated_l0_ssts_on_scan_prefix() -> Result<()> {
+async fn prefix_bloom_skips_unrelated_l0_ssts_on_scan_prefix() -> Result<()> {
     let raw: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let sem = Arc::new(tokio::sync::Semaphore::new(4));
     let _pause = Arc::clone(&sem).acquire_many_owned(4).await?;

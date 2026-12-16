@@ -322,7 +322,7 @@ pub fn block_cache_policy() -> slatedb::BlockCachePolicy {
 pub const MIN_FILTER_KEYS: u32 = 64;
 
 /// Extracts the `(region, owner_pk, table)` prefix (10 bytes for `0x00`/`0x02`) or
-/// `(region, index)` prefix (2 bytes for `0x01`) for SlateDB prefix bloom filters (WP-09).
+/// `(region, index)` prefix (2 bytes for `0x01`) for SlateDB prefix bloom filters.
 ///
 /// Satisfies both [`slatedb::PrefixExtractor`] invariants:
 /// - `Point(k)` depends only on byte 0 and `len >= n`;

@@ -255,6 +255,9 @@ impl RangeSpawner {
                         }
                         Plan::Gone => return Err(gone()),
                         Plan::Resolve(_) => {
+                            // A rollback or rollforward may span a cluster upgrade; re-read
+                            // `cluster-version` fresh before opening the Db.
+                            prefetched_cv = None;
                             let intent = me
                                 .cluster
                                 .range(partition)
@@ -461,7 +464,13 @@ impl RangeSpawner {
                             "range migrated"
                         );
                     }
-                    let engine = Engine::open_in_range(writer, me.cluster.clone(), range).await?;
+                    let engine = Engine::open_in_range_with_running_index(
+                        writer,
+                        me.cluster.clone(),
+                        range,
+                        running_index,
+                    )
+                    .await?;
                     Ok::<_, EngineError>(engine)
                 }
                 .await;

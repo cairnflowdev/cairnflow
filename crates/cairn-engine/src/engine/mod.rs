@@ -258,20 +258,45 @@ impl<S: RangeStore> Engine<S> {
         Self::open_in_range(writer, cluster, range).await
     }
 
+    /// Single-node open with explicit gate 17 (`index/running`) flag (primarily for tests).
+    pub async fn open_with_running_index(
+        writer: PartitionWriter<S>,
+        running_index: bool,
+    ) -> Result<Self> {
+        let cluster = ClusterConfig::single();
+        let range = cluster.range(writer.partition()).unwrap_or(RangeEntry {
+            start: 1,
+            end: 0,
+            ..RangeEntry::new(0, 0, writer.partition())
+        });
+        Self::open_in_range_with_running_index(writer, cluster, range, running_index).await
+    }
+
     /// Opens an engine for exactly range `range` — the engine's range is fixed from here on.
     ///
-    /// **The derived zone is guaranteed to match before returning**: the
-    /// `DERIVED_READY` mark must be exactly this range's `(range_id, gen)`;
-    /// missing or mismatched ⇒ rebuilt from the hot entity zone right here. A
-    /// range newly born from a split or merge (gen changed) always goes through
-    /// this path — no shortcut serves a Db whose index belongs to another Db.
+    /// Leaves gate 17 (`index/running`) off; callers that know the cluster version should use
+    /// [`Self::open_in_range_with_running_index`] so `0x01 ‖ 0xFB` is only written once gate 17
+    /// is enabled.
     pub async fn open_in_range(
-        mut writer: PartitionWriter<S>,
+        writer: PartitionWriter<S>,
         cluster: ClusterConfig,
         range: RangeEntry,
     ) -> Result<Self> {
+        Self::open_in_range_with_running_index(writer, cluster, range, false).await
+    }
+
+    /// Opens an engine for `range` with explicit gate 17 (`index/running`) state so
+    /// `0x01 ‖ 0xFB` (`RunningReady`) is backfilled and stamped **only** once gate 17 is ON.
+    pub async fn open_in_range_with_running_index(
+        mut writer: PartitionWriter<S>,
+        cluster: ClusterConfig,
+        range: RangeEntry,
+        running_index: bool,
+    ) -> Result<Self> {
         let marker = format!("range={} gen={}", range.id.0, range.gen);
-        let rebuilt = writer.ensure_derived(marker.as_bytes()).await?;
+        let rebuilt = writer
+            .ensure_derived_with_running_index(marker.as_bytes(), running_index)
+            .await?;
         if let Some(r) = &rebuilt {
             tracing::info!(
                 range = range.id.0,
@@ -337,7 +362,7 @@ impl<S: RangeStore> Engine<S> {
             queues_dlq: false,
             queues_coalesce: false,
             outputs_bulk: false,
-            running_index: false,
+            running_index,
             sealed_fresh: Vec::new(),
             sealed_old_bytes: 0,
             value_store: None,
@@ -797,6 +822,12 @@ impl<S: RangeStore> Engine<S> {
             if let Some((s, at)) = self.status_at(&id).await? {
                 let p = cairn_store::query_index::Placement::new(s.class(), at.unwrap_or(0), &old);
                 muts.query_event_with(self.query_indexes, &id, &old, Some(p), None);
+                if matches!(
+                    s,
+                    InvocationStatus::Completed(crate::InvocationOutput::Bulk { .. })
+                ) {
+                    muts.clear_invocation_output(&id);
+                }
             }
         }
         // Metadata and status in the same commit as entry 0.

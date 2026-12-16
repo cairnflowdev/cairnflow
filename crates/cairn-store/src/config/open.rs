@@ -105,6 +105,7 @@ impl ObjectStores {
                 max_fetch_tasks: COMPACTION_MAX_FETCH_TASKS,
                 bytes_to_fetch: COMPACTION_BYTES_TO_FETCH,
                 compression_codec: Some(slatedb::config::CompressionCodec::Lz4),
+                min_filter_keys: MIN_FILTER_KEYS,
                 ..Default::default()
             }),
             // Consolidate sorted runs when count reaches 4 so cold point reads and scans
@@ -118,7 +119,7 @@ impl ObjectStores {
             // no tombstone. A full compaction of a tenant purge must rewrite. Off is SlateDB's
             // default; cairn sets it so a change of default cannot turn it on.
             enable_trivial_move: false,
-            // RFC 0005 (WP-06): keep routine scheduler compactions in memory on the embedded
+            // RFC 0005: keep routine scheduler compactions in memory on the embedded
             // coordinator+executor (0 `.compactions` PUT/GETs per compaction) while keeping
             // external `Admin::submit_compaction` jobs (`tenant_purge`, `lineage`) on the
             // `.compactions` ledger. Long-running local jobs spill to `.compactions` after
@@ -207,6 +208,7 @@ impl ObjectStores {
                     Arc::clone(&self.db_cache) as Arc<dyn DbCache>,
                     u64::from(range),
                 )
+                .with_shared_clone_cache(true)
                 .with_block_cache_policy(block_cache_policy())
                 .with_metrics_recorder(
                     Arc::clone(&stats) as Arc<dyn slatedb_common::metrics::MetricsRecorder>
@@ -384,6 +386,7 @@ impl ObjectStores {
                 Arc::clone(&self.db_cache) as Arc<dyn DbCache>,
                 u64::from(range),
             )
+            .with_shared_clone_cache(true)
             .with_reader_mode(DbReaderMode::FollowLatest)
             .with_options(DbReaderOptions {
                 manifest_poll_interval: stream_manifest_poll(poll),
@@ -414,6 +417,7 @@ impl ObjectStores {
                 Arc::clone(&self.db_cache) as Arc<dyn DbCache>,
                 u64::from(range),
             )
+            .with_shared_clone_cache(true)
             .with_reader_mode(DbReaderMode::FollowLatest)
             .with_options(DbReaderOptions {
                 manifest_poll_interval: poll,

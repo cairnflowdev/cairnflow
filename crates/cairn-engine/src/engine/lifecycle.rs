@@ -182,10 +182,17 @@ impl<S: RangeStore> Engine<S> {
             InvocationStatus::decode(status.clone()),
         ) {
             let cache_blocks = (len as usize) <= crate::BULK_OUTPUT_CACHE_MAX;
-            if let Some(bytes) = self.writer.invocation_output(id, cache_blocks).await? {
-                status =
-                    InvocationStatus::Completed(crate::InvocationOutput::Inline(bytes)).encode(at);
-            }
+            let bytes = self
+                .writer
+                .invocation_output(id, cache_blocks)
+                .await?
+                .ok_or_else(|| {
+                    cairn_store::StoreError::Io(format!(
+                        "missing bulk output row for archived invocation {}",
+                        cairn_store::id_hex(id)
+                    ))
+                })?;
+            status = InvocationStatus::Completed(crate::InvocationOutput::Inline(bytes)).encode(at);
         }
         let chain = self
             .writer
@@ -662,9 +669,9 @@ impl<S: RangeStore> Engine<S> {
 
     /// Manual purge through the admin API. Only invocations that have finished for good.
     pub async fn purge_now(&mut self, id: &InvocationId) -> Result<PurgeOutcome> {
-        match self.status(id).await? {
+        match self.status_at(id).await? {
             None => Ok(PurgeOutcome::NotFound),
-            Some(s) if !s.is_terminal() => Ok(PurgeOutcome::StillRunning),
+            Some((s, _)) if !s.is_terminal() => Ok(PurgeOutcome::StillRunning),
             Some(_) => {
                 self.purge(id, None).await?;
                 Ok(PurgeOutcome::Purged)

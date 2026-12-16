@@ -4258,7 +4258,7 @@ async fn sys_state_warns_when_scope_omitted_but_scoped_object_exists() -> Result
 }
 
 /// **Lazy `KeyedTable` (`CairnKeyedExec`)**: `EXPLAIN` over a keyed table does zero store
-/// or remote I/O (`WP-16`).
+/// or remote I/O.
 #[tokio::test]
 async fn explain_keyed_table_does_zero_io() -> Result<()> {
     let fx = fixture(12, mixed).await?;
@@ -4285,7 +4285,7 @@ async fn explain_keyed_table_does_zero_io() -> Result<()> {
     Ok(())
 }
 
-/// **Partition-key routing (`WP-16`)**: when remote nodes expose `range_spans`, point
+/// **Partition-key routing**: when remote nodes expose `range_spans`, point
 /// `sys_invocation` queries (`id = ...`) and keyed entity queries (`sys_journal WHERE id = ...`)
 /// contact only the single owning node and skip every non-owning remote.
 #[tokio::test]

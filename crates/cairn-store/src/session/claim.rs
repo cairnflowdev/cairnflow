@@ -84,6 +84,11 @@ pub(super) struct PendingRelease {
     /// not" decision in `wal` only holds for exactly these segments
     /// ([`Session::reclaim_wal`]).
     pub(super) held: Vec<owner::WalSegment>,
+    /// True when the keeper flushed every frame up to `wal.floor_id` to L0 and did not
+    /// rotate its live shared WAL log (`seal_and_release`); the CAS-miss fallback in
+    /// `write_release` must keep `wal_segments = []` instead of re-inserting an unrotated
+    /// live log segment.
+    pub(super) wal_clean: bool,
     /// The range's `data=` — a release does not change the data version.
     pub(super) data: Option<u32>,
 }

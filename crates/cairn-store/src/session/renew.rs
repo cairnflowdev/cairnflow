@@ -1199,28 +1199,37 @@ pub(super) async fn write_release(inner: &Inner, p: u32, r: &PendingRelease) -> 
             if o.record.session == r.session && o.record.term == r.term && !o.record.released =>
         {
             let mut record = record;
-            // A segment of **this very incarnation** that the keeper does not know can only be
-            // the keeper's own ambiguous segment add: a record with the same session + term is
-            // only written by this keeper, and the keeper knows every other segment add it
-            // made. That acquisition failed right after its CAS — before the first frame —, so
-            // the log has no frame of the range under that segment: drop it. Keeping it would
-            // make the release dirty, pointing at the node's **live** log, and since the keeper
-            // has no `shared` yet it does not rotate — the taker seals it and the whole node
-            // fail-stops. Unknown segments of other incarnations are kept.
-            let mut segments: Vec<_> = o
-                .record
-                .wal_segments
-                .iter()
-                .filter(|s| s.log.session != r.session || r.held.contains(s))
-                .cloned()
-                .collect();
-            for s in &record.wal_segments {
-                if !segments.contains(s) {
-                    segments.push(s.clone());
+            if r.wal_clean {
+                // Every WAL frame up to `wal_floor_id` was durably flushed to L0 before
+                // sealing, and `seal_and_release` intentionally did not rotate this node's
+                // live shared WAL log. Keep `wal_segments = []` so a CAS retry never
+                // publishes an unrotated live log segment (which would cause the next taker
+                // to seal our active shared log and fail-stop this healthy node).
+                record.wal_segments.clear();
+            } else {
+                // A segment of **this very incarnation** that the keeper does not know can only be
+                // the keeper's own ambiguous segment add: a record with the same session + term is
+                // only written by this keeper, and the keeper knows every other segment add it
+                // made. That acquisition failed right after its CAS — before the first frame —, so
+                // the log has no frame of the range under that segment: drop it. Keeping it would
+                // make the release dirty, pointing at the node's **live** log, and since the keeper
+                // has no `shared` yet it does not rotate — the taker seals it and the whole node
+                // fail-stops. Unknown segments of other incarnations are kept.
+                let mut segments: Vec<_> = o
+                    .record
+                    .wal_segments
+                    .iter()
+                    .filter(|s| s.log.session != r.session || r.held.contains(s))
+                    .cloned()
+                    .collect();
+                for s in &record.wal_segments {
+                    if !segments.contains(s) {
+                        segments.push(s.clone());
+                    }
                 }
+                segments.sort_by_key(|s| s.first_wal_id);
+                record.wal_segments = segments;
             }
-            segments.sort_by_key(|s| s.first_wal_id);
-            record.wal_segments = segments;
             record.wal_floor_id = record.wal_floor_id.max(o.record.wal_floor_id);
             owner::write_owner(&inner.store, &inner.prefix, range, &record, Some(o.version))
                 .await

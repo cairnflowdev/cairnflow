@@ -607,7 +607,7 @@ pub(crate) async fn local(ctx: &QueryCtx, spec: &Spec, args: &Args) -> Result<Ro
         })
         .cloned()
         .collect();
-    let results: Vec<(u32, std::result::Result<Rows, QueryError>)> = futures::stream::iter(handles)
+    let mut stream = futures::stream::iter(handles)
         .map(|h| async move {
             let range = h.range().id.0;
             let snap = match h.snapshot() {
@@ -636,14 +636,13 @@ pub(crate) async fn local(ctx: &QueryCtx, spec: &Spec, args: &Args) -> Result<Ro
             };
             (range, got)
         })
-        .buffer_unordered(16)
-        .collect()
-        .await;
+        .buffer_unordered(16);
     let mut out = Vec::new();
-    for (range, got) in results {
+    while let Some((range, got)) = stream.next().await {
         match got {
             Ok(rows) => out.extend(rows),
             // An error of the query (cap, role) belongs to the whole query, not to one range.
+            // Returning immediately drops the stream and cancels remaining local scans.
             Err(e @ (QueryError::Budget(_) | QueryError::Sql(_))) => return Err(e),
             Err(e) => ctx.warn_partial(Some(range), &e),
         }

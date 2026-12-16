@@ -95,8 +95,9 @@ Both `tenant_purge` (`crates/cairn-server/src/tenant_purge.rs`) and auto-split l
 `ObjectStores::submit_full_compaction` → `Admin::submit_compaction`, wake the compactor via
 `Db::wake_compactor`, and poll `ObjectStores::full_compaction_done` against `.compactions`:
 
-1. `Db::wake_compactor` raises `l0_flushed`, triggering `handle_ticker()` which refreshes
-   `.compactions` and `.manifest`.
+1. `Db::wake_compactor` raises a dedicated `external_wake` signal (separate from `l0_flushed`,
+   which skips `.compactions`), triggering `handle_ticker()` to refresh `.compactions` and
+   `.manifest`.
 2. `maybe_validate_submitted_compactions` checks `Submitted` (and any reclaimed/unclaimed
    `Scheduled`) entries from `.compactions`. Destination and L0-segment conflict checks span **both**
    `.compactions` and `local_jobs`: if a local job owns the destination, the external job stays

@@ -1367,23 +1367,33 @@ async fn index_rows(
     let stop = plan.fetch.filter(|_| same_axis);
     let descending_scan = !plan.order.descending();
     let stream_bounds = streams(ix, plan, &tenants);
+    let n_streams = stream_bounds.len().clamp(1, 8);
     let mut per_stream = futures::stream::iter(stream_bounds)
         .map(|(lo, hi)| async move {
             ctx.stats
                 .seeks
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            // Keep one `DbIterator` open across chunks (WP-16) instead of closing and
-            // re-seeking every 256 rows.
+            // Keep one `DbIterator` open across chunks instead of closing and re-seeking
+            // every 256 rows.
             let mut it = snap.scan_iter(lo, hi, descending_scan, true).await?;
             let mut found = 0usize;
             let mut stream_out = Vec::new();
             loop {
+                ctx.charge(0, 0)?;
+                let rem = ctx.read_budget.saturating_sub(ctx.stats.units()) as usize;
                 // A stream that can stop at `fetch`: the first chunk is exactly that
-                // big (the newest page reads `n` rows per stream), later chunks are full size.
-                let want = match stop {
+                // big (the newest page reads `n` rows per stream), later chunks are full size,
+                // capped by a fair share of the remaining read budget across concurrent streams.
+                let base = match stop {
                     Some(n) if found == 0 => n.clamp(1, BATCH),
                     _ => BATCH,
                 };
+                let budget_cap = if rem < BATCH.saturating_mul(n_streams) {
+                    (rem / n_streams).saturating_add(1)
+                } else {
+                    BATCH
+                };
+                let want = base.min(budget_cap);
                 let batch = it.next_batch(want).await?;
                 ctx.charge(batch.len() as u64, 0)?;
                 for (k, v) in &batch {
@@ -1462,12 +1472,14 @@ async fn fallback_rows(
     let mut scanned = 0usize;
     let mut out = Vec::new();
     loop {
+        ctx.charge(0, 0)?;
         let rem = ctx.read_budget.saturating_sub(ctx.stats.units()) as usize;
         // When many ranges scan concurrently under a tight budget, split the
-        // per-batch cap across ranges so total rows read stay within one `BATCH`
-        // past `read_budget`.
-        let budget_cap = if rem < BATCH {
-            (rem / n_ranges.max(1)).saturating_add(1)
+        // per-batch cap across active ranges so total rows read stay bounded near
+        // `read_budget` rather than overshooting by `n_ranges * BATCH`.
+        let active_ranges = n_ranges.clamp(1, 16);
+        let budget_cap = if rem < BATCH.saturating_mul(active_ranges) {
+            (rem / active_ranges).saturating_add(1)
         } else {
             BATCH
         };

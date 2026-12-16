@@ -11,8 +11,6 @@
 # call site", which a grep cannot see.
 
 1 crates/cairn-server/src/split/ops.rs      `EngineHandle::flush_memtable` — bounded by FLUSH_MEMTABLE_BOUND in the actor (dispatch)
-1 crates/cairn-server/src/split/merge.rs    `EngineHandle::flush_memtable` — bounded by FLUSH_MEMTABLE_BOUND in the actor (dispatch)
-2 crates/cairn-server/src/tenant_purge.rs   `EngineHandle::flush_memtable` (tenant purge: flush before requesting a full compaction, in the runner and in the internal route) — bounded by FLUSH_MEMTABLE_BOUND in the actor (dispatch)
 2 crates/cairn-server/src/node/spawner.rs   `seal_failed_open` (flush + `close`) — inside an outer `timeout(seal_timeout)`
 2 crates/cairn-store/src/writer/store.rs    `RangeStore::flush` and `RangeStore::close_no_flush` default — called only by `PartitionWriter::{flush_memtable, seal, abandon}` (bounded at the actor by `FLUSH_MEMTABLE_BOUND`, `seal_timeout`, or `ABANDON_CLOSE_BOUND`)
 1 crates/cairn-store/src/config/tuning.rs   `CountedDbCache::close` — in-memory `DbCache` trait delegation (no object-store I/O)

@@ -1,6 +1,6 @@
 // Copyright (c) The Cairnflow Authors
 // SPDX-License-Identifier: BUSL-1.1
-//! Regression tests for WP-01: `drive_bidi` must not force redundant WAL syncs
+//! Regression tests for `drive_bidi`: must not force redundant WAL syncs
 //! when nothing is being sent to the SDK (`out.is_empty()` on turn end or
 //! `tail.is_empty()` in `Step::Again`).
 //!
@@ -304,7 +304,7 @@ async fn bidi_echo_overlaps_final_wal_put_with_read_fence() -> Result<()> {
             "invoke failed: {code} {out}"
         );
         // Old code: PUT#1 (60) + PUT#2 at sdk.rs:1295 (60) + read_fence GET (60) >= 180 ms.
-        // WP-01:    PUT#1 (60) + max(PUT#2, read_fence GET) (60)                 ~= 125 ms.
+        // Optimized: PUT#1 (60) + max(PUT#2, read_fence GET) (60)                 ~= 125 ms.
         ensure!(
             elapsed < Duration::from_millis(160),
             "BIDI echo took {elapsed:?} (expected < 160ms; old code serialized final PUT and read_fence ~185ms)"
@@ -382,7 +382,7 @@ async fn bidi_run3_under_concurrency_skips_empty_step_again_sync() -> Result<()>
         durations.sort();
         let median = durations[durations.len() / 2];
         // Old code: ~8-9 WAL sync cycles at 50ms + serial read_fence => median ~785ms.
-        // WP-01:    ~5 WAL sync cycles overlapped with read_fence    => median ~505ms.
+        // Optimized: ~5 WAL sync cycles overlapped with read_fence    => median ~505ms.
         ensure!(
             median < Duration::from_millis(580),
             "concurrent BIDI run3 median {median:?} too slow (all={durations:?}); empty Step::Again/end sync still blocking"

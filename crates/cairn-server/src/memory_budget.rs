@@ -1,6 +1,6 @@
 // Copyright (c) The Cairnflow Authors
 // SPDX-License-Identifier: BUSL-1.1
-//! Unified node-wide RAM budget (`--memory-budget`, WP-17).
+//! Unified node-wide RAM budget (`--memory-budget`).
 //!
 //! Splits a single operator-supplied (or `auto`-detected at 70% of cgroup/host RAM)
 //! memory budget across the node's seven bounded caches and scales
@@ -41,7 +41,7 @@ impl MemoryBudget {
     /// least [`MIN_MEMORY_BUDGET_BYTES`]).
     pub fn from_bytes(total_bytes: u64) -> Self {
         let total = total_bytes.max(MIN_MEMORY_BUDGET_BYTES);
-        let pct = |p: u64| total.saturating_mul(p) / 100;
+        let pct = |p: u64| ((u128::from(total) * u128::from(p)) / 100) as u64;
         let replay_ram_bytes = pct(20);
         let stream_ram_bytes = pct(10);
         let artifact_cache_bytes = pct(10);
@@ -74,8 +74,8 @@ impl MemoryBudget {
     /// (falling back to 1 GiB if OS memory reporting returns 0).
     pub fn auto() -> Self {
         let detected = detect_available_ram_bytes().unwrap_or(1 << 30);
-        let target = detected.saturating_mul(AUTO_RAM_PERCENT) / 100;
-        Self::from_bytes(target.max(256 << 20))
+        let target = ((u128::from(detected) * u128::from(AUTO_RAM_PERCENT)) / 100) as u64;
+        Self::from_bytes(target.max(MIN_MEMORY_BUDGET_BYTES))
     }
 
     /// Per-range `Settings::max_unflushed_bytes` derived from the 5% node-wide
@@ -156,6 +156,9 @@ pub fn parse_size_bytes(raw: &str) -> Result<u64, String> {
             return Err(format!("invalid memory size {raw:?}"));
         }
         let val = f * (mult as f64);
+        if val < 1.0 {
+            return Err(format!("memory size {raw:?} must be at least 1 byte"));
+        }
         if val >= (u64::MAX as f64) {
             return Err(format!("memory size {raw:?} overflows u64"));
         }

@@ -189,10 +189,9 @@ pub fn check_sql_text(sql: &str) -> Result<(), QueryError> {
     Ok(())
 }
 
-/// Layer (2) of [`check_sql`]: on the AST, after CTE inlining. Parses and walks
+/// Layer (2) of [`check_sql`]: on the AST, after CTE inlining. Parses once and walks
 /// recursively — runs on a large-stack thread (the query runtime or the child
 /// process), not on the ingress thread.
-/// Layer (2) of [`check_sql`]: parse once and validate the AST cost caps.
 fn check_sql_ast(sql: &str) -> Result<(), QueryError> {
     check_and_parse_ast(sql).map(|_| ())
 }

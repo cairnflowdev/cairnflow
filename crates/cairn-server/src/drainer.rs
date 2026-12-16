@@ -1117,12 +1117,14 @@ impl Drainer {
     /// started after the call** to finish. Releases the engine while waiting; bounded like
     /// [`Self::wait_for`].
     pub async fn wait_full_pass(&self, engine: &mut Lease) -> bool {
-        let outbox_target = self.passes_started.get() + 1;
+        // Wait for an inbound pass started after this call first, then wait for an outbox/signal
+        // pass started after that inbound pass completes, preserving inbound -> outbox causality
+        // (e.g. `Reply` rows enqueued by `drain_inbound`).
         let inbound_target = self.inbound_started.get() + 1;
-        self.nudge();
-        let mut rx_out = self.passes_done.subscribe();
+        self.nudge_inbound();
         let mut rx_in = self.inbound_done.subscribe();
-        let reached = async move {
+        let mut rx_out = self.passes_done.subscribe();
+        let reached = async {
             loop {
                 if *rx_in.borrow_and_update() >= inbound_target {
                     break;
@@ -1131,6 +1133,8 @@ impl Drainer {
                     return false;
                 }
             }
+            let outbox_target = self.passes_started.get() + 1;
+            self.nudge_outbox();
             loop {
                 if *rx_out.borrow_and_update() >= outbox_target {
                     return true;
