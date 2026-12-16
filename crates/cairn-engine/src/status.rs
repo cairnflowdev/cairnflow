@@ -37,6 +37,7 @@ pub enum InvocationStatus {
 }
 
 const RUNNING: u8 = 0;
+const _: () = assert!(RUNNING == cairn_store::keys::STATUS_RUNNING);
 const COMPLETED: u8 = 1;
 const SUSPENDED: u8 = 2;
 const FAILED: u8 = 3;

@@ -326,6 +326,9 @@ pub struct PartitionWriter<S: RangeStore = Db> {
     /// Within the open (from [`Self::open`] to [`Self::end_opening`]): whole-table scans of
     /// the derived region cache blocks — see `scan_open`.
     opening: std::cell::Cell<bool>,
+    /// Whether `Index::Running` (`0x82`) has a matching `0x01 ‖ 0xFB` (`Index::RunningReady`)
+    /// marker for this Db (set by `ensure_derived` / `rebuild_derived` / `backfill_running_index`).
+    running_index_ready: std::cell::Cell<bool>,
     /// A hook called after each submitted commit, for each invocation status write of the
     /// batch: `(id, status code byte)` — see [`Self::set_status_hook`].
     status_hook: Option<StatusHook>,
@@ -539,6 +542,7 @@ impl<S: RangeStore> PartitionWriter<S> {
             floors_written: std::cell::Cell::new(None),
             floors_deferred: std::cell::Cell::new(0),
             opening: std::cell::Cell::new(true),
+            running_index_ready: std::cell::Cell::new(false),
             status_hook: None,
             query_counts: None,
             artifact_bytes: None,
@@ -556,6 +560,11 @@ impl<S: RangeStore> PartitionWriter<S> {
     /// closes the source conditionally on this epoch.
     pub fn writer_epoch(&self) -> u64 {
         self.epoch
+    }
+
+    /// Whether `Index::Running` (`0x82`) is ready (`0x01 ‖ 0xFB` matched or was backfilled/rebuilt).
+    pub fn running_index_ready(&self) -> bool {
+        self.running_index_ready.get()
     }
 
     /// Attaches the SlateDB statistics recorder of this Db — taken from

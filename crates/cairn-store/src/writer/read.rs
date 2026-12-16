@@ -1989,25 +1989,159 @@ impl<S: RangeStore> PartitionWriter<S> {
         Ok(out)
     }
 
+    /// One chunk of [`Index::VQueue`] **after** `after_key` (exclusive), at most `limit`
+    /// rows, in key order — used by `restore_flow` when gate `index/running` is on (RFC 0007)
+    /// to rebuild VO locks directly from the queue index without scanning `Index::Invocations`
+    /// history or doing N `VQueueIndex` point-GETs.
+    pub async fn vqueue_after(
+        &self,
+        after_key: Option<&[u8]>,
+        limit: usize,
+        how: ScanHow,
+    ) -> Result<Vec<(QueueName, Vec<u8>, Stage, u64, InvocationId, Vec<u8>)>> {
+        let (lo0, hi) = keyspace::index_bounds(Index::VQueue);
+        let lo = match after_key {
+            Some(k) => {
+                let mut next = k.to_vec();
+                next.push(0);
+                next
+            }
+            None => lo0,
+        };
+        if lo >= hi {
+            return Ok(Vec::new());
+        }
+        let mut s = self.scan_with(lo, hi, how).await?;
+        let mut out = Vec::new();
+        while out.len() < limit {
+            let Some(kv) = s.next().await? else { break };
+            let Some((queue, stage, seq, id)) = keyspace::parse_ix_vqueue(&kv.key) else {
+                continue;
+            };
+            let Some(name) = QueueName::decode(&queue) else {
+                tracing::error!("vqueue key with an undecodable queue name — skipping");
+                continue;
+            };
+            out.push((name, queue, stage, seq, id, kv.key.to_vec()));
+        }
+        Ok(out)
+    }
+
+    /// One chunk of [`Index::Running`] (`0x82`) **after** `after` (exclusive), at most
+    /// `limit` rows, in id order (RFC 0007).
+    pub async fn running_ids_after(
+        &self,
+        after: Option<&InvocationId>,
+        limit: usize,
+        how: ScanHow,
+    ) -> Result<Vec<InvocationId>> {
+        let (lo0, hi) = keyspace::index_bounds(Index::Running);
+        let lo = match after {
+            Some(id) => {
+                let mut k = keyspace::ix_running(id);
+                k.push(0);
+                k
+            }
+            None => lo0,
+        };
+        let mut s = self.scan_with(lo, hi, how).await?;
+        let mut out = Vec::new();
+        while out.len() < limit {
+            let Some(kv) = s.next().await? else { break };
+            if let Some(id) = keyspace::parse_ix_running(&kv.key) {
+                out.push(id);
+            }
+        }
+        Ok(out)
+    }
+
     /// The `DERIVED_READY` marker present, if any.
     pub async fn derived_marker(&self) -> Result<Option<bytes::Bytes>> {
         self.get(&keyspace::derived_ready()).await
     }
 
+    /// The `RUNNING_READY` (`0x01 ‖ 0xFB`) marker present, if any (RFC 0007).
+    pub async fn running_ready_marker(&self) -> Result<Option<bytes::Bytes>> {
+        self.get(&keyspace::running_ready()).await
+    }
+
     /// Ensures the derived region **matches this Db** before serving: a marker equal to
-    /// `marker` ⇒ done, missing or mismatching ⇒ rebuild. Returns `true` if it rebuilt.
+    /// `marker` ⇒ done, missing or mismatching ⇒ rebuild. Returns `Some(stats)` if it ran
+    /// a full rebuild.
     ///
-    /// This is the **only** mechanism that brings the derived region back in line after a
-    /// split, a merge, or a death midway — projections hide region `0x01`, unions filter
-    /// it out, so a child Db always sees it empty and without a marker.
+    /// When `0x01 ‖ 0xFF` (`Ready`) already matches `marker` (an existing range upgraded from
+    /// an earlier binary) but `0x01 ‖ 0xFB` (`RunningReady`) does not, runs a single
+    /// lightweight backfill of [`Index::Running`] from [`Index::Invocations`] without
+    /// touching `Region::Hot` or any of the other derived indexes (RFC 0007).
     pub async fn ensure_derived(&mut self, marker: &[u8]) -> Result<Option<RebuildStats>> {
         if self.derived_marker().await?.as_deref() == Some(marker) {
             // The derived region belongs to this Db: the previous writer's durable floors
             // are usable (if its stamp is right — `floors.rs`).
             self.load_floors().await?;
+            if self.running_ready_marker().await?.as_deref() != Some(marker) {
+                self.backfill_running_index(marker).await?;
+            }
+            self.running_index_ready.set(true);
             return Ok(None);
         }
         self.rebuild_derived(marker).await.map(Some)
+    }
+
+    /// Lightweight one-pass backfill of [`Index::Running`] (`0x82`) for an existing range
+    /// whose `0x01 ‖ 0xFF` marker already matches `marker` (RFC 0007):
+    /// 1. delete `0x01 ‖ 0xFB` and any stale `0x82` rows;
+    /// 2. scan `Index::Invocations` (`0x01 ‖ 0x09`, derived region — never `Region::Hot`)
+    ///    and write `ix_running(id)` for every `STATUS_RUNNING` row in chunks of 1,024;
+    /// 3. write `0x01 ‖ 0xFB = marker`.
+    async fn backfill_running_index(&mut self, marker: &[u8]) -> Result<()> {
+        const CHUNK: usize = 1024;
+        let mut m = Mutations::new();
+        m.delete("running_ready", keyspace::running_ready());
+        self.commit(m).await?;
+
+        let mut stale = Vec::new();
+        {
+            let mut s = self
+                .scan_prefix(&keyspace::index_prefix(Index::Running), true)
+                .await?;
+            while let Some(kv) = s.next().await? {
+                stale.push(kv.key.to_vec());
+            }
+        }
+        for chunk in stale.chunks(CHUNK) {
+            let mut m = Mutations::new();
+            for k in chunk {
+                m.delete("running_backfill", k.clone());
+            }
+            self.commit(m).await?;
+        }
+
+        let how = ScanHow::Bulk {
+            cache_blocks: self.opening.get(),
+        };
+        let mut after: Option<InvocationId> = None;
+        loop {
+            let chunk = self.invocation_tags_after(after.as_ref(), CHUNK, how).await?;
+            let done = chunk.len() < CHUNK;
+            after = chunk.last().map(|(id, _)| *id);
+            let mut m = Mutations::new();
+            for (id, tag) in chunk {
+                if tag == keyspace::STATUS_RUNNING {
+                    m.put("running_backfill", keyspace::ix_running(&id), &[]);
+                }
+            }
+            if !m.is_empty() {
+                self.commit(m).await?;
+            }
+            if done {
+                break;
+            }
+        }
+        let mut m = Mutations::new();
+        m.put("running_ready", keyspace::running_ready(), marker);
+        self.commit(m).await?;
+        self.running_index_ready.set(true);
+        Ok(())
     }
 
     /// Rebuilds every index ([`Index::REBUILT`]) from the **hot region**, then writes the
@@ -2039,6 +2173,7 @@ impl<S: RangeStore> PartitionWriter<S> {
 
         let mut m = Mutations::new();
         m.delete("derived_ready", keyspace::derived_ready());
+        m.delete("running_ready", keyspace::running_ready());
         self.commit(m).await?;
 
         // ── 2. Old index rows. The largest `seq` of the three ordered indexes is the
@@ -2080,10 +2215,11 @@ impl<S: RangeStore> PartitionWriter<S> {
                 match keyspace::table_of(k) {
                     Some(Table::InvocationStatus) => {
                         if let Some(id) = keyspace::parse_invocation_status(k) {
-                            puts.push((
-                                keyspace::ix_invocation(&id),
-                                v.get(..1).unwrap_or(&[]).to_vec(),
-                            ));
+                            let tag = v.get(..1).unwrap_or(&[]);
+                            puts.push((keyspace::ix_invocation(&id), tag.to_vec()));
+                            if tag == [keyspace::STATUS_RUNNING] {
+                                puts.push((keyspace::ix_running(&id), vec![]));
+                            }
                         }
                     }
                     Some(Table::Pins) => {
@@ -2179,7 +2315,9 @@ impl<S: RangeStore> PartitionWriter<S> {
         self.learn_queue_high(0);
         let mut m = Mutations::new();
         m.put("derived_ready", keyspace::derived_ready(), marker);
+        m.put("running_ready", keyspace::running_ready(), marker);
         self.commit(m).await?;
+        self.running_index_ready.set(true);
         stats.regions = self.scan_counts().since(&scanned_before);
         stats.elapsed = started.elapsed();
         Ok(stats)

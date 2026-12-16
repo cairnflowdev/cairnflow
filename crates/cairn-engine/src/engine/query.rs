@@ -123,6 +123,14 @@ impl<S: RangeStore> Engine<S> {
         limit: usize,
     ) -> Result<(Vec<InvocationId>, Option<InvocationId>)> {
         let limit = limit.max(1);
+        if self.running_index_active() {
+            let ids = self
+                .writer
+                .running_ids_after(after, limit, RECOVER_SCAN)
+                .await?;
+            let next = (ids.len() >= limit).then(|| ids.last().copied()).flatten();
+            return Ok((ids, next));
+        }
         let tags = self
             .writer
             .invocation_tags_after(after, limit, RECOVER_SCAN)

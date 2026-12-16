@@ -628,6 +628,11 @@ pub struct ClusterStatus {
     pub outputs_bulk: bool,
     /// That gate's step — [`migrate::OUTPUTS_BULK`].
     pub outputs_bulk_knows: u32,
+    /// The `Index::Running` fast-restore gate (`running_index=on` and a sufficient
+    /// `min_binary` — [`migrate::ClusterVersion::running_index_on`], RFC 0007).
+    pub running_index: bool,
+    /// That gate's step — [`migrate::RUNNING_INDEX`].
+    pub running_index_knows: u32,
     pub sessions: Vec<SessionView>,
 }
 
@@ -2074,6 +2079,8 @@ impl Ctl {
             queues_coalesce_knows: migrate::QUEUES_COALESCE,
             outputs_bulk: cv.outputs_bulk_on(),
             outputs_bulk_knows: migrate::OUTPUTS_BULK,
+            running_index: cv.running_index_on(),
+            running_index_knows: migrate::RUNNING_INDEX,
             sessions: self.sessions(now).await?,
         })
     }
@@ -2872,6 +2879,23 @@ impl Ctl {
         .await
     }
 
+    /// `cluster enable-running-index`: turns on the `index/running` gate (step 17, RFC 0007).
+    /// Refused while there is a live session whose binary does not know step 17; CAS
+    /// `min_binary=17`, wait, check again, CAS `running_index=on`.
+    pub async fn enable_running_index(&self, opts: &RepairOptions) -> CtlResult<RepairReport> {
+        self.enable_gate(
+            opts,
+            &OneWayGate {
+                k: migrate::RUNNING_INDEX,
+                what: "running index fast-restore gate",
+                failpoint: "ctl::enable_running_index::raised",
+                on: migrate::ClusterVersion::running_index_on,
+                set: |cv| cv.running_index = true,
+            },
+        )
+        .await
+    }
+
     /// `cluster enable-tenant-purge`: turns on the `tenants/purge` gate — refused while
     /// there is a session of a binary not knowing step 11 (that binary reads `deleting` as
     /// `suspended`: it does not block reads and does not delete rows), CAS
@@ -3282,7 +3306,9 @@ impl Ctl {
         // One-way gates: v6 outbox rows, callers carrying the `cairnflow-call-placement`
         // marker, `Streams` rows or schedules may already be in the Db, the key registry
         // may already be `/2` — a binary not knowing that step must not start again.
-        let floor = if cv.outputs_bulk {
+        let floor = if cv.running_index {
+            migrate::RUNNING_INDEX
+        } else if cv.outputs_bulk {
             migrate::OUTPUTS_BULK
         } else if cv.queues_coalesce {
             migrate::QUEUES_COALESCE

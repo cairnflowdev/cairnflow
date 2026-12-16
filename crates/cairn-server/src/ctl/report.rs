@@ -38,6 +38,7 @@ pub const REPORTABLE: &[&[&str]] = &[
     &["cluster", "enable-queues-dlq"],
     &["cluster", "enable-queues-coalesce"],
     &["cluster", "enable-outputs-bulk"],
+    &["cluster", "enable-running-index"],
 ];
 
 pub fn reportable(cmd: &[&str]) -> bool {

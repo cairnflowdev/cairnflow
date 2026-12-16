@@ -268,6 +268,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: OUTPUTS_BULK_NAME,
         run: Run::Gate,
     },
+    Migration {
+        to: RUNNING_INDEX,
+        name: RUNNING_INDEX_NAME,
+        run: Run::Gate,
+    },
 ];
 
 /// The gate step of quiet renewal: `knows ≥` this number ⇔ the binary knows `mode=solo`
@@ -481,6 +486,22 @@ pub const OUTPUTS_BULK: u32 = 16;
 /// The name of step [`OUTPUTS_BULK`] in the registry.
 pub const OUTPUTS_BULK_NAME: &str = "outputs/bulk";
 
+/// The gate step of **`Index::Running` (`0x82`) and fast restore** (RFC 0007): `knows ≥`
+/// this number ⇔ the binary maintains `Index::Running` on every status transition, backfills
+/// `0x01 ‖ 0xFB` (`Index::RunningReady`) on range open, and understands the `running_index=`
+/// line of `cluster-version`.
+///
+/// **Why a gate:** an older binary leading a range does not update `Index::Running` while
+/// leaving `0x01 ‖ 0xFB` intact; trusting `0x82` for recovery while such a binary can still
+/// lead would miss invocations started by it. `min_binary=17` blocks pre-17 binaries before
+/// `running_index=on` is enabled.
+///
+/// The gate is on ⇔ [`ClusterVersion::running_index_on`].
+pub const RUNNING_INDEX: u32 = 17;
+
+/// The name of step [`RUNNING_INDEX`] in the registry.
+pub const RUNNING_INDEX_NAME: &str = "index/running";
+
 /// Step 1: the rule book to `/2` — see [`crate::RuleStore::rewrite_as_v2`].
 /// Idempotent: no rule book, or already at `/2`, writes nothing.
 fn rules_v2(_: u32, ctx: ClusterCtx) -> BoxFuture<'static, Result<()>> {
@@ -639,6 +660,9 @@ pub struct ClusterVersion {
     /// The `outputs_bulk=on` line (step [`OUTPUTS_BULK`]). Read it through
     /// [`Self::outputs_bulk_on`].
     pub outputs_bulk: bool,
+    /// The `running_index=on` line (step [`RUNNING_INDEX`]). Read it through
+    /// [`Self::running_index_on`].
+    pub running_index: bool,
     /// Unknown lines (added by a newer binary) — written back verbatim, like
     /// `cluster.conf`.
     pub extra: Vec<String>,
@@ -691,6 +715,9 @@ impl ClusterVersion {
         }
         if self.outputs_bulk {
             out.push_str("outputs_bulk=on\n");
+        }
+        if self.running_index {
+            out.push_str("running_index=on\n");
         }
         for l in &self.extra {
             out.push_str(l);
@@ -824,6 +851,13 @@ impl ClusterVersion {
                         _ => return Err(bad(format!("bad outputs_bulk: {v:?}"))),
                     }
                 }
+                Some(("running_index", v)) => {
+                    out.running_index = match v {
+                        "on" => true,
+                        "off" => false,
+                        _ => return Err(bad(format!("bad running_index: {v:?}"))),
+                    }
+                }
                 _ => out.extra.push(line.to_string()),
             }
         }
@@ -928,6 +962,13 @@ impl ClusterVersion {
     /// decode `COMPLETED_BULK` (`6`) or purge `Table::InvocationOutput` (`0x29`).
     pub fn outputs_bulk_on(&self) -> bool {
         self.outputs_bulk && self.min_binary >= OUTPUTS_BULK
+    }
+
+    /// The `index/running` gate is on: the `running_index=on` line **and** `min_binary` already
+    /// blocks every binary that does not know step [`RUNNING_INDEX`] — such a binary does not
+    /// maintain `Index::Running` (`0x82`), so recovery must not trust `0x82` while it can run.
+    pub fn running_index_on(&self) -> bool {
+        self.running_index && self.min_binary >= RUNNING_INDEX
     }
 }
 
@@ -1308,6 +1349,10 @@ pub async fn run_cluster_with(
                 locked.outputs_bulk = true;
                 locked.min_binary = locked.min_binary.max(OUTPUTS_BULK);
             }
+            if knows_gate(migrations, RUNNING_INDEX, RUNNING_INDEX_NAME) {
+                locked.running_index = true;
+                locked.min_binary = locked.min_binary.max(RUNNING_INDEX);
+            }
         }
         if write_cluster_version(store, prefix, &locked, tag)
             .await?
@@ -1648,6 +1693,7 @@ mod tests {
             queues_dlq: true,
             queues_coalesce: true,
             outputs_bulk: true,
+            running_index: true,
             extra: vec!["future=1".into()],
         };
         let text = String::from_utf8(cv.encode()).unwrap();
@@ -1662,6 +1708,7 @@ mod tests {
         assert!(text.contains("queues_dlq=on\n"), "{text}");
         assert!(text.contains("queues_coalesce=on\n"), "{text}");
         assert!(text.contains("outputs_bulk=on\n"), "{text}");
+        assert!(text.contains("running_index=on\n"), "{text}");
         assert!(text.contains("upgrading=3->5@host/1/42\n"), "{text}");
         assert!(text.contains("call_prefix=on\n"), "{text}");
         assert!(text.contains("call_placement=on\n"), "{text}");
