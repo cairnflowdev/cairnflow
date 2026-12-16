@@ -552,14 +552,16 @@ impl QueryService {
         // parent range of a split/merge that is still registered (not yet
         // sealed) must not be read together with the child ranges — rows
         // would be duplicated.
-        let table = self.cluster.partitions();
+        // Snapshot one consistent partition table so `handles`, `far.ranges`, and
+        // `far.spans` never diverge across a concurrent split/merge reload.
+        let table = self.cluster.table();
         let handles: Vec<_> = self
             .ranges
             .handles()
             .into_iter()
             .filter(|h| {
                 let r = h.range();
-                self.cluster
+                table
                     .range(r.id)
                     .is_some_and(|e| e.start == r.start && e.end == r.end)
             })
@@ -572,11 +574,12 @@ impl QueryService {
         let peers = st.query_peers();
         let mut far: BTreeMap<String, FarNode> = BTreeMap::new();
         let mut lost = Vec::new();
-        for p in table {
+        for entry_meta in table.ranges() {
+            let p = entry_meta.id;
             if handles.iter().any(|h| h.range().id == p) {
                 continue;
             }
-            let span = self.cluster.range(p).map(|e| (p.0, e.start, e.end));
+            let span = (p.0, entry_meta.start, entry_meta.end);
             match peers.leaders.get(&p.0) {
                 Some(l) if Some(&l.node_id) != peers.me.as_ref() && peers.secret.is_some() => {
                     match &l.address {
@@ -587,9 +590,7 @@ impl QueryService {
                                 spans: Vec::new(),
                             });
                             entry.ranges.push(p.0);
-                            if let Some(s) = span {
-                                entry.spans.push(s);
-                            }
+                            entry.spans.push(span);
                         }
                         None => {
                             lost.push((p.0, "partial: the leader did not advertise an address"))

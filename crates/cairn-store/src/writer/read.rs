@@ -881,24 +881,34 @@ impl<S: RangeStore> PartitionWriter<S> {
         let mut cur_pk: Option<PartitionKey> = None;
         let mut cur_statuses: crate::entropy::HashMap<InvocationId, bytes::Bytes> =
             Default::default();
+        let mut cur_status_bytes = 0usize;
         let status_cap = limit.saturating_mul(2).max(64);
+        const STATUS_BYTES_CAP: usize = 8 << 20;
         while out.len() < limit {
             let Some(kv) = s.next().await? else { break };
             if let Some(id) = keyspace::parse_invocation_status(&kv.key) {
                 let pk = crate::partition_key_of(&id);
                 if cur_pk != Some(pk) {
                     cur_statuses.clear();
+                    cur_status_bytes = 0;
                     cur_pk = Some(pk);
                 }
-                if cur_statuses.len() < status_cap {
+                let vlen = kv.value.len();
+                if cur_statuses.len() < status_cap
+                    && cur_status_bytes.saturating_add(vlen) <= STATUS_BYTES_CAP
+                {
+                    cur_status_bytes += vlen;
                     cur_statuses.insert(id, kv.value);
                 }
             } else if let Some(id) = crate::query_index::parse_meta_key(&kv.key) {
                 let pk = crate::partition_key_of(&id);
                 let status = if cur_pk == Some(pk) {
-                    cur_statuses.remove(&id)
+                    cur_statuses.remove(&id).inspect(|v| {
+                        cur_status_bytes = cur_status_bytes.saturating_sub(v.len());
+                    })
                 } else {
                     cur_statuses.clear();
+                    cur_status_bytes = 0;
                     cur_pk = Some(pk);
                     None
                 };
@@ -2127,23 +2137,55 @@ impl<S: RangeStore> PartitionWriter<S> {
     /// an earlier binary) but `0x01 ‖ 0xFB` (`RunningReady`) does not, runs a single
     /// lightweight backfill of [`Index::Running`] from [`Index::Invocations`] without
     /// touching `Region::Hot` or any of the other derived indexes (RFC 0007).
+    /// Ensures the derived region matches `marker`. Convenience wrapper that enables the
+    /// `Index::Running` (`0x82`) backfill/marker; range opens that check gate 17 must call
+    /// [`Self::ensure_derived_with_running_index`] with `cv.running_index_on()`.
     pub async fn ensure_derived(&mut self, marker: &[u8]) -> Result<Option<RebuildStats>> {
+        self.ensure_derived_with_running_index(marker, true).await
+    }
+
+    /// Ensures the derived region matches `marker`, gating `0x01 ‖ 0xFB` (`RunningReady`)
+    /// strictly on `running_index_on` (gate 17, RFC 0007).
+    ///
+    /// **Rolling-upgrade invariant:** while gate 17 is OFF (`running_index_on == false`),
+    /// pre-17 binaries may still take leadership of this range and mutate `Running`
+    /// invocations without maintaining `Index::Running` (`0x82`). Therefore `0x01 ‖ 0xFB`
+    /// is **never** written while gate 17 is OFF (and any stale marker is cleared). Once
+    /// gate 17 is ON (`min_binary >= 17`), no pre-17 binary can open the range again, so
+    /// a single lightweight backfill of `0x82` from `Index::Invocations` + writing
+    /// `0x01 ‖ 0xFB` is permanently sound.
+    pub async fn ensure_derived_with_running_index(
+        &mut self,
+        marker: &[u8],
+        running_index_on: bool,
+    ) -> Result<Option<RebuildStats>> {
         if self.derived_marker().await?.as_deref() == Some(marker) {
             // The derived region belongs to this Db: the previous writer's durable floors
             // are usable (if its stamp is right — `floors.rs`).
             self.load_floors().await?;
-            if self.running_ready_marker().await?.as_deref() != Some(marker) {
-                self.backfill_running_index(marker).await?;
+            if running_index_on {
+                if self.running_ready_marker().await?.as_deref() != Some(marker) {
+                    self.backfill_running_index(marker).await?;
+                }
+                self.running_index_ready.set(true);
+            } else {
+                if self.running_ready_marker().await?.is_some() {
+                    let mut m = Mutations::new();
+                    m.delete("running_ready", keyspace::running_ready());
+                    self.commit(m).await?;
+                }
+                self.running_index_ready.set(false);
             }
-            self.running_index_ready.set(true);
             return Ok(None);
         }
-        self.rebuild_derived(marker).await.map(Some)
+        self.rebuild_derived_with_running_index(marker, running_index_on)
+            .await
+            .map(Some)
     }
 
     /// Lightweight one-pass backfill of [`Index::Running`] (`0x82`) for an existing range
     /// whose `0x01 ‖ 0xFF` marker already matches `marker` (RFC 0007):
-    /// 1. delete `0x01 ‖ 0xFB` and any stale `0x82` rows;
+    /// 1. delete `0x01 ‖ 0xFB` and any stale `0x82` rows in bounded chunks;
     /// 2. scan `Index::Invocations` (`0x01 ‖ 0x09`, derived region — never `Region::Hot`)
     ///    and write `ix_running(id)` for every `STATUS_RUNNING` row in chunks of 1,024;
     /// 3. write `0x01 ‖ 0xFB = marker`.
@@ -2153,21 +2195,36 @@ impl<S: RangeStore> PartitionWriter<S> {
         m.delete("running_ready", keyspace::running_ready());
         self.commit(m).await?;
 
-        let mut stale = Vec::new();
-        {
-            let mut s = self
-                .scan_prefix(&keyspace::index_prefix(Index::Running), true)
-                .await?;
-            while let Some(kv) = s.next().await? {
-                stale.push(kv.key.to_vec());
+        let running_prefix = keyspace::index_prefix(Index::Running);
+        let running_hi = vec![keyspace::Region::Derived as u8, (Index::Running as u8) + 1];
+        let mut del_lo = running_prefix;
+        loop {
+            let mut batch = Vec::with_capacity(CHUNK);
+            {
+                let mut s = self
+                    .scan_range(del_lo.clone(), running_hi.clone(), true)
+                    .await?;
+                while let Some(kv) = s.next().await? {
+                    batch.push(kv.key.to_vec());
+                    if batch.len() >= CHUNK {
+                        break;
+                    }
+                }
             }
-        }
-        for chunk in stale.chunks(CHUNK) {
+            if batch.is_empty() {
+                break;
+            }
+            let done = batch.len() < CHUNK;
+            del_lo = batch.last().expect("non-empty").clone();
+            del_lo.push(0);
             let mut m = Mutations::new();
-            for k in chunk {
-                m.delete("running_backfill", k.clone());
+            for k in batch {
+                m.delete("running_backfill", k);
             }
             self.commit(m).await?;
+            if done {
+                break;
+            }
         }
 
         let how = ScanHow::Bulk {
@@ -2219,10 +2276,21 @@ impl<S: RangeStore> PartitionWriter<S> {
     ///
     /// Does not read the bulk region: the journal and state have no index.
     pub async fn rebuild_derived(&mut self, marker: &[u8]) -> Result<RebuildStats> {
+        self.rebuild_derived_with_running_index(marker, true).await
+    }
+
+    pub async fn rebuild_derived_with_running_index(
+        &mut self,
+        marker: &[u8],
+        running_index_on: bool,
+    ) -> Result<RebuildStats> {
         const CHUNK: usize = 1024;
         let mut stats = RebuildStats::default();
         let started = tokio::time::Instant::now();
         let scanned_before = self.scan_counts();
+        // Read the previous writer's `high` floor **before** `reset_floors()` + step 1's
+        // commit overwrites `keyspace::floors()` (`0x01 ‖ 0xFD`) with 0.
+        self.note_floors_high().await?;
         // Indexes are rewritten and `seq`s reissued: floors back to 0 (the first commit
         // just below writes floors 0 stamped by this writer).
         self.reset_floors();
@@ -2233,11 +2301,13 @@ impl<S: RangeStore> PartitionWriter<S> {
         self.commit(m).await?;
 
         // ── 2. Old index rows. On a freshly projected/unioned child Db, `Region::Derived`
-        //       is empty: one bounded check skips all 14 `Index::REBUILT` prefix scans.
+        //       has no rebuilt index rows (`[0x01, 0x00]..[0x01, 0xFB]`, excluding range-meta
+        //       keys `RunningReady=0xFB`, `QueryReady=0xFC`, `Floors=0xFD`, `SealBarrier=0xFE`,
+        //       `Ready=0xFF`): one bounded check skips all 14 `Index::REBUILT` prefix scans.
         //       Otherwise scan each rebuilt index to collect tombstones and the `seq` lower bound.
-        self.note_floors_high().await?;
         let derived_non_empty = {
-            let (dlo, dhi) = keyspace::Region::Derived.bounds();
+            let dlo = vec![keyspace::Region::Derived as u8, 0x00];
+            let dhi = vec![keyspace::Region::Derived as u8, 0xFB];
             let mut s = self.scan_range(dlo, dhi, false).await?;
             s.next().await?.is_some()
         };
@@ -2414,9 +2484,11 @@ impl<S: RangeStore> PartitionWriter<S> {
         self.learn_queue_high(0);
         let mut m = Mutations::new();
         m.put("derived_ready", keyspace::derived_ready(), marker);
-        m.put("running_ready", keyspace::running_ready(), marker);
+        if running_index_on {
+            m.put("running_ready", keyspace::running_ready(), marker);
+        }
         self.commit(m).await?;
-        self.running_index_ready.set(true);
+        self.running_index_ready.set(running_index_on);
         stats.regions = self.scan_counts().since(&scanned_before);
         stats.elapsed = started.elapsed();
         Ok(stats)

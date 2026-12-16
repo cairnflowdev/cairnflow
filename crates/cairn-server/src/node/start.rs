@@ -133,12 +133,17 @@ pub async fn start(cfg: NodeConfig) -> Result<RunningNode, Error> {
     };
     let stores = if let Some(b) = memory_budget {
         streams.node_ram = b.stream_ram_bytes;
+        // Apply `replay_ram_bytes` for programmatic `NodeConfig { memory_budget: Some(..), .. }`
+        // callers while respecting an explicit CLI `--replay-ram-budget-bytes` override.
+        if crate::replay_budget::NODE.cap() == crate::replay_budget::DEFAULT_REPLAY_RAM_BUDGET {
+            crate::replay_budget::NODE.set_cap(b.replay_ram_bytes);
+        }
         let per_range_unflushed =
             b.per_range_max_unflushed_bytes(usize::from(mode.partitions)) as usize;
         tracing::info!(
             total_mib = b.total_bytes >> 20,
             db_cache_mib = b.db_cache_bytes >> 20,
-            replay_mib = b.replay_ram_bytes >> 20,
+            replay_mib = crate::replay_budget::NODE.cap() >> 20,
             stream_mib = b.stream_ram_bytes >> 20,
             artifact_cache_mib = b.artifact_cache_bytes >> 20,
             value_cache_mib = b.value_cache_bytes >> 20,

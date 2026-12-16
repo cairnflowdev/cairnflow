@@ -277,7 +277,7 @@ pub struct NodeConfig {
     /// The node's SST disk cache (`--disk-cache-dir`). `None` = off (the
     /// default; never on in deterministic simulation — real disk I/O).
     pub disk_cache: Option<cairn_store::disk_cache::DiskCacheConfig>,
-    /// Unified node-wide RAM budget (`--memory-budget`, WP-17). `None` = keep the
+    /// Unified node-wide RAM budget (`--memory-budget`). `None` = keep the
     /// standalone per-subsystem defaults.
     pub memory_budget: Option<crate::memory_budget::MemoryBudget>,
     /// The web console on the ingress port (`--no-ui`, `--ui-base-path`). On by

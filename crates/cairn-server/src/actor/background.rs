@@ -114,7 +114,7 @@ pub(super) async fn inbound_drain_loop(sh: Shared) {
         let ctx = sh.ctx(&deployments);
         sh.drainer.begin_inbound();
         sh.drainer.observe_catalog(&deployments);
-        sh.l0.begin_pass();
+        sh.l0.begin_inbound_pass();
         let inbound = turn::drain_inbound(&mut engine, &ctx).await;
         drop(engine);
 
@@ -154,9 +154,7 @@ pub(super) async fn drain_loop(sh: Shared) {
         let deployments = sh.registry.snapshot();
         let ctx = sh.ctx(&deployments);
         sh.drainer.begin_pass();
-        // The deployment registry changed ⇒ rows waiting for the registry are reread.
-        sh.drainer.observe_catalog(&deployments);
-        sh.l0.begin_pass();
+        sh.l0.begin_outbox_pass();
         // **One reader for signal and outbox** (`inbound` runs in its own independent
         // [`inbound_drain_loop`] so slow remote targets never delay local arrivals).
         //

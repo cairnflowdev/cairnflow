@@ -49,14 +49,13 @@ async fn open_engine(bucket: &RangeBucket, running_index: bool) -> Eng {
     let w = PartitionWriter::open(LeadershipGrant::single_node(PartitionId(0)), bucket.open())
         .await
         .unwrap();
-    Engine::open(w)
+    Engine::open_with_running_index(w, running_index)
         .await
         .unwrap()
         .with_clock(Arc::new(ManualClock::new(T0)))
-        .with_running_index(running_index)
 }
 
-/// Upgrading an existing range that already has `0x01 ‖ 0xFF` (`Ready`) from a pre-WP-14
+/// Upgrading an existing range that already has `0x01 ‖ 0xFF` (`Ready`) from a pre-v17
 /// binary but lacks `0x01 ‖ 0xFB` (`RunningReady`) must run a lightweight 1-pass backfill
 /// of `Index::Running` from `Index::Invocations` WITHOUT triggering a full `rebuild_derived`.
 #[tokio::test]
@@ -82,7 +81,7 @@ async fn old_range_backfills_running_index_without_full_rebuild() {
     eng.writer_mut().commit(muts).await.unwrap();
     eng.seal().await.unwrap();
 
-    // 2. Simulate a pre-WP-14 binary: remove `0x01 ‖ 0xFB` and wipe `0x01 ‖ 0x82` while
+    // 2. Simulate a pre-v17 binary: remove `0x01 ‖ 0xFB` and wipe `0x01 ‖ 0x82` while
     //    keeping `0x01 ‖ 0xFF` intact.
     {
         let db = bucket.open();
@@ -149,8 +148,31 @@ async fn gate_off_falls_back_to_invocations_index_when_old_binary_omitted_runnin
     // Gate OFF ⇒ falls back to `Index::Invocations` and recovers `id(1)`.
     let eng_off = open_engine(&bucket, false).await;
     assert!(!eng_off.running_index_active());
+    assert!(
+        eng_off
+            .writer()
+            .running_ready_marker()
+            .await
+            .unwrap()
+            .is_none(),
+        "0x01||0xFB must NOT be stamped while gate 17 is OFF"
+    );
     let (found, _) = eng_off.runnable_chunk(None, 64).await.unwrap();
     assert_eq!(found, vec![id(1)]);
+    eng_off.seal().await.unwrap();
+
+    // Rolling-upgrade regression (P0-3): after gate 17 flips ON, reopening MUST backfill
+    // `Index::Running` and recover `id(1)` (never trusting a stale pre-gate `0x01||0xFB`).
+    let eng_on = open_engine(&bucket, true).await;
+    assert!(eng_on.running_index_active());
+    assert!(eng_on
+        .writer()
+        .running_ready_marker()
+        .await
+        .unwrap()
+        .is_some());
+    let (found_on, _) = eng_on.runnable_chunk(None, 64).await.unwrap();
+    assert_eq!(found_on, vec![id(1)]);
 }
 
 /// With gate 17 ON:

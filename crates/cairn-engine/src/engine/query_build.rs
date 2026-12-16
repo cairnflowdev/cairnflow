@@ -157,28 +157,23 @@ impl<S: RangeStore> Engine<S> {
             .and_then(|raw| query_index::parse_ready_marker(&raw))
             .filter(|m| m.range == u64::from(self.range.id.0) && m.gen == self.range.gen);
 
-        // ── 1. Codes that must be wiped first: codes removed from the table,
-        //       and descriptors whose mark records a **different** version (an
-        //       old layout under the same code).
-        //
-        //       When the ready marker already carries the active code set (`m.codes`),
-        //       only codes present in `m.codes` but absent from `indexes` (plus
-        //       version-changed descriptors) are swept — avoiding 110 empty LSM scans
-        //       across `QUERY_CODES` on every leader change. Legacy markers without
-        //       `m.codes` (and uninitialized ranges) fall back to sweeping all unused
-        //       codes once and then upgrading the marker.
+        // ── 1. Codes that must be wiped first:
+        //       (a) codes removed from the table;
+        //       (b) descriptors not yet at their current version in the marker (version
+        //           changed OR newly added / re-deployed after an aborted build & rollback,
+        //           so partial/stale rows from an interrupted build are never left behind).
         let in_table = |code: u8| indexes.iter().any(|ix| ix.code == code);
         let mut to_sweep: Vec<u8> = match marker.as_ref().and_then(|m| m.codes.as_ref()) {
             Some(recorded) => recorded.iter().copied().filter(|c| !in_table(*c)).collect(),
             None => query_index::QUERY_CODES.filter(|c| !in_table(*c)).collect(),
         };
-        if let Some(m) = &marker {
-            for ix in indexes {
-                if m.version_of(ix.name).is_some_and(|v| v != ix.version)
-                    && !to_sweep.contains(&ix.code)
-                {
-                    to_sweep.push(ix.code);
-                }
+        for ix in indexes {
+            let ready_at_version = marker
+                .as_ref()
+                .and_then(|m| m.version_of(ix.name))
+                .is_some_and(|v| v == ix.version);
+            if !ready_at_version && !to_sweep.contains(&ix.code) {
+                to_sweep.push(ix.code);
             }
         }
         for code in to_sweep {
@@ -216,7 +211,10 @@ impl<S: RangeStore> Engine<S> {
             // marker once step 1 finished sweeping them, so subsequent opens skip step 1.
             let codes_stale = marker.as_ref().is_some_and(|m| match &m.codes {
                 None => true,
-                Some(recorded) => recorded.iter().any(|c| !in_table(*c)),
+                Some(recorded) => {
+                    recorded.iter().any(|c| !in_table(*c))
+                        || indexes.iter().any(|ix| !recorded.contains(&ix.code))
+                }
             });
             if codes_stale {
                 let mut muts = Mutations::new();

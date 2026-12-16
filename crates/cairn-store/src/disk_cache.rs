@@ -23,7 +23,7 @@
 // whole-object mirror with no size cap / LRU eviction, no cloning support
 // (`SlateDbMirrorPolicy` rejects manifests under other roots), and fails writes on an
 // unwritable local disk (`MirrorError::WriteCommitted` violates contract D4). Cairnflow's
-// multi-range bounded disk cache with WP-03 compactor `Probe` SSD hits therefore stays on
+// multi-range bounded disk cache with compactor `Probe` SSD hits therefore stays on
 // `CachedObjectStore` until `FoyerHybridCache` supports the same multi-range + probe contract.
 #![allow(
     deprecated,

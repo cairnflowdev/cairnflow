@@ -181,6 +181,9 @@ pub enum TransportError {
         addr: String,
         source: reqwest::Error,
     },
+    /// Same-node in-process delivery exceeded `SEND_TIMEOUT`/`PROBE_TIMEOUT`.
+    #[error("local send to {addr} timed out")]
+    LocalTimeout { addr: String },
     /// The receiver returned an error status. The body is kept for logging.
     #[error("{addr} returned {status}: {body}")]
     Rejected {
@@ -221,7 +224,8 @@ impl TransportError {
     /// not a refusing one (only this error costs the drainer its whole limit, so only it
     /// opens the circuit breaker).
     pub fn is_timeout(&self) -> bool {
-        matches!(self, Self::Http { source, .. } if source.is_timeout())
+        matches!(self, Self::LocalTimeout { .. })
+            || matches!(self, Self::Http { source, .. } if source.is_timeout())
     }
 }
 
@@ -234,7 +238,8 @@ fn outcome_of(e: &TransportError) -> crate::metrics::interrange::Outcome {
         TransportError::WrongRange { .. } => Outcome::WrongRange,
         TransportError::NoLeader(_)
         | TransportError::NoAddress(_)
-        | TransportError::Http { .. } => Outcome::Unreachable,
+        | TransportError::Http { .. }
+        | TransportError::LocalTimeout { .. } => Outcome::Unreachable,
     }
 }
 
@@ -860,8 +865,17 @@ impl Transport {
                 wrong_range(format!("range {} is retiring", entry.id.0), &table)
             }
             Ok(Err(crate::actor::ActorError::NotLeader)) => reject(503, "not leader".into()),
+            Ok(Err(e)) if e.is_fenced() => reject(503, e.to_string()),
             Ok(Err(e)) => reject(500, e.to_string()),
-            Err(_) => reject(504, "local inbound timed out".into()),
+            Err(_) => Posted {
+                acked: 0,
+                error: Some((
+                    n,
+                    TransportError::LocalTimeout {
+                        addr: "local".into(),
+                    },
+                )),
+            },
         }
     }
 

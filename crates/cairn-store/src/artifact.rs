@@ -414,7 +414,7 @@ impl ArtifactCache {
     /// when needed).
     pub fn insert(&self, key: [u8; 32], bytes: Bytes) {
         let n = bytes.len() as u64;
-        if n > self.budget.cap {
+        if self.budget.cap == 0 || n == 0 || n > self.budget.cap {
             return;
         }
         let mut inner = self.lock();
@@ -501,5 +501,22 @@ mod cache_tests {
         assert_eq!(a.get(&[9; 32]), None);
         drop(a);
         assert_eq!(budget.used(), 2);
+    }
+
+    /// Zero-byte payloads and zero-cap budgets must never accumulate unbounded entries.
+    #[test]
+    fn zero_byte_and_zero_cap_do_not_grow_unbounded() {
+        let cache = ArtifactCache::new(CacheBudget::new(1024));
+        for i in 0..100u8 {
+            cache.insert([i; 32], Bytes::new());
+        }
+        assert!(cache.get(&[0; 32]).is_none());
+        assert_eq!(cache.bytes(), 0);
+        assert!(cache.lock().map.is_empty());
+
+        let zero_cap = ArtifactCache::new(CacheBudget::new(0));
+        zero_cap.insert([1; 32], Bytes::new());
+        zero_cap.insert([2; 32], Bytes::from_static(b"x"));
+        assert!(zero_cap.lock().map.is_empty());
     }
 }

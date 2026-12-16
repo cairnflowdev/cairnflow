@@ -35,12 +35,12 @@
 //! ([`WARM_CAP_BYTES`]); going over the cap only costs speed (LRU drops the
 //! oldest machine).
 //!
-//! **Only the drainer's delivery path stores machines** ([`Engine::keep_warm`],
-//! after a successful `deliver`) and only that path uses them
-//! ([`Engine::settle_machine`]). Turns always load cold (`load`, evicting the
-//! id's machine). Getting a machine **takes it out**: any error between take
-//! and store (a failed or ambiguous commit) leaves the cache without that id's
-//! machine.
+//! **Both the drainer's delivery path and turn loading reuse warm machines**:
+//! [`Engine::keep_warm`] caches after a successful `deliver`, and both
+//! [`Engine::settle_machine`] and [`Engine::load`] reuse a matching warm machine
+//! after verifying `still_current`. Getting a machine **takes it out**: any error
+//! between take and store (a failed or ambiguous commit) leaves the cache without
+//! that id's machine.
 
 use super::*;
 

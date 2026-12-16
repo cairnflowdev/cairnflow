@@ -290,7 +290,7 @@ fn scan_options(how: ScanHow) -> slatedb::config::ScanOptions {
 }
 
 /// Maximum SST sources probed concurrently on a point read that misses the memtable and
-/// block cache (WP-09). Hot reads hit RAM immediately; cold reads fan out up to 4 SSTs in
+/// block cache. Hot reads hit RAM immediately; cold reads fan out up to 4 SSTs in
 /// parallel instead of paying sequential S3 RTTs across L0/sorted runs.
 const POINT_READ_CONCURRENT_SOURCES: usize = 4;
 

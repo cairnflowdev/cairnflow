@@ -853,7 +853,8 @@ async fn start_node(
         faults: plan.store,
         healed: sim.healed.clone(),
     });
-    let stores = ObjectStores::single(StoreLocation::from_store(store, "", "memory://"));
+    let stores = ObjectStores::single(StoreLocation::from_store(store, "", "memory://"))
+        .with_compaction_semaphore(Arc::new(tokio::sync::Semaphore::new(4)));
     let mut cfg = NodeConfig::new(
         stores,
         NodeMode {

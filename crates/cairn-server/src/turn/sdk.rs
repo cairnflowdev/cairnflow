@@ -1053,14 +1053,24 @@ pub(super) async fn drive_rr(
             let input = continue_input(&f)?;
             return Ok(Step::Done(continue_as_new(engine, ctx, inv, input).await?));
         }
-        // Wire v4 side channel: does not enter the state machine. In RR the
-        // response body is read in full at the end, so records are applied at
-        // the end of the turn, in exactly their order in the body.
-        if artifact_frame(engine, deployment, inv, &f).await? {
-            continue;
-        }
-        if side_frame(engine, ctx, deployment, inv, &f).await {
-            continue;
+        // Wire v4 side channel: flush any coalesced frames first so a turn-ending failure
+        // in `pending` stops trailing `ArtifactPut` / `StreamAppend` frames from running.
+        if matches!(
+            f.ty,
+            cairn_protocol::MessageType::ARTIFACT_PUT | cairn_protocol::MessageType::STREAM_APPEND
+        ) {
+            if !pending.is_empty() {
+                warn_custom(engine.step_batch(inv, std::mem::take(&mut pending)).await?);
+                if inv.outcome().is_some() {
+                    break;
+                }
+            }
+            if artifact_frame(engine, deployment, inv, &f).await? {
+                continue;
+            }
+            if side_frame(engine, ctx, deployment, inv, &f).await {
+                continue;
+            }
         }
         if f.ty.kind() == MessageKind::Command {
             crate::metering::steps(inv.target.tenant.as_str(), 1);
@@ -1267,13 +1277,30 @@ pub(super) async fn drive_bidi(
                 if frame.ty == cairn_protocol::MessageType::KEEPALIVE {
                     continue;
                 }
-                // Wire v4 side channel: no `step`, no `sync` — an SDK in the
-                // middle of a `ctx.run` can send it too.
-                if artifact_frame(engine, deployment, &inv, &frame).await? {
-                    continue;
-                }
-                if side_frame(engine, ctx, deployment, &inv, &frame).await {
-                    continue;
+                // Wire v4 side channel: flush any coalesced frames first so a turn-ending
+                // failure in `pending` stops trailing `ArtifactPut` / `StreamAppend` frames
+                // from running.
+                if matches!(
+                    frame.ty,
+                    cairn_protocol::MessageType::ARTIFACT_PUT
+                        | cairn_protocol::MessageType::STREAM_APPEND
+                ) {
+                    if !pending.is_empty() {
+                        out.extend(
+                            engine
+                                .step_batch(&mut inv, std::mem::take(&mut pending))
+                                .await?,
+                        );
+                        if inv.outcome().is_some() {
+                            break;
+                        }
+                    }
+                    if artifact_frame(engine, deployment, &inv, &frame).await? {
+                        continue;
+                    }
+                    if side_frame(engine, ctx, deployment, &inv, &frame).await {
+                        continue;
+                    }
                 }
                 stepped = true;
                 // ContinueAsNew (v3) ends the turn — and the invocation — here;

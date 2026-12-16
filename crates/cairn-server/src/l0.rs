@@ -380,6 +380,18 @@ impl Throttle {
         self.sticky_dispatch.set(false);
     }
 
+    /// Start of an `inbound_drain_loop` pass: clears only the inbound sticky latch so
+    /// concurrent `drain_loop` passes do not wipe `sticky_dispatch` mid-pass.
+    pub fn begin_inbound_pass(&self) {
+        self.sticky_inbound.set(false);
+    }
+
+    /// Start of a `drain_loop` pass: clears only the dispatch sticky latch so concurrent
+    /// `inbound_drain_loop` passes do not wipe `sticky_inbound` mid-pass.
+    pub fn begin_outbox_pass(&self) {
+        self.sticky_dispatch.set(false);
+    }
+
     /// Waits until the serving loop has to start the throttle tick.
     pub async fn woken(&self) {
         self.wake.notified().await

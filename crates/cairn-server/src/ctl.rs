@@ -3947,17 +3947,23 @@ async fn bulk_output_findings(
         std::collections::BTreeMap::new();
     let mut bulk_rows: std::collections::BTreeMap<cairn_store::keys::InvocationId, usize> =
         std::collections::BTreeMap::new();
-    let mut tenants: std::collections::BTreeMap<cairn_store::keys::InvocationId, String> =
-        std::collections::BTreeMap::new();
+    // Only track purging ids for invocations that actually have a bulk stub (bounded by
+    // `bulk_stubs.len()`; `Table::InvocationStatus` 0x01 always sorts before `InvocationMeta` 0x1B).
+    let mut purging_ids: std::collections::BTreeSet<cairn_store::keys::InvocationId> =
+        std::collections::BTreeSet::new();
     let mut overflow = false;
     reader
         .scan_fold(&[], |k, v| {
             match table_of(k) {
                 Some(Table::InvocationMeta) => {
-                    if let (Some(id), Some(m)) =
-                        (qi::parse_meta_key(k), qi::InvocationMeta::decode(v))
-                    {
-                        tenants.insert(id, m.tenant);
+                    if let Some(id) = qi::parse_meta_key(k) {
+                        if bulk_stubs.contains_key(&id) {
+                            if let Some(m) = qi::InvocationMeta::decode(v) {
+                                if deleting.contains(m.tenant.as_str()) {
+                                    purging_ids.insert(id);
+                                }
+                            }
+                        }
                     }
                 }
                 Some(Table::InvocationStatus) => {
@@ -3994,11 +4000,7 @@ async fn bulk_output_findings(
         )
         .heals("not checked")]);
     }
-    let purging = |id: &cairn_store::keys::InvocationId| {
-        tenants
-            .get(id)
-            .is_some_and(|t| deleting.contains(t.as_str()))
-    };
+    let purging = |id: &cairn_store::keys::InvocationId| purging_ids.contains(id);
     let mut out = Vec::new();
     let mut missing = 0usize;
     let mut missing_purging = 0usize;

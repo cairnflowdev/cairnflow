@@ -652,6 +652,9 @@ pub async fn drain_inbound<'c>(engine: &mut Lease, ctx: &Ctx<'c>) -> Result<usiz
     // One reader (the partition's drainer), so no drain lock. The invocation lock is only
     // *tried*: a target in the middle of a turn has its row skipped (the row stays where it
     // is), rather than waiting out someone else's whole SDK turn.
+    // Capture `catalog_gen` once alongside `ctx.deployments` so a concurrent registry update
+    // cannot advance `drainer.catalog_gen()` while this pass still inspects an older snapshot.
+    let catalog_gen = ctx.drainer.catalog_gen();
     let mut busy: Busy = Busy::default();
     // A mark **at the start** of the turn: rows produced after it (processing a message can
     // spawn new messages) are left for the next turn. That way a turn always ends.
@@ -667,7 +670,7 @@ pub async fn drain_inbound<'c>(engine: &mut Lease, ctx: &Ctx<'c>) -> Result<usiz
         })
         .await?
     {
-        let row = inbound_row(engine, ctx, &mut busy, key, raw).await?;
+        let row = inbound_row(engine, ctx, &mut busy, catalog_gen, key, raw).await?;
         handled += note_row(&mut ledger, key.seq, row);
         in_chunk += 1;
         if chunk_full(engine, in_chunk, INBOUND_BATCH) {
@@ -686,7 +689,7 @@ pub async fn drain_inbound<'c>(engine: &mut Lease, ctx: &Ctx<'c>) -> Result<usiz
             if key.seq > high {
                 break 'pass;
             }
-            let row = inbound_row(engine, ctx, &mut busy, key, raw).await?;
+            let row = inbound_row(engine, ctx, &mut busy, catalog_gen, key, raw).await?;
             handled += note_row(&mut ledger, key.seq, row);
             cursor = key.seq + 1;
             ledger.scanned_to(cursor);
@@ -710,6 +713,7 @@ async fn inbound_row<'c>(
     engine: &mut Lease,
     ctx: &Ctx<'c>,
     busy: &mut Busy,
+    catalog_gen: u64,
     key: cairn_engine::InboundKey,
     raw: Bytes,
 ) -> Result<Row> {
@@ -736,7 +740,9 @@ async fn inbound_row<'c>(
         }
     };
     match msg {
-        InterPartition::StartCall(sc) => inbound_start_call(engine, ctx, busy, key, sc).await,
+        InterPartition::StartCall(sc) => {
+            inbound_start_call(engine, ctx, busy, catalog_gen, key, sc).await
+        }
         InterPartition::Completion(dc) => {
             let Some(g) = try_lock(ctx, busy, dc.target) else {
                 return Ok(Row::Left(Park::Lock(dc.target)));
@@ -787,6 +793,7 @@ async fn inbound_start_call<'c>(
     engine: &mut Lease,
     ctx: &Ctx<'c>,
     busy: &mut Busy,
+    catalog_gen: u64,
     key: cairn_engine::InboundKey,
     sc: StartCall,
 ) -> Result<Row> {
@@ -857,10 +864,9 @@ async fn inbound_start_call<'c>(
         // same callee wait behind `StartCall`.
         A::Shed => Ok(Row::Left(Park::Shed(sc.callee))),
         A::NotYet(admit::WaitReason::Lock) => Ok(Row::Left(Park::Lock(sc.callee))),
-        A::NotYet(admit::WaitReason::Catalog) => Ok(Row::Left(Park::Catalog(
-            ctx.drainer.catalog_gen(),
-            sc.callee,
-        ))),
+        A::NotYet(admit::WaitReason::Catalog) => {
+            Ok(Row::Left(Park::Catalog(catalog_gen, sc.callee)))
+        }
         // Creation is **idempotent**: if it already exists it is not created again. So
         // deleting the inbound row in a separate commit afterwards is safe — dying in between
         // only leads to a reprocessing with no side effects.

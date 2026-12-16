@@ -1077,9 +1077,9 @@ async fn on_purge(
         // The audit row goes with the purge commit — archiving ran before with the engine
         // released, but no other commit touches a finished id.
         let audit = ctx.audit_begin(&mut engine, id).await;
-        let (out, outcome) = match engine.status(&id).await? {
+        let (out, outcome) = match engine.status_at(&id).await? {
             None => (PurgeOutcome::NotFound, "not_found"),
-            Some(s) if !s.is_terminal() => (PurgeOutcome::StillRunning, "noop"),
+            Some((s, _)) if !s.is_terminal() => (PurgeOutcome::StillRunning, "noop"),
             Some(_) => {
                 turn::purge_archived(&mut engine, &id, None).await?;
                 (PurgeOutcome::Purged, "ok")
