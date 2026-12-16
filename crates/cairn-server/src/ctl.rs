@@ -3974,8 +3974,9 @@ async fn bulk_output_findings(
         std::collections::BTreeMap::new();
     let mut bulk_rows: std::collections::BTreeMap<cairn_store::keys::InvocationId, usize> =
         std::collections::BTreeMap::new();
-    // Only track purging ids for invocations that actually have a bulk stub (bounded by
-    // `bulk_stubs.len()`; `Table::InvocationStatus` 0x01 always sorts before `InvocationMeta` 0x1B).
+    // Track purging ids for tenants currently in `deleting` so both missing-output and
+    // orphan-output rows belonging to a deleting tenant get `heals(...)`. Empty when no
+    // tenant is deleting.
     let mut purging_ids: std::collections::BTreeSet<cairn_store::keys::InvocationId> =
         std::collections::BTreeSet::new();
     let mut overflow = false;
@@ -3983,8 +3984,8 @@ async fn bulk_output_findings(
         .scan_fold(&[], |k, v| {
             match table_of(k) {
                 Some(Table::InvocationMeta) => {
-                    if let Some(id) = qi::parse_meta_key(k) {
-                        if bulk_stubs.contains_key(&id) {
+                    if !deleting.is_empty() {
+                        if let Some(id) = qi::parse_meta_key(k) {
                             if let Some(m) = qi::InvocationMeta::decode(v) {
                                 if deleting.contains(m.tenant.as_str()) {
                                     purging_ids.insert(id);
@@ -4011,7 +4012,9 @@ async fn bulk_output_findings(
                 }
                 _ => {}
             }
-            if bulk_stubs.len() >= QUERY_VERIFY_MAX_ROWS || bulk_rows.len() >= QUERY_VERIFY_MAX_ROWS
+            if bulk_stubs.len() >= QUERY_VERIFY_MAX_ROWS
+                || bulk_rows.len() >= QUERY_VERIFY_MAX_ROWS
+                || purging_ids.len() >= QUERY_VERIFY_MAX_ROWS
             {
                 overflow = true;
                 return false;
@@ -4461,5 +4464,83 @@ mod query_index_tests {
         let found = query_index_compare(9, &hot, &index, &readable, &BTreeSet::new());
         assert_eq!(found.len(), 2, "{found:?}");
         assert!(found.iter().all(|f| f.heals.is_none()), "{found:?}");
+    }
+
+    /// `bulk_output_findings` classifies both missing-output stubs AND orphan output rows
+    /// belonging to a tenant in `deleting` as healing findings (`heals.is_some()`), while
+    /// keeping orphan output rows of live tenants as real findings (`heals.is_none()`).
+    #[tokio::test]
+    async fn bulk_output_findings_classifies_orphan_and_missing_for_deleting_tenants() {
+        let store: std::sync::Arc<dyn slatedb::object_store::ObjectStore> =
+            std::sync::Arc::new(slatedb::object_store::memory::InMemory::new());
+        let stores = ObjectStores::single(cairn_store::StoreLocation::from_store(
+            store,
+            "",
+            "memory://",
+        ));
+        let mut w = cairn_store::PartitionWriter::open(
+            cairn_store::LeadershipGrant::single_node(cairn_store::PartitionId(0)),
+            stores.open_db(0).await.unwrap(),
+        )
+        .await
+        .unwrap();
+
+        let stub = cairn_engine::InvocationStatus::Completed(
+            cairn_engine::InvocationOutput::Bulk { len: 8 },
+        )
+        .encode(1_000);
+        let mut m = cairn_store::Mutations::new();
+
+        // 1. Deleting tenant: stub without bulk row (`missing_purging`).
+        let id_missing = [1u8; 24];
+        m.put_invocation_meta(&id_missing, &meta("gone"));
+        m.set_invocation_status(&id_missing, &stub);
+
+        // 2. Deleting tenant: orphan bulk row without status stub (`orphan_purging`).
+        let id_orphan_gone = [2u8; 24];
+        m.put_invocation_meta(&id_orphan_gone, &meta("gone"));
+        m.set_invocation_output(&id_orphan_gone, b"12345678");
+
+        // 3. Live tenant: orphan bulk row without status stub (real error).
+        let id_orphan_live = [3u8; 24];
+        m.put_invocation_meta(&id_orphan_live, &meta("acme"));
+        m.set_invocation_output(&id_orphan_live, b"12345678");
+
+        // 4. Live tenant: valid matching stub + bulk row (clean).
+        let id_ok = [4u8; 24];
+        m.put_invocation_meta(&id_ok, &meta("acme"));
+        m.set_invocation_status(&id_ok, &stub);
+        m.set_invocation_output(&id_ok, b"12345678");
+
+        w.commit(m).await.unwrap();
+        match w.durability().unwrap() {
+            cairn_store::Durability::Ready(_) => {}
+            cairn_store::Durability::Wait(p) => {
+                p.durable().await.unwrap();
+            }
+        }
+        w.seal().await.unwrap();
+
+        let reader = stores.open_reader(0, Duration::from_secs(60)).await.unwrap();
+        let deleting = BTreeSet::from(["gone".to_string()]);
+        let found = bulk_output_findings(&reader, 0, &deleting).await.unwrap();
+        reader.close().await.unwrap();
+
+        let real: Vec<&Finding> = found.iter().filter(|f| f.heals.is_none()).collect();
+        let healing: Vec<&Finding> = found.iter().filter(|f| f.heals.is_some()).collect();
+        assert_eq!(real.len(), 1, "expected exactly 1 real orphan finding: {found:?}");
+        assert!(
+            real[0]
+                .detail
+                .contains("1 orphan Table::InvocationOutput rows"),
+            "{real:?}"
+        );
+        assert_eq!(healing.len(), 1, "expected 1 healing finding for deleting tenant: {found:?}");
+        assert!(
+            healing[0]
+                .detail
+                .contains("1 missing / 1 orphan bulk output rows belong to tenants in deleting"),
+            "{healing:?}"
+        );
     }
 }

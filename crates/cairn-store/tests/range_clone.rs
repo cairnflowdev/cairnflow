@@ -1276,3 +1276,103 @@ async fn adopt_unowned_db_records_the_db_wal_kind() -> Result<()> {
     }
     Ok(())
 }
+
+/// **G35 — split children reuse the parent's cached SST blocks in the shared `DbCache`.**
+///
+/// `ObjectStores::build_db` and `open_reader` opt into SlateDB's `with_shared_clone_cache(true)`
+/// so block cache keys for cloned `external_dbs` SSTs are scoped by the SST's owning root path
+/// (`ranges/0/...`) instead of the child's `db_cache_id`. After a split, both siblings read
+/// parent SST blocks directly from the shared cache without re-fetching `ranges/0/compacted/*`
+/// from the object store.
+#[tokio::test]
+async fn split_siblings_share_block_cache_entries() -> Result<()> {
+    let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let faulty = FaultyStore::wrap(inner);
+    let stores = ObjectStores::single(StoreLocation::from_store(faulty.clone(), "", "memory://"));
+
+    let left_id = cairn_store::make_invocation_id(PartitionKey(0x0010_0000), [0x11; 16]);
+    let right_id =
+        cairn_store::make_invocation_id(PartitionKey(0xFFFF_0000_0000_0000), [0x22; 16]);
+
+    // 1. Write one row in each half of range 0, flush to SST, and seal.
+    let mut parent = writer(&stores, 0).await?;
+    let mut m = Mutations::new();
+    m.append_journal(&left_id, 0, b"left-parent-payload");
+    m.append_journal(&right_id, 0, b"right-parent-payload");
+    parent.commit(m).await?;
+    match parent.durability()? {
+        Durability::Ready(_) => {}
+        Durability::Wait(p) => {
+            p.durable().await?;
+        }
+    }
+    parent.seal().await?;
+
+    // 2. Warm the shared `DbCache` by reading both keys from parent range 0 via a reader.
+    let reader = stores
+        .open_reader(0, std::time::Duration::from_secs(60))
+        .await?;
+    assert_eq!(
+        reader.journal(&left_id).await?,
+        vec![(0, bytes::Bytes::from_static(b"left-parent-payload"))]
+    );
+    assert_eq!(
+        reader.journal(&right_id).await?,
+        vec![(0, bytes::Bytes::from_static(b"right-parent-payload"))]
+    );
+    reader.close().await?;
+
+    // 3. Split-clone range 0 into left (range 1) and right (range 2).
+    let mid = PartitionKey(0x8000_0000_0000_0000);
+    stores
+        .clone_range(PartitionId(0), PartitionId(1), (PartitionKey(0), mid))
+        .await?;
+    stores
+        .clone_range(
+            PartitionId(0),
+            PartitionId(2),
+            (PartitionKey(mid.0 + 1), PartitionKey(u64::MAX)),
+        )
+        .await?;
+
+    // 4. Open both children, start recording reads, and read both parent keys.
+    let child_left = writer(&stores, 1).await?;
+    let child_right = writer(&stores, 2).await?;
+    let before_cache = stores.db_cache_snapshot();
+    faulty.record_reads();
+
+    assert_eq!(
+        child_left
+            .get(&cairn_store::keys::journal_entry(&left_id, 0))
+            .await?
+            .as_deref(),
+        Some(&b"left-parent-payload"[..])
+    );
+    assert_eq!(
+        child_right
+            .get(&cairn_store::keys::journal_entry(&right_id, 0))
+            .await?
+            .as_deref(),
+        Some(&b"right-parent-payload"[..])
+    );
+
+    let after_cache = stores.db_cache_snapshot();
+    let parent_sst_reads: Vec<_> = faulty
+        .take_reads()
+        .into_iter()
+        .filter(|(path, _)| path.as_ref().starts_with("ranges/0/compacted/"))
+        .collect();
+
+    assert!(
+        after_cache.block_hits > before_cache.block_hits,
+        "expected shared DbCache block hits when siblings read parent SST blocks: before={before_cache:?} after={after_cache:?}"
+    );
+    assert!(
+        parent_sst_reads.is_empty(),
+        "split siblings re-fetched parent SSTs instead of hitting the shared clone cache: {parent_sst_reads:?}"
+    );
+
+    child_left.seal().await?;
+    child_right.seal().await?;
+    Ok(())
+}

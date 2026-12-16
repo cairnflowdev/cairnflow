@@ -280,6 +280,10 @@ pub struct NodeConfig {
     /// Unified node-wide RAM budget (`--memory-budget`). `None` = keep the
     /// standalone per-subsystem defaults.
     pub memory_budget: Option<crate::memory_budget::MemoryBudget>,
+    /// Explicit node-wide replay RAM cap (`--replay-ram-budget-bytes`). When `Some`,
+    /// takes precedence over `memory_budget.replay_ram_bytes` even if the chosen value
+    /// equals `DEFAULT_REPLAY_RAM_BUDGET`.
+    pub replay_ram_budget_bytes: Option<u64>,
     /// The web console on the ingress port (`--no-ui`, `--ui-base-path`). On by
     /// default at `/ui`, as in the binary.
     pub ui: crate::ui::UiConfig,
@@ -393,6 +397,7 @@ impl NodeConfig {
             query_worker: None,
             disk_cache: None,
             memory_budget: None,
+            replay_ram_budget_bytes: None,
             ui: crate::ui::UiConfig::default(),
             egress: crate::egress::EgressPolicy::default(),
             identity_master: None,

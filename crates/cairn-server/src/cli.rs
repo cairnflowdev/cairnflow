@@ -2646,6 +2646,7 @@ async fn run(
             }
         }),
         memory_budget: args.memory_budget,
+        replay_ram_budget_bytes: Some(args.replay_ram_budget_bytes),
         ui: crate::ui::UiConfig {
             enabled: !args.no_ui,
             base_path: args.ui_base_path.clone(),
@@ -3793,7 +3794,8 @@ mod tests {
         assert_eq!(large.max_concurrent_turns, 128);
         assert_eq!(large.replay_ram_budget_bytes, b4.replay_ram_bytes);
 
-        // Explicit flags override `--memory-budget` derived defaults.
+        // Explicit flags override `--memory-budget` derived defaults, including when the
+        // explicit value equals the standalone default (256 MiB).
         let custom = ok(&[
             "--memory-budget",
             "4GiB",
@@ -3804,6 +3806,17 @@ mod tests {
         ]);
         assert_eq!(custom.max_concurrent_turns, 48);
         assert_eq!(custom.replay_ram_budget_bytes, 64 << 20);
+
+        let explicit_default = ok(&[
+            "--memory-budget",
+            "4GiB",
+            "--replay-ram-budget-bytes",
+            &crate::replay_budget::DEFAULT_REPLAY_RAM_BUDGET.to_string(),
+        ]);
+        assert_eq!(
+            explicit_default.replay_ram_budget_bytes,
+            crate::replay_budget::DEFAULT_REPLAY_RAM_BUDGET
+        );
 
         // `--profile saas` derives `max_turns_per_tenant` from the scaled turn count.
         let deny = ["--egress-deny-cidr", "203.0.113.7"];
