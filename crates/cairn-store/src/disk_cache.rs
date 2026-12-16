@@ -18,12 +18,16 @@
 //! the copies; they disappear when evicted or when the directory is deleted — see the disk
 //! cache section of `docs/self-hosting.md`.
 
-// SlateDB 0.18 marks `CachedObjectStore` deprecated (replaced by a mirror or
-// `FoyerHybridCache`). Moving to `FoyerHybridCache` is a separate change; until then this
-// whole module keeps using it.
+// SlateDB 0.18 marks `CachedObjectStore` deprecated (replaced by `ObjectStoreMirror` or
+// `FoyerHybridCache`). `slatedb_mirror::ObjectStoreMirror` (RFC 0034) is a single-DB
+// whole-object mirror with no size cap / LRU eviction, no cloning support
+// (`SlateDbMirrorPolicy` rejects manifests under other roots), and fails writes on an
+// unwritable local disk (`MirrorError::WriteCommitted` violates contract D4). Cairnflow's
+// multi-range bounded disk cache with WP-03 compactor `Probe` SSD hits therefore stays on
+// `CachedObjectStore` until `FoyerHybridCache` supports the same multi-range + probe contract.
 #![allow(
     deprecated,
-    reason = "CachedObjectStore is deprecated since SlateDB 0.18; removed when the cache moves to FoyerHybridCache"
+    reason = "CachedObjectStore is required for multi-range bounded LRU disk cache + compactor Probe (ObjectStoreMirror has no size cap or multi-DB cloning support)"
 )]
 
 use {
@@ -47,9 +51,9 @@ use {
 
 /// Default cache cap (`--disk-cache-bytes`): 16 GiB.
 pub const DEFAULT_MAX_BYTES: u64 = 16 << 30;
-/// Cap on open file handles kept by the disk cache (SlateDB's default is 1000, which eats into
-/// container FD limits alongside HTTP sockets and query-worker pipes).
-pub const DEFAULT_MAX_OPEN_FILE_HANDLES: usize = 64;
+/// Cap on open file handles kept by the disk cache (raised from 64 to 256 so multi-range
+/// nodes with many active SSTs avoid FD churn while staying well under container FD limits).
+pub const DEFAULT_MAX_OPEN_FILE_HANDLES: usize = 256;
 /// Size of one part — the fork's default.
 pub const PART_BYTES: usize = 4 << 20;
 /// Cap on the bytes warmed **per range** when a range is taken over.

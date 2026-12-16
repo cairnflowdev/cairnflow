@@ -264,9 +264,23 @@ pub(crate) fn counted_shared_db_cache() -> Arc<CountedDbCache> {
 /// SlateDB 0.17 already has this API (`DbBuilder::with_db_cache`): the shared cache is a
 /// matter of *using* it, not of patching.
 pub fn shared_db_cache() -> Arc<dyn DbCache> {
+    use slatedb::db_cache::{DEFAULT_BLOCK_CACHE_CAPACITY, DEFAULT_META_CACHE_CAPACITY};
+    shared_db_cache_split(DEFAULT_BLOCK_CACHE_CAPACITY, DEFAULT_META_CACHE_CAPACITY)
+}
+
+/// Builds a node-wide shared `DbCache` sized to `total_bytes`, split 80% block cache /
+/// 20% SST metadata cache (matching SlateDB's 4:1 ratio).
+pub fn shared_db_cache_sized(total_bytes: u64) -> Arc<dyn DbCache> {
+    let total = total_bytes.max(8 << 20);
+    let meta = (total / 5).max(1 << 20);
+    let block = total.saturating_sub(meta).max(4 << 20);
+    shared_db_cache_split(block, meta)
+}
+
+fn shared_db_cache_split(block_bytes: u64, meta_bytes: u64) -> Arc<dyn DbCache> {
     use slatedb::db_cache::{
         foyer::{FoyerCache, FoyerCacheOptions},
-        SplitCache, DEFAULT_BLOCK_CACHE_CAPACITY, DEFAULT_META_CACHE_CAPACITY,
+        SplitCache,
     };
     let foyer = |max_capacity| -> Arc<dyn DbCache> {
         Arc::new(FoyerCache::new_with_opts(FoyerCacheOptions {
@@ -276,8 +290,8 @@ pub fn shared_db_cache() -> Arc<dyn DbCache> {
     };
     Arc::new(
         SplitCache::new()
-            .with_block_cache(Some(foyer(DEFAULT_BLOCK_CACHE_CAPACITY)))
-            .with_meta_cache(Some(foyer(DEFAULT_META_CACHE_CAPACITY)))
+            .with_block_cache(Some(foyer(block_bytes)))
+            .with_meta_cache(Some(foyer(meta_bytes)))
             .build(),
     )
 }

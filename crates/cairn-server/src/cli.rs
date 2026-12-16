@@ -93,6 +93,9 @@ struct Args {
     max_turns_per_tenant: usize,
     /// The node's replay RAM budget, bytes. `0` = off.
     replay_ram_budget_bytes: u64,
+    /// Unified node-wide RAM budget (`--memory-budget <size|auto>`). `None` = keep the
+    /// standalone per-subsystem defaults.
+    memory_budget: Option<crate::memory_budget::MemoryBudget>,
     /// Default caps for absent fields of the `tenants` registry: empty = absent means no
     /// cap; the SaaS profile sets [`saas_tenant_defaults`].
     tenant_defaults: cairn_engine::TenantLimit,
@@ -375,6 +378,8 @@ fn parse_args_from(
 struct Parsing {
     main_store: Option<String>,
     data_dir: Option<PathBuf>,
+    max_concurrent_turns_explicit: bool,
+    replay_ram_budget_explicit: bool,
     /// `main_store` here is not used until `finish`.
     args: Args,
 }
@@ -384,6 +389,8 @@ impl Parsing {
         Self {
             main_store: None,
             data_dir: None,
+            max_concurrent_turns_explicit: false,
+            replay_ram_budget_explicit: false,
             args: Args {
                 main_store: String::new(),
                 wal_store: None,
@@ -410,6 +417,7 @@ impl Parsing {
                 inactivity_timeout_max_ms: crate::discovery::INACTIVITY_TIMEOUT_MAX_MS,
                 max_turns_per_tenant: 0,
                 replay_ram_budget_bytes: crate::replay_budget::DEFAULT_REPLAY_RAM_BUDGET,
+                memory_budget: None,
                 tenant_defaults: cairn_engine::TenantLimit::default(),
                 key_rate: None,
                 queue_wait_ms: crate::turn::DEFAULT_QUEUE_WAIT.as_millis() as u64,
@@ -489,6 +497,14 @@ impl Parsing {
             main_store,
             ..self.args
         };
+        if let Some(budget) = args.memory_budget {
+            if !self.replay_ram_budget_explicit {
+                args.replay_ram_budget_bytes = budget.replay_ram_bytes;
+            }
+            if !self.max_concurrent_turns_explicit {
+                args.max_concurrent_turns = budget.recommended_max_concurrent_turns();
+            }
+        }
         if args.profile == Some(Profile::Saas) {
             apply_saas(&mut args)?;
         }
@@ -885,7 +901,10 @@ const ENV: &[EnvVar] = &[
     EnvVar {
         name: "CAIRNFLOW_MAX_CONCURRENT_TURNS",
         apply: |p, v| {
-            lenient(&mut p.args.max_concurrent_turns, v);
+            if let Ok(n) = v.parse() {
+                p.args.max_concurrent_turns = n;
+                p.max_concurrent_turns_explicit = true;
+            }
             Ok(())
         },
     },
@@ -906,7 +925,19 @@ const ENV: &[EnvVar] = &[
     EnvVar {
         name: "CAIRNFLOW_REPLAY_RAM_BUDGET_BYTES",
         apply: |p, v| {
-            lenient(&mut p.args.replay_ram_budget_bytes, v);
+            if let Ok(n) = v.parse() {
+                p.args.replay_ram_budget_bytes = n;
+                p.replay_ram_budget_explicit = true;
+            }
+            Ok(())
+        },
+    },
+    EnvVar {
+        name: "CAIRNFLOW_MEMORY_BUDGET",
+        apply: |p, v| {
+            if let Ok(b) = crate::memory_budget::parse_memory_budget(v) {
+                p.args.memory_budget = Some(b);
+            }
             Ok(())
         },
     },
@@ -1598,6 +1629,7 @@ const FLAGS: &[Flag] = &[
         name: "--max-concurrent-turns",
         apply: Apply::Value(|p, f, v| {
             p.args.max_concurrent_turns = at_least_one(f, v)?;
+            p.max_concurrent_turns_explicit = true;
             Ok(())
         }),
     },
@@ -1621,6 +1653,16 @@ const FLAGS: &[Flag] = &[
         name: "--replay-ram-budget-bytes",
         apply: Apply::Value(|p, f, v| {
             p.args.replay_ram_budget_bytes = number(f, v)?;
+            p.replay_ram_budget_explicit = true;
+            Ok(())
+        }),
+    },
+    Flag {
+        name: "--memory-budget",
+        apply: Apply::Value(|p, f, v| {
+            p.args.memory_budget = Some(
+                crate::memory_budget::parse_memory_budget(v).map_err(|e| format!("{f}: {e}"))?,
+            );
             Ok(())
         }),
     },
@@ -2098,6 +2140,12 @@ fn print_help() {
          deployment; its attempt is not counted. One tenant holds at most a quarter\n\
          (its first turn always runs); turns with journals up to min(1 MiB, N/64)\n\
          always run. A turn always runs when nothing else holds the budget.\n\
+         --memory-budget SIZE|auto (CAIRNFLOW_MEMORY_BUDGET) unified node RAM budget\n\
+         (e.g. 1GiB, 4GiB, or auto = 70% of container/host RAM; min 128MiB). Splits\n\
+         the budget across the shared block/meta cache (40%), replay budget (20%),\n\
+         streams (10%), artifact cache (10%), value cache (10%), queue cache (5%),\n\
+         and unflushed memtables (5%), and scales default --max-concurrent-turns\n\
+         (32 <= 1.5GiB, 64 < 4GiB, 128 < 8GiB, 256 >= 8GiB) unless explicitly set.\n\
          \n\
          --queue-wait-ms N     limit on waiting for a slot in the queue; when it runs\n\
          \x20                     out the client gets 429 and the turn is rescheduled (0 = wait forever)\n\
@@ -2597,6 +2645,7 @@ async fn run(
                 max_open_file_handles: cairn_store::disk_cache::DEFAULT_MAX_OPEN_FILE_HANDLES,
             }
         }),
+        memory_budget: args.memory_budget,
         ui: crate::ui::UiConfig {
             enabled: !args.no_ui,
             base_path: args.ui_base_path.clone(),
@@ -3729,5 +3778,52 @@ mod tests {
             parse(&[], &["--no-auth=true"]).err().as_deref(),
             Some("--no-auth does not take a value")
         );
+    }
+
+    #[test]
+    fn memory_budget_scales_caches_and_turns_respecting_explicit_overrides() {
+        let small = ok(&["--memory-budget", "1GiB"]);
+        let b1 = small.memory_budget.expect("1GiB budget parsed");
+        assert_eq!(b1.total_bytes, 1 << 30);
+        assert_eq!(small.max_concurrent_turns, 32);
+        assert_eq!(small.replay_ram_budget_bytes, b1.replay_ram_bytes);
+
+        let large = ok(&["--memory-budget=4GiB"]);
+        let b4 = large.memory_budget.expect("4GiB budget parsed");
+        assert_eq!(large.max_concurrent_turns, 128);
+        assert_eq!(large.replay_ram_budget_bytes, b4.replay_ram_bytes);
+
+        // Explicit flags override `--memory-budget` derived defaults.
+        let custom = ok(&[
+            "--memory-budget",
+            "4GiB",
+            "--max-concurrent-turns",
+            "48",
+            "--replay-ram-budget-bytes",
+            "67108864",
+        ]);
+        assert_eq!(custom.max_concurrent_turns, 48);
+        assert_eq!(custom.replay_ram_budget_bytes, 64 << 20);
+
+        // `--profile saas` derives `max_turns_per_tenant` from the scaled turn count.
+        let deny = ["--egress-deny-cidr", "203.0.113.7"];
+        let saas = |extra: &[&str]| {
+            parse(
+                SAAS_ENV,
+                &[&["--profile", "saas"][..], &deny, extra].concat(),
+            )
+            .unwrap_or_else(|e| panic!("{extra:?}: {e}"))
+        };
+        let saas_large = saas(&["--memory-budget", "4GiB"]);
+        assert_eq!(saas_large.max_concurrent_turns, 128);
+        assert_eq!(saas_large.max_turns_per_tenant, 32);
+
+        let saas_small = saas(&["--memory-budget", "1GiB"]);
+        assert_eq!(saas_small.max_concurrent_turns, 32);
+        assert_eq!(saas_small.max_turns_per_tenant, 8);
+
+        assert!(parse(&[], &["--memory-budget", "32MiB"]).is_err());
+        assert!(parse(&[], &["--memory-budget", "bad"]).is_err());
+        assert!(ok(&["--memory-budget", "auto"]).memory_budget.is_some());
     }
 }

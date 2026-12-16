@@ -131,6 +131,9 @@ pub struct ObjectStores {
     trash_seen: crate::trash::Seen,
     /// Node-wide semaphore capping total concurrent subcompactions across all ranges.
     compaction_semaphore: Arc<tokio::sync::Semaphore>,
+    /// Optional per-range cap on unflushed memtable bytes (`Settings::max_unflushed_bytes`,
+    /// derived from `--memory-budget` when configured). `None` = SlateDB's default.
+    max_unflushed_bytes: Option<usize>,
 }
 
 /// Which object-storage tier [`ObjectStores::map_stores`] is wrapping.
@@ -159,6 +162,7 @@ impl ObjectStores {
             data_dir: None,
             trash_seen: Default::default(),
             compaction_semaphore: default_compaction_semaphore(),
+            max_unflushed_bytes: None,
         }
     }
 
@@ -328,6 +332,21 @@ impl ObjectStores {
         self
     }
 
+    /// Replaces the shared node-wide `DbCache` with one sized to `total_bytes`
+    /// (80% block cache, 20% metadata cache; `--memory-budget`).
+    pub fn with_db_cache_bytes(mut self, total_bytes: u64) -> Self {
+        self.db_cache = CountedDbCache::new(shared_db_cache_sized(total_bytes));
+        self
+    }
+
+    /// Sets the per-range unflushed memtable cap (`Settings::max_unflushed_bytes`,
+    /// clamping `l0_sst_size_bytes` to at most half so flushes always fire before
+    /// backpressure stalls).
+    pub fn with_max_unflushed_bytes(mut self, bytes: usize) -> Self {
+        self.max_unflushed_bytes = Some(bytes);
+        self
+    }
+
     /// Node-wide in-memory `DbCache` hit/miss counters across every range Db and reader.
     pub fn db_cache_snapshot(&self) -> DbCacheSnapshot {
         self.db_cache.snapshot()
@@ -385,6 +404,7 @@ impl ObjectStores {
             data_dir: None,
             trash_seen: Default::default(),
             compaction_semaphore: default_compaction_semaphore(),
+            max_unflushed_bytes: None,
         })
     }
 

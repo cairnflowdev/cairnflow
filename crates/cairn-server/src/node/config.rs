@@ -277,6 +277,9 @@ pub struct NodeConfig {
     /// The node's SST disk cache (`--disk-cache-dir`). `None` = off (the
     /// default; never on in deterministic simulation — real disk I/O).
     pub disk_cache: Option<cairn_store::disk_cache::DiskCacheConfig>,
+    /// Unified node-wide RAM budget (`--memory-budget`, WP-17). `None` = keep the
+    /// standalone per-subsystem defaults.
+    pub memory_budget: Option<crate::memory_budget::MemoryBudget>,
     /// The web console on the ingress port (`--no-ui`, `--ui-base-path`). On by
     /// default at `/ui`, as in the binary.
     pub ui: crate::ui::UiConfig,
@@ -389,6 +392,7 @@ impl NodeConfig {
             query_threads: crate::query::http::QUERY_THREADS,
             query_worker: None,
             disk_cache: None,
+            memory_budget: None,
             ui: crate::ui::UiConfig::default(),
             egress: crate::egress::EgressPolicy::default(),
             identity_master: None,

@@ -69,7 +69,7 @@ pub async fn start(cfg: NodeConfig) -> Result<RunningNode, Error> {
         slow,
         quarantine,
         quiet_lease,
-        streams,
+        mut streams,
         http_header_timeout,
         query_limits,
         query_tenant_budget,
@@ -78,6 +78,7 @@ pub async fn start(cfg: NodeConfig) -> Result<RunningNode, Error> {
         query_threads,
         query_worker,
         disk_cache,
+        memory_budget,
         ui,
         egress,
         identity_master,
@@ -129,6 +130,28 @@ pub async fn start(cfg: NodeConfig) -> Result<RunningNode, Error> {
     let stores = match flush_interval {
         Some(every) => stores.with_flush_interval(every),
         None => stores,
+    };
+    let stores = if let Some(b) = memory_budget {
+        streams.node_ram = b.stream_ram_bytes;
+        let per_range_unflushed =
+            b.per_range_max_unflushed_bytes(usize::from(mode.partitions)) as usize;
+        tracing::info!(
+            total_mib = b.total_bytes >> 20,
+            db_cache_mib = b.db_cache_bytes >> 20,
+            replay_mib = b.replay_ram_bytes >> 20,
+            stream_mib = b.stream_ram_bytes >> 20,
+            artifact_cache_mib = b.artifact_cache_bytes >> 20,
+            value_cache_mib = b.value_cache_bytes >> 20,
+            queue_cache_mib = b.queue_cache_bytes >> 20,
+            per_range_memtable_mib = per_range_unflushed >> 20,
+            max_concurrent_turns = limits.max_concurrent_turns,
+            "node memory budget active"
+        );
+        stores
+            .with_db_cache_bytes(b.db_cache_bytes)
+            .with_max_unflushed_bytes(per_range_unflushed)
+    } else {
+        stores
     };
     // Disk cache: **after** the local CAS layer — the cache wraps the store it sees when
     // built, and Dbs go through the cache.
@@ -420,15 +443,28 @@ pub async fn start(cfg: NodeConfig) -> Result<RunningNode, Error> {
     tracing::info!(read_path = value_urls.name(), "value read path");
     let value_urls = Arc::new(value_urls);
     let pool = pool.with_value_urls(Arc::clone(&value_urls));
-    // The node's shared LRU segment cache: shared by all ranges and the ingress read path.
+    // The node's shared LRU segment/artifact/queue caches: sized from `--memory-budget`
+    // when active, otherwise each cache keeps its standalone default cap.
+    let (value_cap, artifact_cap, queue_cap) = match memory_budget {
+        Some(b) => (
+            b.value_cache_bytes,
+            b.artifact_cache_bytes,
+            b.queue_cache_bytes,
+        ),
+        None => (
+            cairn_store::value::CACHE_NODE_BYTES,
+            cairn_store::artifact::CACHE_NODE_BYTES,
+            cairn_store::queue_chunk::CACHE_NODE_BYTES,
+        ),
+    };
     let value_cache = Arc::new(cairn_store::artifact::ArtifactCache::new(
-        cairn_store::artifact::CacheBudget::new(cairn_store::value::CACHE_NODE_BYTES),
+        cairn_store::artifact::CacheBudget::new(value_cap),
     ));
     let artifact_cache = Arc::new(cairn_store::artifact::ArtifactCache::new(
-        cairn_store::artifact::CacheBudget::new(cairn_store::artifact::CACHE_NODE_BYTES),
+        cairn_store::artifact::CacheBudget::new(artifact_cap),
     ));
     let queue_cache = Arc::new(cairn_store::queue_chunk::QueueChunkCache::new(
-        cairn_store::artifact::CacheBudget::new(cairn_store::queue_chunk::CACHE_NODE_BYTES),
+        cairn_store::artifact::CacheBudget::new(queue_cap),
     ));
     let warm_tasks = WarmTasks::default();
     let spawner = RangeSpawner {
