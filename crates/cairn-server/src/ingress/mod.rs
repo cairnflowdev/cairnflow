@@ -90,8 +90,23 @@ mod identity;
 // The cell's OIDC relying party configuration.
 mod oidc;
 
+/// Shared ingress application state.
+///
+/// Wrapped in a single [`Arc`] so Axum's per-request and per-middleware state
+/// clones are one atomic refcount increment instead of deep-cloning ~58 fields
+/// on every HTTP request.
 #[derive(Clone)]
-pub struct AppState {
+pub struct AppState(Arc<AppStateInner>);
+
+impl std::ops::Deref for AppState {
+    type Target = AppStateInner;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+#[derive(Clone)]
+pub struct AppStateInner {
     /// Routing, id generation, NotLeader answers — independent of HTTP.
     router: Router,
     /// The client of internal paths (forwarding to the leader, asking sibling nodes) —
@@ -230,6 +245,10 @@ pub struct AppState {
 }
 
 impl AppState {
+    fn inner_mut(&mut self) -> &mut AppStateInner {
+        Arc::make_mut(&mut self.0)
+    }
+
     /// The node's query layer, if enabled.
     pub fn query(&self) -> Option<&crate::query::QueryService> {
         self.query.as_ref()
@@ -253,7 +272,7 @@ impl AppState {
     }
 
     pub fn with_query(mut self, q: Option<crate::query::QueryService>) -> Self {
-        self.query = q;
+        self.inner_mut().query = q;
         self
     }
 
@@ -276,7 +295,7 @@ impl AppState {
         deployments: Option<cairn_store::DeploymentStore>,
         followers: Option<crate::follower::FollowerReads>,
     ) -> Self {
-        Self {
+        Self(Arc::new(AppStateInner {
             router: Router {
                 partitions,
                 registry: registry.clone(),
@@ -339,7 +358,7 @@ impl AppState {
             extra_internal: Vec::new(),
             extra_audit: None,
             extensions: Vec::new(),
-        }
+        }))
     }
 
     /// Attaches extension routers, audit classifiers, and metric hooks.
@@ -350,10 +369,11 @@ impl AppState {
         extra_audit: Option<crate::audit::ExtraAuditClass>,
         extensions: Vec<Arc<dyn crate::ext::NodeExtension>>,
     ) -> Self {
-        self.extra_ingress = extra_ingress;
-        self.extra_internal = extra_internal;
-        self.extra_audit = extra_audit;
-        self.extensions = extensions;
+        let inner = self.inner_mut();
+        inner.extra_ingress = extra_ingress;
+        inner.extra_internal = extra_internal;
+        inner.extra_audit = extra_audit;
+        inner.extensions = extensions;
         self
     }
 
@@ -364,32 +384,33 @@ impl AppState {
 
     /// The egress policy of requests on behalf of a tenant.
     pub fn with_egress(mut self, policy: std::sync::Arc<crate::egress::EgressPolicy>) -> Self {
-        self.tenant_h2 = crate::egress::TenantHttp::h2c(std::sync::Arc::clone(&policy));
-        self.tenant_http = crate::egress::TenantHttp::h1(policy);
+        let inner = self.inner_mut();
+        inner.tenant_h2 = crate::egress::TenantHttp::h2c(std::sync::Arc::clone(&policy));
+        inner.tenant_http = crate::egress::TenantHttp::h1(policy);
         self
     }
 
     /// The policy for choosing the transport mode at registration.
     pub fn with_deploy_transport(mut self, p: crate::discovery::TransportPolicy) -> Self {
-        self.deploy_transport = p;
+        self.inner_mut().deploy_transport = p;
         self
     }
 
     /// `https://` + an SDK declaring BIDI ⇒ `REQUEST_RESPONSE`.
     /// New deployments do not record `rrCompression`.
     pub fn with_deploy_no_rr_compression(mut self, on: bool) -> Self {
-        self.deploy_no_rr_compression = on;
+        self.inner_mut().deploy_no_rr_compression = on;
         self
     }
 
     pub fn with_deploy_https_request_response(mut self, on: bool) -> Self {
-        self.deploy_https_request_response = on;
+        self.inner_mut().deploy_https_request_response = on;
         self
     }
 
     /// The node's request identity signer.
     pub fn with_identity(mut self, identity: crate::identity::Identity) -> Self {
-        self.identity = identity;
+        self.inner_mut().identity = identity;
         self
     }
 
@@ -397,64 +418,64 @@ impl AppState {
     /// `POST /deployments` refuses `REQUEST_RESPONSE` endpoints whose SDK does not declare
     /// `requestCompression: gzip` (`--deploy-require-compression`).
     pub fn with_deploy_require_compression(mut self, on: bool) -> Self {
-        self.deploy_require_compression = on;
+        self.inner_mut().deploy_require_compression = on;
         self
     }
 
     pub fn with_deploy_require_identity(mut self, on: bool) -> Self {
-        self.deploy_require_identity = on;
+        self.inner_mut().deploy_require_identity = on;
         self
     }
 
     /// Attaches the web console.
     pub fn with_ui(mut self, ui: crate::ui::Ui) -> Self {
-        self.ui = ui;
+        self.inner_mut().ui = ui;
         self
     }
 
     /// The console's environment label.
     pub fn with_env_label(mut self, label: Option<String>) -> Self {
-        self.env_label = label.map(Arc::from);
+        self.inner_mut().env_label = label.map(Arc::from);
         self
     }
 
     /// Attaches the cluster-level registry change signal.
     pub fn with_control(mut self, c: Option<crate::control::Control>) -> Self {
-        self.control = c;
+        self.inner_mut().control = c;
         self
     }
 
     pub fn with_scrub_last(mut self, s: Option<crate::scrub::ScrubLast>) -> Self {
-        self.scrub_last = s;
+        self.inner_mut().scrub_last = s;
         self
     }
 
     pub fn with_registry_sync(mut self, s: Option<crate::registry_sync::RegistrySync>) -> Self {
-        self.registry_sync = s;
+        self.inner_mut().registry_sync = s;
         self
     }
 
     /// Attaches the node's auto split.
     pub fn with_auto_split(mut self, a: Option<crate::autosplit::AutoSplit>) -> Self {
-        self.auto_split = a;
+        self.inner_mut().auto_split = a;
         self
     }
 
     /// Attaches the per-handler summary / slow log / capture.
     pub fn with_handler_stats(mut self, s: Option<crate::stats::HandlerStats>) -> Self {
-        self.handler_stats = s;
+        self.inner_mut().handler_stats = s;
         self
     }
 
     /// Attaches the D-d fence/plan API.
     pub fn with_gc(mut self, gc: Option<crate::gc::GcAdmin>) -> Self {
-        self.gc = gc;
+        self.inner_mut().gc = gc;
         self
     }
 
     /// Attaches the tenant purge loop.
     pub fn with_tenant_purge(mut self, p: Option<Arc<crate::tenant_purge::Purger>>) -> Self {
-        self.tenant_purge = p;
+        self.inner_mut().tenant_purge = p;
         self
     }
 
@@ -464,7 +485,7 @@ impl AppState {
 
     /// Attaches the archive store.
     pub fn with_archive(mut self, archive: Option<cairn_store::archive::ArchiveStore>) -> Self {
-        self.archive = archive;
+        self.inner_mut().archive = archive;
         self
     }
 
@@ -475,49 +496,49 @@ impl AppState {
 
     /// Attaches per-tenant settings.
     pub fn with_tenant_settings(mut self, s: Option<crate::tenants::TenantSettings>) -> Self {
-        self.tenant_settings = s;
+        self.inner_mut().tenant_settings = s;
         self
     }
 
     /// The node's stream configuration (SSE cap, keepalive, maximum lifetime).
     pub fn with_streams(mut self, cfg: crate::streams::StreamConfig) -> Self {
-        self.streams = cfg;
+        self.inner_mut().streams = cfg;
         self
     }
 
     /// Attaches the ingress port's auth.
     pub fn with_auth(mut self, auth: crate::auth::Auth) -> Self {
-        self.auth = auth;
+        self.inner_mut().auth = auth;
         self
     }
 
     /// Attaches the node's issuer of segment read URLs (SDK wire v6).
     pub fn with_value_urls(mut self, urls: Arc<crate::value_urls::ValueUrls>) -> Self {
-        self.value_urls = urls;
+        self.inner_mut().value_urls = urls;
         self
     }
 
     /// Attaches the internal port's cluster secret.
     pub fn with_cluster_secret(mut self, secret: crate::auth::ClusterSecret) -> Self {
-        self.cluster_secret = Some(secret);
+        self.inner_mut().cluster_secret = Some(secret);
         self
     }
 
     /// Attaches the node's split/merge coordinator.
     pub fn with_range_ops(mut self, ops: Option<crate::split::RangeOps>) -> Self {
-        self.range_ops = ops;
+        self.inner_mut().range_ops = ops;
         self
     }
 
     /// The per-range flush window registry.
     pub fn with_windows(mut self, w: crate::windows::RangeWindows) -> Self {
-        self.windows = Some(w);
+        self.inner_mut().windows = Some(w);
         self
     }
 
     /// The data plane's audit sink.
     pub fn with_audit(mut self, sink: Option<crate::audit::Sink>) -> Self {
-        self.audit = sink;
+        self.inner_mut().audit = sink;
         self
     }
 
@@ -527,7 +548,7 @@ impl AppState {
 
     /// The `/stats/history` cache the node flushes every `flush`.
     pub fn with_history_flush(mut self, flush: std::time::Duration) -> Self {
-        self.history_cache = crate::stats_history::HistoryCache::new(flush);
+        self.inner_mut().history_cache = crate::stats_history::HistoryCache::new(flush);
         self
     }
 
@@ -537,7 +558,7 @@ impl AppState {
         store: Arc<dyn slatedb::object_store::ObjectStore>,
         prefix: slatedb::object_store::path::Path,
     ) -> Self {
-        self.metering = Some((store, prefix));
+        self.inner_mut().metering = Some((store, prefix));
         self
     }
 
@@ -545,9 +566,10 @@ impl AppState {
     /// [`Self::with_metering`] — call **after** it. Shares the `budget` cap with the
     /// ranges' segment caches.
     pub fn with_value_cache(mut self, budget: cairn_store::artifact::CacheBudget) -> Self {
-        self.value_reader = self.metering.as_ref().map(|(store, prefix)| {
+        let reader = self.metering.as_ref().map(|(store, prefix)| {
             cairn_store::value::ValueStore::new(Arc::clone(store), prefix).with_cache(budget)
         });
+        self.inner_mut().value_reader = reader;
         self
     }
 
@@ -557,9 +579,10 @@ impl AppState {
         mut self,
         cache: Arc<cairn_store::artifact::ArtifactCache>,
     ) -> Self {
-        self.value_reader = self.metering.as_ref().map(|(store, prefix)| {
+        let reader = self.metering.as_ref().map(|(store, prefix)| {
             cairn_store::value::ValueStore::new(Arc::clone(store), prefix).with_shared_cache(cache)
         });
+        self.inner_mut().value_reader = reader;
         self
     }
 
@@ -581,16 +604,18 @@ impl AppState {
         mut self,
         cache: Arc<cairn_store::queue_chunk::QueueChunkCache>,
     ) -> Self {
-        self.queue_reader = self.metering.as_ref().map(|(store, prefix)| {
+        let reader = self.metering.as_ref().map(|(store, prefix)| {
             cairn_store::queue_chunk::QueueChunkStore::new(Arc::clone(store), prefix)
                 .with_shared_cache(cache)
         });
+        self.inner_mut().queue_reader = reader;
         self
     }
 
     /// Configures node-wide and per-tenant caps on in-flight `POST .../messages` bytes.
     pub fn with_queue_inflight(mut self, node_cap: u64, tenant_cap: u64) -> Self {
-        self.queue_inflight = Arc::new(queues::InflightBytes::new(node_cap, tenant_cap));
+        self.inner_mut().queue_inflight =
+            Arc::new(queues::InflightBytes::new(node_cap, tenant_cap));
         self
     }
 
@@ -673,37 +698,37 @@ impl AppState {
 
     /// This node's id in the routing table.
     pub fn with_node_id(mut self, node_id: Option<String>) -> Self {
-        self.router.node_id = node_id;
+        self.inner_mut().router.node_id = node_id;
         self
     }
 
     /// Sets the wait cap of `/invoke`. See [`invoke`].
     pub fn with_invoke_wait(mut self, wait: Option<Duration>) -> Self {
-        self.invoke_wait = wait;
+        self.inner_mut().invoke_wait = wait;
         self
     }
 
     /// Sets the floor of `everyMs` for schedules.
     pub fn with_schedule_min_period(mut self, min: Duration) -> Self {
-        self.schedule_min_period = min;
+        self.inner_mut().schedule_min_period = min;
         self
     }
 
     /// Sets the cap of `?wait_ms=` on attach.
     pub fn with_attach_max_wait(mut self, max: Duration) -> Self {
-        self.attach_max_wait = max;
+        self.inner_mut().attach_max_wait = max;
         self
     }
 
     /// Sets the floor of `/invoke`'s polling grid tick — tests only.
     pub fn with_invoke_poll_floor(mut self, floor: Option<Duration>) -> Self {
-        self.invoke_poll_floor = floor;
+        self.inner_mut().invoke_poll_floor = floor;
         self
     }
 
     /// Attaches the cluster rule book store.
     pub fn with_rules(mut self, rules: Option<RuleStore>) -> Self {
-        self.rules = rules;
+        self.inner_mut().rules = rules;
         self
     }
 
