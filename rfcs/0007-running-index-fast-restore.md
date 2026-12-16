@@ -146,3 +146,13 @@ In `crates/cairn-server/src/node/spawner.rs`:
   only `0x82` and `restore_flow` scans only `0x08`.
 - **M3 & M4 invariants:** No change to shared-WAL takeover fencing (`flush_through` +
   `prune_wal_segments` before serving) or lifecycle state transitions.
+
+---
+
+## 4. Deviations from the accepted version
+
+- **`WARM_DELAY` set to `2 s` instead of `0 s`:** Running `warm_sst_metadata` at `t = 0` raced
+  with `restore_flow`, `recover`, and the first post-takeover turns, causing concurrent duplicate
+  SST block GETs (`cairn-server::open_cost::opening_a_range_reads_each_sst_block_once` caught
+  `1/17` repeated block GETs). Setting `WARM_DELAY = Duration::from_secs(2)` (down from `5 s`)
+  still starts warm-up 2.5× earlier while keeping takeover free of duplicate SST reads.
