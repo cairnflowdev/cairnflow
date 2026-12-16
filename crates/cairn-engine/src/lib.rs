@@ -54,7 +54,10 @@ pub use {
         OutboundCall, OutboundCancel, OutboundFire, OutboundQueueDlq, OutboundQueueFire,
         OutboundReply, OutboundWatch, OutboxEntry, OutboxError, ReplyResult,
     },
-    output::{output_of, output_owner, InvocationOutput, SegmentedOutput, MAX_ASSEMBLE},
+    output::{
+        output_of, output_owner, InvocationOutput, SegmentedOutput, BULK_OUTPUT_CACHE_MAX,
+        INLINE_OUTPUT_CAP, MAX_ASSEMBLE,
+    },
     promise::PromiseRecord,
     status::{InvocationStatus, Times},
     tenant_limits::{

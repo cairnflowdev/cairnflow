@@ -322,6 +322,10 @@ pub(super) async fn get_archive(
             out["outputSegmented"] = true.into();
             out["outputLen"] = o.len().into();
         }
+        Some(InvocationStatus::Completed(cairn_engine::InvocationOutput::Bulk { len })) => {
+            out["status"] = "completed".into();
+            out["outputLen"] = len.into();
+        }
         Some(InvocationStatus::Failed { code, message }) => {
             out["status"] = "failed".into();
             out["failure"] = format!("{code}: {message}").into();

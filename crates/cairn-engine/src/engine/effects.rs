@@ -741,6 +741,7 @@ impl<S: RangeStore> Engine<S> {
         // other status-write path must ask for exactly that.
         let stored = self.status_at(&inv.id).await?;
         if let Some((stored, _)) = stored.clone().filter(|(s, _)| s.is_terminal()) {
+            let stored = self.resolve_status(&inv.id, stored).await?;
             // `outcome` must still be set — otherwise the
             // `BIDI_STREAM` turn loop spins forever waiting for an
             // outcome that never comes. But set it to exactly

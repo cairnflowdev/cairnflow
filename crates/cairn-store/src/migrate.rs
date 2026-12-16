@@ -263,6 +263,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: QUEUES_COALESCE_NAME,
         run: Run::Gate,
     },
+    Migration {
+        to: OUTPUTS_BULK,
+        name: OUTPUTS_BULK_NAME,
+        run: Run::Gate,
+    },
 ];
 
 /// The gate step of quiet renewal: `knows ≥` this number ⇔ the binary knows `mode=solo`
@@ -460,6 +465,22 @@ pub const QUEUES_COALESCE: u32 = 15;
 /// The name of step [`QUEUES_COALESCE`] in the registry.
 pub const QUEUES_COALESCE_NAME: &str = "queues/coalesce";
 
+/// The gate step of **bulk invocation outputs** (RFC 0006): `knows ≥` this number ⇔ the
+/// binary decodes status tag `COMPLETED_BULK` (`6 ‖ at_ms(8B) ‖ len(4B)`), reads and purges
+/// `Table::InvocationOutput` (`0x29`, bulk region), and understands the `outputs_bulk=` line
+/// of `cluster-version`.
+///
+/// **Why a gate:** an older binary does not know tag `6` (treating completed invocations with
+/// spilled outputs as unreadable/corrupt status rows) and skips unknown table `0x29` on purge
+/// (leaking bulk output rows). The engine only spills outputs once this gate is on at range
+/// open, and `min_binary=16` blocks older binaries.
+///
+/// The gate is on ⇔ [`ClusterVersion::outputs_bulk_on`].
+pub const OUTPUTS_BULK: u32 = 16;
+
+/// The name of step [`OUTPUTS_BULK`] in the registry.
+pub const OUTPUTS_BULK_NAME: &str = "outputs/bulk";
+
 /// Step 1: the rule book to `/2` — see [`crate::RuleStore::rewrite_as_v2`].
 /// Idempotent: no rule book, or already at `/2`, writes nothing.
 fn rules_v2(_: u32, ctx: ClusterCtx) -> BoxFuture<'static, Result<()>> {
@@ -615,6 +636,9 @@ pub struct ClusterVersion {
     /// The `queues_coalesce=on` line (step [`QUEUES_COALESCE`]). Read it through
     /// [`Self::queues_coalesce_on`].
     pub queues_coalesce: bool,
+    /// The `outputs_bulk=on` line (step [`OUTPUTS_BULK`]). Read it through
+    /// [`Self::outputs_bulk_on`].
+    pub outputs_bulk: bool,
     /// Unknown lines (added by a newer binary) — written back verbatim, like
     /// `cluster.conf`.
     pub extra: Vec<String>,
@@ -664,6 +688,9 @@ impl ClusterVersion {
         }
         if self.queues_coalesce {
             out.push_str("queues_coalesce=on\n");
+        }
+        if self.outputs_bulk {
+            out.push_str("outputs_bulk=on\n");
         }
         for l in &self.extra {
             out.push_str(l);
@@ -790,6 +817,13 @@ impl ClusterVersion {
                         _ => return Err(bad(format!("bad queues_coalesce: {v:?}"))),
                     }
                 }
+                Some(("outputs_bulk", v)) => {
+                    out.outputs_bulk = match v {
+                        "on" => true,
+                        "off" => false,
+                        _ => return Err(bad(format!("bad outputs_bulk: {v:?}"))),
+                    }
+                }
                 _ => out.extra.push(line.to_string()),
             }
         }
@@ -887,6 +921,13 @@ impl ClusterVersion {
     /// cannot decode `QueueRow` v3, `QueueHeadRow` v2, or tables `0x26..0x28`.
     pub fn queues_coalesce_on(&self) -> bool {
         self.queues_coalesce && self.min_binary >= QUEUES_COALESCE
+    }
+
+    /// The `outputs/bulk` gate is on: the `outputs_bulk=on` line **and** `min_binary` already
+    /// blocks every binary that does not know step [`OUTPUTS_BULK`] — such a binary cannot
+    /// decode `COMPLETED_BULK` (`6`) or purge `Table::InvocationOutput` (`0x29`).
+    pub fn outputs_bulk_on(&self) -> bool {
+        self.outputs_bulk && self.min_binary >= OUTPUTS_BULK
     }
 }
 
@@ -1263,6 +1304,10 @@ pub async fn run_cluster_with(
                 locked.queues_coalesce = true;
                 locked.min_binary = locked.min_binary.max(QUEUES_COALESCE);
             }
+            if knows_gate(migrations, OUTPUTS_BULK, OUTPUTS_BULK_NAME) {
+                locked.outputs_bulk = true;
+                locked.min_binary = locked.min_binary.max(OUTPUTS_BULK);
+            }
         }
         if write_cluster_version(store, prefix, &locked, tag)
             .await?
@@ -1602,6 +1647,7 @@ mod tests {
             queues: true,
             queues_dlq: true,
             queues_coalesce: true,
+            outputs_bulk: true,
             extra: vec!["future=1".into()],
         };
         let text = String::from_utf8(cv.encode()).unwrap();
@@ -1615,6 +1661,7 @@ mod tests {
         assert!(text.contains("queues=on\n"), "{text}");
         assert!(text.contains("queues_dlq=on\n"), "{text}");
         assert!(text.contains("queues_coalesce=on\n"), "{text}");
+        assert!(text.contains("outputs_bulk=on\n"), "{text}");
         assert!(text.contains("upgrading=3->5@host/1/42\n"), "{text}");
         assert!(text.contains("call_prefix=on\n"), "{text}");
         assert!(text.contains("call_placement=on\n"), "{text}");

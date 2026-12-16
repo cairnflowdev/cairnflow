@@ -995,6 +995,13 @@ pub(super) fn status_completion(s: InvocationStatus) -> CompletionResult {
                 metadata: vec![],
             })
         }
+        InvocationStatus::Completed(cairn_engine::InvocationOutput::Bulk { .. }) => {
+            CompletionResult::CallFailure(pb::Failure {
+                code: 500,
+                message: "unresolved bulk output".into(),
+                metadata: vec![],
+            })
+        }
         InvocationStatus::Failed { code, message } => CompletionResult::CallFailure(pb::Failure {
             code,
             message,

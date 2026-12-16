@@ -15,6 +15,25 @@ impl<S: RangeStore> PartitionWriter<S> {
         self.db.get(key).await
     }
 
+    /// Like [`Self::get`], controlling whether fetched SST blocks enter the block cache.
+    pub async fn get_with_cache(
+        &self,
+        key: &[u8],
+        cache_blocks: bool,
+    ) -> Result<Option<bytes::Bytes>> {
+        self.db.get_with_cache(key, cache_blocks).await
+    }
+
+    /// Reads the spilled bulk completion output row for `id` (RFC 0006).
+    pub async fn invocation_output(
+        &self,
+        id: &InvocationId,
+        cache_blocks: bool,
+    ) -> Result<Option<bytes::Bytes>> {
+        self.get_with_cache(&keyspace::invocation_output(id), cache_blocks)
+            .await
+    }
+
     /// Like [`Self::get`], plus the row's `create_ts` ([`RangeStore::get_meta`]).
     pub async fn get_meta(&self, key: &[u8]) -> Result<Option<(bytes::Bytes, i64)>> {
         self.db.get_meta(key).await

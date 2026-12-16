@@ -144,6 +144,20 @@ impl PartitionReader {
         self.get(&keyspace::invocation_status(id)).await
     }
 
+    /// Reads the spilled bulk completion output row for `id` on a follower (RFC 0006),
+    /// controlling whether fetched SST blocks enter the block cache.
+    pub async fn invocation_output(
+        &self,
+        id: &InvocationId,
+        cache_blocks: bool,
+    ) -> Result<Option<bytes::Bytes>> {
+        let opts = slatedb::config::ReadOptions::new().with_cache_blocks(cache_blocks);
+        self.db
+            .get_with_options(&keyspace::invocation_output(id), &opts)
+            .await
+            .map_err(StoreError::from_slate)
+    }
+
     pub async fn state(
         &self,
         owner_pk: PartitionKey,

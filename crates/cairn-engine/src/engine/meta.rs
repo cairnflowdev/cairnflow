@@ -153,6 +153,31 @@ impl<S: RangeStore> Engine<S> {
         Ok(self.writer.invocation_meta(id).await?)
     }
 
+    /// Stages `Table::InvocationStatus` (and, when gate `outputs/bulk` is on and `new`
+    /// carries an inline output larger than [`crate::INLINE_OUTPUT_CAP`], spills the
+    /// payload to `Table::InvocationOutput` in `Region::Bulk` and writes the 13-byte
+    /// `COMPLETED_BULK` stub in `Region::Hot` — RFC 0006).
+    fn stage_status_row(
+        &self,
+        muts: &mut Mutations,
+        id: &InvocationId,
+        new: &InvocationStatus,
+        at_ms: u64,
+    ) {
+        if self.outputs_bulk {
+            if let InvocationStatus::Completed(crate::InvocationOutput::Inline(bytes)) = new {
+                if bytes.len() > crate::INLINE_OUTPUT_CAP {
+                    let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+                    let stub = InvocationStatus::Completed(crate::InvocationOutput::Bulk { len });
+                    muts.set_invocation_status(id, &stub.encode(at_ms))
+                        .set_invocation_output(id, bytes);
+                    return;
+                }
+            }
+        }
+        muts.set_invocation_status(id, &new.encode(at_ms));
+    }
+
     /// Writes status `new` of `id`, together with everything derived from the
     /// class: the `t` stamp, the metadata row (on creation), and the
     /// query-index operation (`query_event`). Class unchanged ⇒ keep the old
@@ -175,9 +200,9 @@ impl<S: RangeStore> Engine<S> {
             Was::New(meta) => {
                 muts.meter_units(&meta.tenant, 1 + u64::from(terminal(new.class())));
                 let p = Placement::new(new.class(), now, meta);
-                muts.put_invocation_meta(id, meta)
-                    .set_invocation_status(id, &new.encode(now))
-                    .query_event_with(self.query_indexes, id, meta, None, Some(p));
+                muts.put_invocation_meta(id, meta);
+                self.stage_status_row(muts, id, new, now);
+                muts.query_event_with(self.query_indexes, id, meta, None, Some(p));
             }
             Was::In(old, old_at) => {
                 // Same class (pausing a `paused` again, `running ↔ suspended`):
@@ -187,7 +212,7 @@ impl<S: RangeStore> Engine<S> {
                 } else {
                     now
                 };
-                muts.set_invocation_status(id, &new.encode(at));
+                self.stage_status_row(muts, id, new, at);
                 if old != new.class() {
                     // Absent metadata only happens for hand-built rows (tests)
                     // — nothing to index; `verify` reports any orphan row.

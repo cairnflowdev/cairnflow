@@ -415,6 +415,12 @@ pub(super) async fn output_text(
             return Ok(String::from_utf8_lossy(&b).into_owned())
         }
         cairn_engine::InvocationOutput::Segmented(o) => o,
+        cairn_engine::InvocationOutput::Bulk { .. } => {
+            return Err(ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "unresolved bulk output".into(),
+            ));
+        }
     };
     // The per-tenant concurrent assembly cap of the output (the segment's owner) — over
     // ⇒ `429` + `Retry-After`, no buffer allocated.

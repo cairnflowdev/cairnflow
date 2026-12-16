@@ -316,6 +316,7 @@ impl RangeSpawner {
                 let queues = cv.queues_on();
                 let queues_dlq = cv.queues_dlq_on();
                 let queues_coalesce = cv.queues_coalesce_on();
+                let outputs_bulk = cv.outputs_bulk_on();
                 let data = keeper.data();
                 cairn_store::migrate::check_range_data(partition.0, data, knows)?;
                 // Missing range-Db-level steps: they touch the manifest and the owner record,
@@ -469,6 +470,7 @@ impl RangeSpawner {
                     .with_queues(queues)
                     .with_queues_dlq(queues_dlq)
                     .with_queues_coalesce(queues_coalesce)
+                    .with_outputs_bulk(outputs_bulk)
                     .with_audit_store(Some(cairn_store::audit::AuditStore::new(
                         Arc::clone(me.stores.main().store()),
                         me.stores.main().prefix(),

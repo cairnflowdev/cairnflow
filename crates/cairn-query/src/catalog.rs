@@ -100,6 +100,12 @@ pub const TABLE_COVERAGE: &[(Table, Covered)] = &[
             "internal per-key singleton invocation pointers; inspected via GET /scope/{scope}/queues/{name}/singleton/{key}",
         ),
     ),
+    (
+        Table::InvocationOutput,
+        Covered::Excluded(
+            "spilled bulk invocation completion payloads (> 4 KiB); status and length live in Table::InvocationStatus (sys_invocation), output bytes are read via GET /invocations/{id}",
+        ),
+    ),
 ];
 
 /// Column docs of `sys_invocation`, in schema order.

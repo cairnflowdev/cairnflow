@@ -136,7 +136,8 @@ fn is_resolver(key: &[u8]) -> bool {
         | Table::QueueIdempExpiry
         | Table::QueueDebounce
         | Table::QueueDebounceDue
-        | Table::QueueKeyInFlight => false,
+        | Table::QueueKeyInFlight
+        | Table::InvocationOutput => false,
     }
 }
 

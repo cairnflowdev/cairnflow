@@ -187,6 +187,8 @@ pub const NAMES: &[&str] = &[
     "ctl::enable_queues_dlq::raised",
     // The same gap in `cairn-ctl cluster enable-queues-coalesce`.
     "ctl::enable_queues_coalesce::raised",
+    // The same gap in `cairn-ctl cluster enable-outputs-bulk`.
+    "ctl::enable_outputs_bulk::raised",
     // Tenant purge: tripwire — a row carrying another tenant slipped into the engine's
     // row-delete batch.
     "tenant_purge::foreign_row",

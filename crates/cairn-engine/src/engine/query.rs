@@ -435,7 +435,7 @@ impl<S: RangeStore> Engine<S> {
             if f.id_prefix.as_ref().is_some_and(|p| !id.starts_with(p)) {
                 continue;
             }
-            let Some((decoded, modified_ms)) = self.status_meta(&id).await? else {
+            let Some((decoded, modified_ms)) = self.status_meta_header(&id).await? else {
                 continue;
             };
             scan.scanned += 1;
@@ -483,9 +483,36 @@ impl<S: RangeStore> Engine<S> {
         Ok(())
     }
 
-    /// The status with `modifiedAt` (the status row's `create_ts`) — one GET,
-    /// like [`Self::status`].
-    pub async fn status_meta(
+    /// Resolves a `COMPLETED_BULK` status stub by reading `Table::InvocationOutput`
+    /// (`0x29`, `Region::Bulk`), using block-cache caching only for medium outputs up to
+    /// [`crate::BULK_OUTPUT_CACHE_MAX`] (RFC 0006).
+    pub(super) async fn resolve_status(
+        &self,
+        id: &InvocationId,
+        status: InvocationStatus,
+    ) -> Result<InvocationStatus> {
+        let InvocationStatus::Completed(crate::InvocationOutput::Bulk { len }) = status else {
+            return Ok(status);
+        };
+        let cache_blocks = (len as usize) <= crate::BULK_OUTPUT_CACHE_MAX;
+        let bytes = self
+            .writer
+            .invocation_output(id, cache_blocks)
+            .await?
+            .ok_or_else(|| {
+                StoreError::Io(format!(
+                    "missing bulk output row for completed invocation {}",
+                    hex(id)
+                ))
+            })?;
+        Ok(InvocationStatus::Completed(
+            crate::InvocationOutput::Inline(bytes),
+        ))
+    }
+
+    /// Status header + `modifiedAt` without reading `Table::InvocationOutput` (`0x29`).
+    /// Used by `list_invocations` which only inspects the status name and timestamps.
+    async fn status_meta_header(
         &self,
         id: &InvocationId,
     ) -> Result<Option<(InvocationStatus, Option<u64>)>> {
@@ -494,6 +521,18 @@ impl<S: RangeStore> Engine<S> {
             .get_meta(&cairn_store::keys::invocation_status(id))
             .await?;
         Ok(raw.and_then(|(v, ts)| Some((InvocationStatus::decode(v)?, Times::stamp(Some(ts))))))
+    }
+
+    /// The status with `modifiedAt` (the status row's `create_ts`) — resolves bulk
+    /// outputs from `Table::InvocationOutput` (`0x29`) when spilled (RFC 0006).
+    pub async fn status_meta(
+        &self,
+        id: &InvocationId,
+    ) -> Result<Option<(InvocationStatus, Option<u64>)>> {
+        let Some((status, modified)) = self.status_meta_header(id).await? else {
+            return Ok(None);
+        };
+        Ok(Some((self.resolve_status(id, status).await?, modified)))
     }
 
     /// The target with `createdAt` — one GET of the **metadata row** (hot
@@ -529,7 +568,10 @@ impl<S: RangeStore> Engine<S> {
             .writer
             .get(&cairn_store::keys::invocation_status(id))
             .await?;
-        Ok(raw.and_then(InvocationStatus::decode))
+        let Some(status) = raw.and_then(InvocationStatus::decode) else {
+            return Ok(None);
+        };
+        Ok(Some(self.resolve_status(id, status).await?))
     }
 
     /// The tenant of invocation `id`: the metadata row, if absent the entry-0

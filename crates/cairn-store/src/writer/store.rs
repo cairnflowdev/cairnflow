@@ -223,6 +223,13 @@ pub trait RangeStore: 'static {
 
     async fn get(&self, key: &[u8]) -> Result<Option<Bytes>>;
 
+    /// Like [`Self::get`], with explicit control over whether fetched SST blocks enter the
+    /// block cache (RFC 0006: cache medium spilled outputs ≤ 64 KiB on read, bypass the
+    /// block cache for larger ones).
+    async fn get_with_cache(&self, key: &[u8], _cache_blocks: bool) -> Result<Option<Bytes>> {
+        self.get(key).await
+    }
+
     /// Like [`Self::get`], plus the `create_ts` (epoch ms) the store attached to the row
     /// at write time — one mark per batch, never going back within a Db, kept through
     /// flushes, compaction, clone, union and replay (library contract G20). The
@@ -304,6 +311,13 @@ impl RangeStore for Db {
 
     async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
         Db::get_with_options(self, key, &point_read_options())
+            .await
+            .map_err(StoreError::from_slate)
+    }
+
+    async fn get_with_cache(&self, key: &[u8], cache_blocks: bool) -> Result<Option<Bytes>> {
+        let opts = point_read_options().with_cache_blocks(cache_blocks);
+        Db::get_with_options(self, key, &opts)
             .await
             .map_err(StoreError::from_slate)
     }

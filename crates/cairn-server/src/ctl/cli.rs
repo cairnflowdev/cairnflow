@@ -118,6 +118,10 @@ fn usage() -> ! {
          \x20 cluster enable-queues-coalesce [--apply]\n\
          \x20                                     enable the queue debounce and singleton gate (one-way, step 15):\n\
          \x20                                     requires queues/table; sets min_binary=15, writes queues_coalesce=on\n\
+         \x20 cluster enable-outputs-bulk [--apply]\n\
+         \x20                                     enable the bulk invocation outputs gate (one-way, step 16):\n\
+         \x20                                     checks every session knows step 16, sets min_binary=16, writes\n\
+         \x20                                     outputs_bulk=on; ranges spill outputs > 4 KiB from their next open\n\
          \x20 keys create <tenant> <role> [--apply]\n\
          \x20                                     create an API key directly in the auth/keys registry (role: invoke | view |\n\
          \x20                                     admin | provision | cluster-admin; view/provision need\n\
@@ -771,7 +775,8 @@ async fn run(
         | "enable-values"
         | "enable-queues"
         | "enable-queues-dlq"
-        | "enable-queues-coalesce")] => {
+        | "enable-queues-coalesce"
+        | "enable-outputs-bulk")] => {
             let r = match *gate {
                 "enable-call-prefix" => ctl.enable_call_prefix(&repair).await?,
                 "enable-streams" => ctl.enable_streams(&repair).await?,
@@ -783,6 +788,7 @@ async fn run(
                 "enable-queues" => ctl.enable_queues(&repair).await?,
                 "enable-queues-dlq" => ctl.enable_queues_dlq(&repair).await?,
                 "enable-queues-coalesce" => ctl.enable_queues_coalesce(&repair).await?,
+                "enable-outputs-bulk" => ctl.enable_outputs_bulk(&repair).await?,
                 _ => ctl.enable_key_roles(&repair).await?,
             };
             keep(serde_json::to_value(&r));

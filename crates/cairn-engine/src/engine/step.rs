@@ -620,6 +620,14 @@ pub(super) fn terminal_completion(s: InvocationStatus) -> CompletionResult {
                 metadata: vec![],
             })
         }
+        InvocationStatus::Completed(crate::InvocationOutput::Bulk { .. }) => {
+            debug_assert!(false, "bulk output must be resolved before terminal_completion()");
+            CompletionResult::CallFailure(pb::Failure {
+                code: 500,
+                message: "unresolved bulk output".into(),
+                metadata: vec![],
+            })
+        }
         InvocationStatus::Failed { code, message } => CompletionResult::CallFailure(pb::Failure {
             code,
             message,
