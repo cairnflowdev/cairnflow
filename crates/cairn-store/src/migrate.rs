@@ -273,6 +273,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: RUNNING_INDEX_NAME,
         run: Run::Gate,
     },
+    Migration {
+        to: SST_LZ4,
+        name: SST_LZ4_NAME,
+        run: Run::Gate,
+    },
 ];
 
 /// The gate step of quiet renewal: `knows ≥` this number ⇔ the binary knows `mode=solo`
@@ -502,6 +507,23 @@ pub const RUNNING_INDEX: u32 = 17;
 /// The name of step [`RUNNING_INDEX`] in the registry.
 pub const RUNNING_INDEX_NAME: &str = "index/running";
 
+/// The gate step of **LZ4 SST compression**: `knows ≥` this number ⇔ the binary was built with
+/// SlateDB's `lz4` feature and can decompress LZ4-compressed SST blocks, and understands the
+/// `sst_lz4=` line of `cluster-version`.
+///
+/// **Why a gate:** binaries built without SlateDB's `lz4` feature map `CompressionCodec::Lz4`
+/// to `None` when reading SST blocks and return the raw compressed bytes as corrupt data. While
+/// any pre-18 binary can still open a range or follow it, new binaries must write uncompressed
+/// SSTs (`compression_codec: None`) so rolling upgrades and rollbacks remain readable. Once all
+/// nodes know step 18, `cairn-ctl cluster enable-sst-lz4 --apply` raises `min_binary=18` and
+/// sets `sst_lz4=on`; ranges enable LZ4 on L0 flushes and compactions from their next open.
+///
+/// The gate is on ⇔ [`ClusterVersion::sst_lz4_on`].
+pub const SST_LZ4: u32 = 18;
+
+/// The name of step [`SST_LZ4`] in the registry.
+pub const SST_LZ4_NAME: &str = "sst/lz4";
+
 /// Step 1: the rule book to `/2` — see [`crate::RuleStore::rewrite_as_v2`].
 /// Idempotent: no rule book, or already at `/2`, writes nothing.
 fn rules_v2(_: u32, ctx: ClusterCtx) -> BoxFuture<'static, Result<()>> {
@@ -663,6 +685,8 @@ pub struct ClusterVersion {
     /// The `running_index=on` line (step [`RUNNING_INDEX`]). Read it through
     /// [`Self::running_index_on`].
     pub running_index: bool,
+    /// The `sst_lz4=on` line (step [`SST_LZ4`]). Read it through [`Self::sst_lz4_on`].
+    pub sst_lz4: bool,
     /// Unknown lines (added by a newer binary) — written back verbatim, like
     /// `cluster.conf`.
     pub extra: Vec<String>,
@@ -718,6 +742,9 @@ impl ClusterVersion {
         }
         if self.running_index {
             out.push_str("running_index=on\n");
+        }
+        if self.sst_lz4 {
+            out.push_str("sst_lz4=on\n");
         }
         for l in &self.extra {
             out.push_str(l);
@@ -858,6 +885,13 @@ impl ClusterVersion {
                         _ => return Err(bad(format!("bad running_index: {v:?}"))),
                     }
                 }
+                Some(("sst_lz4", v)) => {
+                    out.sst_lz4 = match v {
+                        "on" => true,
+                        "off" => false,
+                        _ => return Err(bad(format!("bad sst_lz4: {v:?}"))),
+                    }
+                }
                 _ => out.extra.push(line.to_string()),
             }
         }
@@ -969,6 +1003,13 @@ impl ClusterVersion {
     /// maintain `Index::Running` (`0x82`), so recovery must not trust `0x82` while it can run.
     pub fn running_index_on(&self) -> bool {
         self.running_index && self.min_binary >= RUNNING_INDEX
+    }
+
+    /// The `sst/lz4` gate is on: the `sst_lz4=on` line **and** `min_binary` already blocks
+    /// every binary that does not know step [`SST_LZ4`] — such a binary lacks SlateDB's `lz4`
+    /// feature and cannot decompress LZ4 SST blocks.
+    pub fn sst_lz4_on(&self) -> bool {
+        self.sst_lz4 && self.min_binary >= SST_LZ4
     }
 }
 
@@ -1353,6 +1394,10 @@ pub async fn run_cluster_with(
                 locked.running_index = true;
                 locked.min_binary = locked.min_binary.max(RUNNING_INDEX);
             }
+            if knows_gate(migrations, SST_LZ4, SST_LZ4_NAME) {
+                locked.sst_lz4 = true;
+                locked.min_binary = locked.min_binary.max(SST_LZ4);
+            }
         }
         if write_cluster_version(store, prefix, &locked, tag)
             .await?
@@ -1694,6 +1739,7 @@ mod tests {
             queues_coalesce: true,
             outputs_bulk: true,
             running_index: true,
+            sst_lz4: true,
             extra: vec!["future=1".into()],
         };
         let text = String::from_utf8(cv.encode()).unwrap();
@@ -1709,6 +1755,7 @@ mod tests {
         assert!(text.contains("queues_coalesce=on\n"), "{text}");
         assert!(text.contains("outputs_bulk=on\n"), "{text}");
         assert!(text.contains("running_index=on\n"), "{text}");
+        assert!(text.contains("sst_lz4=on\n"), "{text}");
         assert!(text.contains("upgrading=3->5@host/1/42\n"), "{text}");
         assert!(text.contains("call_prefix=on\n"), "{text}");
         assert!(text.contains("call_placement=on\n"), "{text}");
@@ -1805,6 +1852,37 @@ mod tests {
         assert!(ClusterVersion::decode(&old.encode())
             .unwrap()
             .call_placement_on());
+    }
+
+    /// The `sst/lz4` gate needs both `sst_lz4=on` and `min_binary >= SST_LZ4` (18): while any
+    /// pre-18 binary (built without SlateDB's `lz4` feature) can still start, the gate stays
+    /// off so newly written SSTs remain uncompressed.
+    #[test]
+    fn sst_lz4_needs_the_line_and_min_binary() {
+        let on = |raw: &str| {
+            ClusterVersion::decode(raw.as_bytes())
+                .unwrap()
+                .sst_lz4_on()
+        };
+        assert!(on(
+            "cairnflow-cluster-version/1\nversion=2\nmin_binary=18\nsst_lz4=on\n"
+        ));
+        assert!(!on(
+            "cairnflow-cluster-version/1\nversion=2\nmin_binary=17\nsst_lz4=on\n"
+        ));
+        assert!(!on(
+            "cairnflow-cluster-version/1\nversion=2\nmin_binary=18\nsst_lz4=off\n"
+        ));
+        assert!(!on(
+            "cairnflow-cluster-version/1\nversion=2\nmin_binary=18\n"
+        ));
+        assert!(!ClusterVersion::default().sst_lz4_on());
+        let old = ClusterVersion {
+            extra: vec!["sst_lz4=on".into()],
+            min_binary: SST_LZ4,
+            ..Default::default()
+        };
+        assert!(ClusterVersion::decode(&old.encode()).unwrap().sst_lz4_on());
     }
 
     #[test]

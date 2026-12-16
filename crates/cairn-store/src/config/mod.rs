@@ -134,6 +134,10 @@ pub struct ObjectStores {
     /// Optional per-range cap on unflushed memtable bytes (`Settings::max_unflushed_bytes`,
     /// derived from `--memory-budget` when configured). `None` = SlateDB's default.
     max_unflushed_bytes: Option<usize>,
+    /// Whether newly written L0 and compacted SSTs use LZ4 compression (gated on
+    /// [`crate::migrate::ClusterVersion::sst_lz4_on`], step 18). Default `false` so buckets
+    /// opened before step 18 remain readable by pre-18 binaries.
+    sst_lz4: bool,
 }
 
 /// Which object-storage tier [`ObjectStores::map_stores`] is wrapping.
@@ -163,6 +167,7 @@ impl ObjectStores {
             trash_seen: Default::default(),
             compaction_semaphore: default_compaction_semaphore(),
             max_unflushed_bytes: None,
+            sst_lz4: false,
         }
     }
 
@@ -245,9 +250,12 @@ impl ObjectStores {
         self
     }
 
-    /// The node-wide semaphore capping concurrent subcompactions across ranges.
-    pub fn compaction_semaphore(&self) -> Arc<tokio::sync::Semaphore> {
-        Arc::clone(&self.compaction_semaphore)
+    /// Returns a clone with LZ4 SST compression toggled (`sst/lz4`, migration step 18).
+    /// Shares `db_cache`, `db_stats`, `disk_cache`, `trash_seen`, and `compaction_semaphore`.
+    pub fn with_sst_lz4(&self, on: bool) -> Self {
+        let mut out = self.clone();
+        out.sst_lz4 = on;
+        out
     }
 
     /// The main store **for a range's Db, reader and compactor**: through the disk cache if on.
@@ -405,6 +413,7 @@ impl ObjectStores {
             trash_seen: Default::default(),
             compaction_semaphore: default_compaction_semaphore(),
             max_unflushed_bytes: None,
+            sst_lz4: false,
         })
     }
 

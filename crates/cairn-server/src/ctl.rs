@@ -633,6 +633,11 @@ pub struct ClusterStatus {
     pub running_index: bool,
     /// That gate's step — [`migrate::RUNNING_INDEX`].
     pub running_index_knows: u32,
+    /// The LZ4 SST compression gate (`sst_lz4=on` and a sufficient `min_binary` —
+    /// [`migrate::ClusterVersion::sst_lz4_on`]).
+    pub sst_lz4: bool,
+    /// That gate's step — [`migrate::SST_LZ4`].
+    pub sst_lz4_knows: u32,
     pub sessions: Vec<SessionView>,
 }
 
@@ -2067,6 +2072,8 @@ impl Ctl {
             outputs_bulk_knows: migrate::OUTPUTS_BULK,
             running_index: cv.running_index_on(),
             running_index_knows: migrate::RUNNING_INDEX,
+            sst_lz4: cv.sst_lz4_on(),
+            sst_lz4_knows: migrate::SST_LZ4,
             sessions: self.sessions(now).await?,
         })
     }
@@ -2882,6 +2889,24 @@ impl Ctl {
         .await
     }
 
+    /// `cluster enable-sst-lz4`: turns on the `sst/lz4` gate (step 18).
+    /// Refused while there is a live session whose binary does not know step 18 (pre-18 binaries
+    /// were built without SlateDB's `lz4` feature and cannot decompress LZ4 SST blocks); CAS
+    /// `min_binary=18`, wait, check again, CAS `sst_lz4=on`.
+    pub async fn enable_sst_lz4(&self, opts: &RepairOptions) -> CtlResult<RepairReport> {
+        self.enable_gate(
+            opts,
+            &OneWayGate {
+                k: migrate::SST_LZ4,
+                what: "LZ4 SST compression gate",
+                failpoint: "ctl::enable_sst_lz4::raised",
+                on: migrate::ClusterVersion::sst_lz4_on,
+                set: |cv| cv.sst_lz4 = true,
+            },
+        )
+        .await
+    }
+
     /// `cluster enable-tenant-purge`: turns on the `tenants/purge` gate — refused while
     /// there is a session of a binary not knowing step 11 (that binary reads `deleting` as
     /// `suspended`: it does not block reads and does not delete rows), CAS
@@ -3303,7 +3328,9 @@ impl Ctl {
         // One-way gates: v6 outbox rows, callers carrying the `cairnflow-call-placement`
         // marker, `Streams` rows or schedules may already be in the Db, the key registry
         // may already be `/2` — a binary not knowing that step must not start again.
-        let floor = if cv.running_index {
+        let floor = if cv.sst_lz4 {
+            migrate::SST_LZ4
+        } else if cv.running_index {
             migrate::RUNNING_INDEX
         } else if cv.outputs_bulk {
             migrate::OUTPUTS_BULK
