@@ -5486,6 +5486,12 @@ export interface components {
       queuesDlq: boolean;
       /** An enabled migration gate: the `queues/coalesce` gate (opt-in keyed debounce and singleton execution) */
       queuesCoalesce: boolean;
+      /** An enabled migration gate: the `outputs/bulk` gate (spilling invocation outputs > 4 KiB into the bulk region) */
+      outputsBulk: boolean;
+      /** An enabled migration gate: the `index/running` gate (fast recovery from Index::Running) */
+      runningIndex: boolean;
+      /** An enabled migration gate: the `sst/lz4` gate (LZ4 SST block compression) */
+      sstLz4: boolean;
     };
     /** The GC plan (read-only — deletes nothing) */
     GcPlan: {
