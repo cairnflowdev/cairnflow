@@ -104,7 +104,9 @@ impl ObjectStores {
                 max_subcompactions: COMPACTION_MAX_SUBCOMPACTIONS,
                 max_fetch_tasks: COMPACTION_MAX_FETCH_TASKS,
                 bytes_to_fetch: COMPACTION_BYTES_TO_FETCH,
-                compression_codec: Some(slatedb::config::CompressionCodec::Lz4),
+                compression_codec: self
+                    .sst_lz4
+                    .then_some(slatedb::config::CompressionCodec::Lz4),
                 min_filter_keys: MIN_FILTER_KEYS,
                 ..Default::default()
             }),
@@ -154,7 +156,9 @@ impl ObjectStores {
             min_filter_keys: MIN_FILTER_KEYS,
             l0_max_ssts: L0_MAX_SSTS,
             l0_max_ssts_per_key: L0_MAX_SSTS_PER_KEY,
-            compression_codec: Some(slatedb::config::CompressionCodec::Lz4),
+            compression_codec: self
+                .sst_lz4
+                .then_some(slatedb::config::CompressionCodec::Lz4),
             compactor_options: Some(compactor.clone()),
             // The shared WAL builds its GC with a separate builder (below) — with two
             // overlapping configs SlateDB warns on every open.
@@ -523,5 +527,30 @@ mod tests {
         for stores in [plain, tuned] {
             assert!(!stores.compactor_options().enable_trivial_move);
         }
+    }
+
+    /// LZ4 SST compression is off by default (safe for buckets predating migration gate 18)
+    /// and enabled only when `with_sst_lz4(true)` is set from `ClusterVersion::sst_lz4_on()`.
+    #[test]
+    fn sst_lz4_compactor_codec_follows_gate() {
+        let mem = || StoreLocation::from_store(Arc::new(InMemory::new()), "", "memory://");
+        let off = ObjectStores::single(mem());
+        assert_eq!(
+            off.compactor_options()
+                .worker
+                .as_ref()
+                .and_then(|w| w.compression_codec),
+            None,
+            "default ObjectStores must not emit LZ4 SSTs before gate 18"
+        );
+        let on = off.with_sst_lz4(true);
+        assert_eq!(
+            on.compactor_options()
+                .worker
+                .as_ref()
+                .and_then(|w| w.compression_codec),
+            Some(slatedb::config::CompressionCodec::Lz4),
+            "with_sst_lz4(true) must configure LZ4 on the compactor"
+        );
     }
 }

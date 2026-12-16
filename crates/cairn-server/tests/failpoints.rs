@@ -9742,6 +9742,80 @@ async fn enable_running_index_reruns_after_death_between_min_binary_and_gate() -
     Ok(())
 }
 
+/// Dying between raising `min_binary=18` and writing `sst_lz4=on` in
+/// `cairn-ctl cluster enable-sst-lz4 --apply`: step-17 binaries are blocked once
+/// `min_binary=18` lands, re-running finishes the gate, and `lower_min_binary` stays pinned
+/// at 18.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn enable_sst_lz4_reruns_after_death_between_min_binary_and_gate() -> Result<()> {
+    use {
+        cairn_store::migrate::{self, RUNNING_INDEX, SST_LZ4},
+        slatedb::object_store::{
+            memory::InMemory, path::Path as ObjPath, ObjectStore, ObjectStoreExt, PutPayload,
+        },
+        std::sync::Arc,
+    };
+    let ctl = StepController::new();
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    store
+        .put(
+            &ObjPath::from("cluster-version"),
+            PutPayload::from(
+                "cairnflow-cluster-version/1\nversion=2\nmin_binary=17\ncall_prefix=on\ncall_placement=on\nstreams=on\nschedules=on\nkey_roles=on\ntenant_state=on\naudit=on\ntenant_purge=on\nvalues=on\nqueues=on\nqueues_dlq=on\nqueues_coalesce=on\noutputs_bulk=on\nrunning_index=on\n",
+            ),
+        )
+        .await?;
+    let cli = cairn_server::ctl::Ctl::new(cairn_store::ObjectStores::single(
+        cairn_store::StoreLocation::from_store(store.clone(), "", "memory://"),
+    ))
+    .with_clock(Arc::new(common::JumpClock::default()));
+    let opts = cairn_server::ctl::RepairOptions {
+        apply: true,
+        force: false,
+        who: "test@failpoints".into(),
+        command: "cairn-ctl cluster enable-sst-lz4 --apply".into(),
+        expect_version: None,
+        now_ms: cairn_store::entropy::now_ms(),
+    };
+    let cv_now = || {
+        let store = store.clone();
+        async move {
+            Ok::<_, anyhow::Error>(
+                migrate::read_cluster_version(&store, &ObjPath::default())
+                    .await?
+                    .map(|(cv, _)| cv)
+                    .unwrap_or_default(),
+            )
+        }
+    };
+    {
+        let _die = ctl.fail("ctl::enable_sst_lz4::raised", "1*return(die)");
+        let r = cli.enable_sst_lz4(&opts).await;
+        ensure!(r.is_err(), "failpoint did not fire: {r:?}");
+    }
+    let cv = cv_now().await?;
+    ensure!(
+        cv.min_binary == SST_LZ4 && !cv.sst_lz4_on(),
+        "died mid-step: {cv:?}"
+    );
+    ensure!(
+        migrate::ensure_known(&store, &ObjPath::default(), RUNNING_INDEX)
+            .await
+            .is_err(),
+        "a step-17 binary passed the check after min_binary=18 was written"
+    );
+    let rep = cli.enable_sst_lz4(&opts).await?;
+    ensure!(rep.applied, "{rep:?}");
+    let cv = cv_now().await?;
+    ensure!(cv.sst_lz4_on() && cv.running_index_on(), "{cv:?}");
+    let lower = cli.lower_min_binary(&opts).await?;
+    ensure!(
+        !lower.applied && cv_now().await?.min_binary == SST_LZ4,
+        "lower_min_binary below SST_LZ4 should stay pinned at 18: {lower:?}"
+    );
+    Ok(())
+}
+
 // ─────────────────── cross-range messages lost after a restore
 
 /// A one-node cluster with two ranges, SDK: `Caller/run` (object) = `ctx.call(Leaf/echo,
