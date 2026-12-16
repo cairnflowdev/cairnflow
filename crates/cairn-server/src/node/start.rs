@@ -79,6 +79,7 @@ pub async fn start(cfg: NodeConfig) -> Result<RunningNode, Error> {
         query_worker,
         disk_cache,
         memory_budget,
+        replay_ram_budget_bytes,
         ui,
         egress,
         identity_master,
@@ -131,30 +132,12 @@ pub async fn start(cfg: NodeConfig) -> Result<RunningNode, Error> {
         Some(every) => stores.with_flush_interval(every),
         None => stores,
     };
+    if let Some(cap) = replay_ram_budget_bytes.or_else(|| memory_budget.map(|b| b.replay_ram_bytes)) {
+        crate::replay_budget::NODE.set_cap(cap);
+    }
     let stores = if let Some(b) = memory_budget {
         streams.node_ram = b.stream_ram_bytes;
-        // Apply `replay_ram_bytes` for programmatic `NodeConfig { memory_budget: Some(..), .. }`
-        // callers while respecting an explicit CLI `--replay-ram-budget-bytes` override.
-        if crate::replay_budget::NODE.cap() == crate::replay_budget::DEFAULT_REPLAY_RAM_BUDGET {
-            crate::replay_budget::NODE.set_cap(b.replay_ram_bytes);
-        }
-        let per_range_unflushed =
-            b.per_range_max_unflushed_bytes(usize::from(mode.partitions)) as usize;
-        tracing::info!(
-            total_mib = b.total_bytes >> 20,
-            db_cache_mib = b.db_cache_bytes >> 20,
-            replay_mib = crate::replay_budget::NODE.cap() >> 20,
-            stream_mib = b.stream_ram_bytes >> 20,
-            artifact_cache_mib = b.artifact_cache_bytes >> 20,
-            value_cache_mib = b.value_cache_bytes >> 20,
-            queue_cache_mib = b.queue_cache_bytes >> 20,
-            per_range_memtable_mib = per_range_unflushed >> 20,
-            max_concurrent_turns = limits.max_concurrent_turns,
-            "node memory budget active"
-        );
-        stores
-            .with_db_cache_bytes(b.db_cache_bytes)
-            .with_max_unflushed_bytes(per_range_unflushed)
+        stores.with_db_cache_bytes(b.db_cache_bytes)
     } else {
         stores
     };
@@ -247,6 +230,29 @@ pub async fn start(cfg: NodeConfig) -> Result<RunningNode, Error> {
             )
         })
         .await?;
+
+    // Slice per-range memtable budget across the cluster's actual range count (after splits/merges),
+    // not only the initial `--partitions` flag, before any range Db is opened.
+    let stores = if let Some(b) = memory_budget {
+        let range_count = usize::from(cluster.partition_count()).max(usize::from(mode.partitions));
+        let per_range_unflushed = b.per_range_max_unflushed_bytes(range_count) as usize;
+        tracing::info!(
+            total_mib = b.total_bytes >> 20,
+            ranges = range_count,
+            db_cache_mib = b.db_cache_bytes >> 20,
+            replay_mib = crate::replay_budget::NODE.cap() >> 20,
+            stream_mib = b.stream_ram_bytes >> 20,
+            artifact_cache_mib = b.artifact_cache_bytes >> 20,
+            value_cache_mib = b.value_cache_bytes >> 20,
+            queue_cache_mib = b.queue_cache_bytes >> 20,
+            per_range_memtable_mib = per_range_unflushed >> 20,
+            max_concurrent_turns = limits.max_concurrent_turns,
+            "node memory budget active"
+        );
+        stores.with_max_unflushed_bytes(per_range_unflushed)
+    } else {
+        stores
+    };
 
     let registry = Registry::new();
 
