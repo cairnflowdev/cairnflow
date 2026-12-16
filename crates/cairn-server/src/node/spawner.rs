@@ -51,9 +51,9 @@ async fn heal_stale_close(stores: &ObjectStores, cluster: &ClusterConfig, partit
 }
 
 /// Delay before background SST metadata and disk-cache warm-up starts after taking
-/// leadership (RFC 0007): 0 s so warm-up runs immediately on the background runtime
-/// without stalling range open.
-pub(super) const WARM_DELAY: Duration = Duration::ZERO;
+/// leadership (RFC 0007): 2 s (down from 5 s) so warm-up begins promptly without racing
+/// with `restore_flow`/`recover`/first-turn SST reads during takeover (`open_cost`).
+pub(super) const WARM_DELAY: Duration = Duration::from_secs(2);
 
 /// Warm the disk cache for a range just taken only if the range is still in the table,
 /// carries no intent and is not in the middle of a split/merge of this node.
