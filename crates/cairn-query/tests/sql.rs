@@ -4370,3 +4370,26 @@ async fn pk_routing_skips_non_owning_remotes() -> Result<()> {
     );
     Ok(())
 }
+
+/// `keyed::local` streams range futures with `buffer_unordered` and stops immediately on
+/// `QueryError::Budget` instead of waiting for remaining ranges.
+#[tokio::test]
+async fn keyed_local_stops_immediately_on_budget() -> Result<()> {
+    let fx = fixture(12, mixed).await?;
+    let id = fx.truth[0].id.clone();
+    let limits = Limits {
+        read_budget: 0,
+        ..Limits::default()
+    };
+    let res = run(
+        fx.ctx(TenantScope::All),
+        &format!("SELECT index FROM sys_journal WHERE id = '{id}'"),
+        limits,
+    )
+    .await;
+    match res {
+        Err(QueryError::Budget(_)) => {}
+        other => anyhow::bail!("expected QueryError::Budget on tight keyed scan, got {other:?}"),
+    }
+    Ok(())
+}

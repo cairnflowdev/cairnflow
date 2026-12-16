@@ -1102,6 +1102,51 @@ async fn query_build_resumes_after_death_mid_chunk() -> Result<()> {
     Ok(())
 }
 
+/// **Aborted build → rollback (invocation purged while index not ready) → re-deploy:**
+/// partial rows written by an aborted build must be swept before rebuilding so a purged
+/// invocation never leaves ghost rows in the newly completed query index.
+#[tokio::test]
+async fn aborted_build_then_rollback_and_redeploy_sweeps_stale_rows() -> Result<()> {
+    let name = "aborted-sweep";
+    let (mut engine, _) = open_engine(name).await?;
+    let mut ids = populate(&mut engine, 10).await?;
+    engine.seal().await?;
+    wipe_query_region(name).await?;
+
+    // 1. Start building with full QUERY_INDEXES, write a few partial chunks, then abort.
+    let (mut engine, _) = reopen(name, cairn_store::query_index::QUERY_INDEXES).await?;
+    let mut cursor = BuildCursor::default();
+    for _ in 0..3 {
+        engine.query_build_step(&mut cursor, 2).await?;
+    }
+    assert!(
+        !query_rows(&engine).await?.is_empty(),
+        "aborted build must have left partial query rows behind"
+    );
+    drop(engine);
+
+    // 2. Simulate rollback to an older binary with empty QUERY_INDEXES that completes and
+    //    purges the first invocation without touching the aborted index rows.
+    let (mut old_engine, _) = reopen(name, &[]).await?;
+    let gone = ids.remove(0);
+    if !matches!(old_engine.status(&gone).await?, Some(s) if s.is_terminal()) {
+        complete(&mut old_engine, gone).await?;
+    }
+    old_engine.purge_now(&gone).await?;
+    old_engine.seal().await?;
+
+    // 3. Re-deploy binary with full QUERY_INDEXES and build to completion: stale partial
+    //    rows for `gone` must be swept, leaving exact agreement with `expected_for(&ids)`.
+    let (mut engine, _) = reopen(name, cairn_store::query_index::QUERY_INDEXES).await?;
+    build_all(&mut engine, 3).await?;
+    assert_eq!(
+        query_rows(&engine).await?,
+        expected_for(&engine, &ids).await?,
+        "aborted-build sweep must remove stale rows for purged invocations"
+    );
+    Ok(())
+}
+
 // ───────────────────────────────────────────── in-RAM counters
 
 /// An exhaustive count from metadata + status: `(tenant, service, handler,

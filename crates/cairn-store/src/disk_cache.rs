@@ -376,4 +376,12 @@ mod tests {
         drop(second);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn default_max_open_file_handles_is_256() {
+        assert_eq!(DEFAULT_MAX_OPEN_FILE_HANDLES, 256);
+        let cfg = DiskCacheConfig::new("/tmp/cairn-disk-cache-cfg");
+        assert_eq!(cfg.max_open_file_handles, 256);
+        assert_eq!(cfg.max_bytes, DEFAULT_MAX_BYTES);
+    }
 }

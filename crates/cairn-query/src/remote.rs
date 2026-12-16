@@ -560,4 +560,70 @@ mod tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn fan_out_pks_falls_back_on_partial_spans_and_prunes_on_complete_spans() {
+        struct MockRemote {
+            name: &'static str,
+            ranges: Vec<u32>,
+            spans: Vec<(u32, u64, u64)>,
+            seen: std::sync::Mutex<Vec<Vec<u32>>>,
+        }
+        #[async_trait::async_trait]
+        impl RemoteScan for MockRemote {
+            fn node(&self) -> &str {
+                self.name
+            }
+            fn ranges(&self) -> &[u32] {
+                &self.ranges
+            }
+            fn range_spans(&self) -> &[(u32, u64, u64)] {
+                &self.spans
+            }
+            async fn scan(&self, req: ScanRequest) -> Result<ScanResponse, QueryError> {
+                self.seen.lock().unwrap().push(req.ranges);
+                Ok(ScanResponse {
+                    v: WIRE_VERSION,
+                    rows: Vec::new(),
+                    counts: Vec::new(),
+                    artifact_bytes: Vec::new(),
+                    cells: Vec::new(),
+                    warnings: Vec::new(),
+                    read: 0,
+                })
+            }
+        }
+
+        let complete = std::sync::Arc::new(MockRemote {
+            name: "complete",
+            ranges: vec![0, 1],
+            spans: vec![(0, 0, 100), (1, 101, 200)],
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        // Partial spans (missing range 3): `fan_out_pks` must NOT drop range 3.
+        let partial = std::sync::Arc::new(MockRemote {
+            name: "partial",
+            ranges: vec![2, 3],
+            spans: vec![(2, 201, 300)],
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        let ctx = QueryCtx::new(TenantScope::All, Vec::new()).with_remotes(vec![
+            std::sync::Arc::clone(&complete) as std::sync::Arc<dyn RemoteScan>,
+            std::sync::Arc::clone(&partial) as std::sync::Arc<dyn RemoteScan>,
+        ]);
+        fan_out_pks(&ctx, Some(&[150]), || Scan::Counts)
+            .await
+            .expect("fan_out_pks succeeds");
+
+        assert_eq!(
+            *complete.seen.lock().unwrap(),
+            vec![vec![1]],
+            "complete range_spans should prune to the single matching range"
+        );
+        assert_eq!(
+            *partial.seen.lock().unwrap(),
+            vec![vec![2, 3]],
+            "partial range_spans must fall back to scanning all ranges of the remote"
+        );
+    }
 }

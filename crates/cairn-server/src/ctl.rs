@@ -4485,10 +4485,11 @@ mod query_index_tests {
         .await
         .unwrap();
 
-        let stub = cairn_engine::InvocationStatus::Completed(
-            cairn_engine::InvocationOutput::Bulk { len: 8 },
-        )
-        .encode(1_000);
+        let stub =
+            cairn_engine::InvocationStatus::Completed(cairn_engine::InvocationOutput::Bulk {
+                len: 8,
+            })
+            .encode(1_000);
         let mut m = cairn_store::Mutations::new();
 
         // 1. Deleting tenant: stub without bulk row (`missing_purging`).
@@ -4521,21 +4522,32 @@ mod query_index_tests {
         }
         w.seal().await.unwrap();
 
-        let reader = stores.open_reader(0, Duration::from_secs(60)).await.unwrap();
+        let reader = stores
+            .open_reader(0, Duration::from_secs(60))
+            .await
+            .unwrap();
         let deleting = BTreeSet::from(["gone".to_string()]);
         let found = bulk_output_findings(&reader, 0, &deleting).await.unwrap();
         reader.close().await.unwrap();
 
         let real: Vec<&Finding> = found.iter().filter(|f| f.heals.is_none()).collect();
         let healing: Vec<&Finding> = found.iter().filter(|f| f.heals.is_some()).collect();
-        assert_eq!(real.len(), 1, "expected exactly 1 real orphan finding: {found:?}");
+        assert_eq!(
+            real.len(),
+            1,
+            "expected exactly 1 real orphan finding: {found:?}"
+        );
         assert!(
             real[0]
                 .detail
                 .contains("1 orphan Table::InvocationOutput rows"),
             "{real:?}"
         );
-        assert_eq!(healing.len(), 1, "expected 1 healing finding for deleting tenant: {found:?}");
+        assert_eq!(
+            healing.len(),
+            1,
+            "expected 1 healing finding for deleting tenant: {found:?}"
+        );
         assert!(
             healing[0]
                 .detail

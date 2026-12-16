@@ -6,17 +6,18 @@
 //! configure, and to break on its own. Addresses come from [`crate::RoutingTable`], that
 //! is from the lease objects in the bucket.
 //!
-//! ## Why sending to **ourselves** also goes over HTTP
+//! ## Same-node shortcut (`post_local`) and remote HTTP delivery
 //!
-//! A node usually leads many partitions, so a message's target is very often right here
-//! in this process. It still goes over HTTP, and that is a deliberate choice: an
-//! in-process shortcut would be a **second code path** for the same job, exercised by
-//! different tests, and broken in different ways.
+//! Remote partitions are reached over the internal HTTP server. When the target
+//! partition is led in this same process (registered in the local inbox registry),
+//! [`Transport::send_batch`] takes a direct in-process path (`post_local`) to the
+//! same inbox handler that HTTP invokes, skipping loopback TCP and serialization
+//! while preserving identical durability, backpressure, and `wrong_range` semantics
+//! (with the same `CALL_TIMEOUT` bound mapped to [`TransportError::LocalTimeout`]).
 //!
-//! That is only safe thanks to a property of the receiving side: it **writes the message
-//! down and acks at once**, without processing it synchronously. If it processed inline, a
-//! call cycle A→B→A would deadlock two engine threads, and sending to ourselves would
-//! deadlock one thread with itself. See `cairn_store::Table::Inbound`.
+//! Both paths are safe from call-cycle deadlocks because the receiving side **writes
+//! the message down and acks at once**, without processing it synchronously. See
+//! `cairn_store::Table::Inbound`.
 
 use {
     crate::{lease::Released, routing::RoutingTable},
@@ -1235,6 +1236,18 @@ mod tests {
         assert!(
             t.lacks_batch("http://a"),
             "rewriting the same old entry is not a change"
+        );
+    }
+
+    #[test]
+    fn local_timeout_is_classified_as_timeout_and_unreachable() {
+        let err = TransportError::LocalTimeout {
+            addr: "local://range/1".into(),
+        };
+        assert!(err.is_timeout());
+        assert_eq!(
+            outcome_of(&err),
+            crate::metrics::interrange::Outcome::Unreachable
         );
     }
 }

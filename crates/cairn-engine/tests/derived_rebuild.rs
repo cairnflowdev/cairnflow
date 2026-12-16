@@ -473,3 +473,46 @@ async fn vqueue_index_keeps_both_rows_with_same_seq() -> Result<()> {
     engine.seal().await?;
     Ok(())
 }
+
+/// **Empty derived region (fresh split/merge child):** when `Region::Derived` (`0x01`) has
+/// no rows at all, `rebuild_derived` skips the 14 per-index delete scans while still
+/// rebuilding every derived index (invocations, running, timers, vqueue, pins) from
+/// `Region::Hot`.
+#[tokio::test]
+async fn rebuild_on_empty_derived_region_skips_redundant_deletes() -> Result<()> {
+    let root = fresh_root("empty-derived-fast-rebuild")?;
+    let store = store_at(&root)?;
+    let mut engine = open_engine(&store).await?;
+    let a = create(&mut engine, 1).await?;
+    let b = create(&mut engine, 2).await?;
+    engine.seal().await?;
+
+    // Wipe the entire `0x01` derived region (including `derived_ready`) so the Db looks
+    // like a projected split/merge child.
+    let wiped = wipe_derived(&store).await?;
+    assert!(wiped > 0, "expected derived rows before wipe");
+    assert!(
+        derived(&store).await?.is_empty(),
+        "derived region must be empty before reopen"
+    );
+
+    // Reopen: `ensure_derived` sees an empty derived region (`derived_non_empty == false`)
+    // and rebuilds every derived index cleanly without scanning all 14 `Index::REBUILT` prefixes.
+    let engine = open_engine(&store).await?;
+    let used_at_open = engine.writer().scan_counts();
+    assert!(
+        used_at_open.derived <= 2,
+        "empty derived region must skip the 14 per-index delete scans, got derived scans={}",
+        used_at_open.derived
+    );
+    let q = queue().encode();
+    let vq = engine.writer().vqueue_entries_unbounded(&q).await?;
+    assert_eq!(vq.len(), 2, "both vqueue rows rebuilt: {vq:?}");
+    let (_, pins) = engine.writer().pinned_to_unbounded(DEPLOYMENT, 16).await?;
+    assert!(
+        pins.contains(&a.id) && pins.contains(&b.id),
+        "both pins rebuilt: {pins:?}"
+    );
+    engine.seal().await?;
+    Ok(())
+}
