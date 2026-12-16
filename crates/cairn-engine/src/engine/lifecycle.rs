@@ -44,11 +44,21 @@ impl<S: RangeStore> Engine<S> {
         // Query-index rows are computed from the metadata + the current
         // position, and deleted in the same commit.
         let meta = self.meta(id).await?;
-        if let (Some(meta), Some((status, at))) = (&meta, self.status_at(id).await?) {
+        let status_at = self.status_at(id).await?;
+        if let (Some(meta), Some((status, at))) = (&meta, &status_at) {
             let p = cairn_store::query_index::Placement::new(status.class(), at.unwrap_or(0), meta);
             muts.query_event_with(self.query_indexes, id, meta, Some(p), None);
         }
         muts.clear_invocation_status(id);
+        if matches!(
+            status_at,
+            Some((
+                InvocationStatus::Completed(crate::InvocationOutput::Bulk { .. }),
+                _
+            )) | None
+        ) {
+            muts.clear_invocation_output(id);
+        }
         muts.clear_invocation_meta(id);
 
         let rows = self.writer.journal_unbounded(id).await?;
@@ -157,11 +167,26 @@ impl<S: RangeStore> Engine<S> {
         };
         let first = JournalEntry::decode(raw0.clone())?;
         let target = target_of(&first).ok_or(EngineError::MissingTarget)?;
-        let status = self
+        let mut status = self
             .writer
             .get(&cairn_store::keys::invocation_status(id))
             .await?
             .unwrap_or_default();
+        // Materialize spilled bulk outputs into a self-contained `COMPLETED` status row
+        // so the archive record needs no `Table::InvocationOutput` lookup (RFC 0006).
+        if let (
+            Some(at),
+            Some(InvocationStatus::Completed(crate::InvocationOutput::Bulk { len })),
+        ) = (
+            InvocationStatus::decode_at(&status),
+            InvocationStatus::decode(status.clone()),
+        ) {
+            let cache_blocks = (len as usize) <= crate::BULK_OUTPUT_CACHE_MAX;
+            if let Some(bytes) = self.writer.invocation_output(id, cache_blocks).await? {
+                status =
+                    InvocationStatus::Completed(crate::InvocationOutput::Inline(bytes)).encode(at);
+            }
+        }
         let chain = self
             .writer
             .get(&cairn_store::keys::chain(id))

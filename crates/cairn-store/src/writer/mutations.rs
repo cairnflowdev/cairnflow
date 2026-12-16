@@ -365,6 +365,16 @@ impl Mutations {
             .delete("invocation_index", keyspace::ix_invocation(id))
     }
 
+    /// Writes the spilled bulk completion output row for `id` (RFC 0006, `Table::InvocationOutput`).
+    pub fn set_invocation_output(&mut self, id: &InvocationId, output: &[u8]) -> &mut Self {
+        self.put("invocation_output", keyspace::invocation_output(id), output)
+    }
+
+    /// Deletes the spilled bulk completion output row for `id` (RFC 0006, `Engine::purge`).
+    pub fn clear_invocation_output(&mut self, id: &InvocationId) -> &mut Self {
+        self.delete("invocation_output", keyspace::invocation_output(id))
+    }
+
     /// Writes a journal entry. Append-only: there is no API to modify an entry already
     /// written.
     pub fn append_journal(

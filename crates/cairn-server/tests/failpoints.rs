@@ -9594,6 +9594,80 @@ async fn enable_queues_coalesce_reruns_after_death_between_min_binary_and_gate()
     Ok(())
 }
 
+/// Dying between raising `min_binary=16` and writing `outputs_bulk=on` in
+/// `cairn-ctl cluster enable-outputs-bulk` (RFC 0006): old step-15 binaries are already
+/// blocked and the gate is not on yet; a rerun enables it, keeping all other gates intact,
+/// and `lower_min_binary` refuses to lower below step 16.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn enable_outputs_bulk_reruns_after_death_between_min_binary_and_gate() -> Result<()> {
+    use {
+        cairn_store::migrate::{self, OUTPUTS_BULK, QUEUES_COALESCE},
+        slatedb::object_store::{
+            memory::InMemory, path::Path as ObjPath, ObjectStore, ObjectStoreExt, PutPayload,
+        },
+        std::sync::Arc,
+    };
+    let ctl = StepController::new();
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    store
+        .put(
+            &ObjPath::from("cluster-version"),
+            PutPayload::from(
+                "cairnflow-cluster-version/1\nversion=2\nmin_binary=15\ncall_prefix=on\ncall_placement=on\nstreams=on\nschedules=on\nkey_roles=on\ntenant_state=on\naudit=on\ntenant_purge=on\nvalues=on\nqueues=on\nqueues_dlq=on\nqueues_coalesce=on\n",
+            ),
+        )
+        .await?;
+    let cli = cairn_server::ctl::Ctl::new(cairn_store::ObjectStores::single(
+        cairn_store::StoreLocation::from_store(store.clone(), "", "memory://"),
+    ))
+    .with_clock(Arc::new(common::JumpClock::default()));
+    let opts = cairn_server::ctl::RepairOptions {
+        apply: true,
+        force: false,
+        who: "test@failpoints".into(),
+        command: "cairn-ctl cluster enable-outputs-bulk --apply".into(),
+        expect_version: None,
+        now_ms: cairn_store::entropy::now_ms(),
+    };
+    let cv_now = || {
+        let store = store.clone();
+        async move {
+            Ok::<_, anyhow::Error>(
+                migrate::read_cluster_version(&store, &ObjPath::default())
+                    .await?
+                    .map(|(cv, _)| cv)
+                    .unwrap_or_default(),
+            )
+        }
+    };
+    {
+        let _die = ctl.fail("ctl::enable_outputs_bulk::raised", "1*return(die)");
+        let r = cli.enable_outputs_bulk(&opts).await;
+        ensure!(r.is_err(), "failpoint did not fire: {r:?}");
+    }
+    let cv = cv_now().await?;
+    ensure!(
+        cv.min_binary == OUTPUTS_BULK && !cv.outputs_bulk_on(),
+        "died mid-step: {cv:?}"
+    );
+    ensure!(
+        migrate::ensure_known(&store, &ObjPath::default(), QUEUES_COALESCE)
+            .await
+            .is_err(),
+        "a step-15 binary passed the check after min_binary=16 was written"
+    );
+    let rep = cli.enable_outputs_bulk(&opts).await?;
+    ensure!(rep.applied, "{rep:?}");
+    let cv = cv_now().await?;
+    ensure!(cv.outputs_bulk_on() && cv.queues_coalesce_on(), "{cv:?}");
+    let lower = cli.lower_min_binary(&opts).await?;
+    ensure!(
+        !lower.applied && cv_now().await?.min_binary == OUTPUTS_BULK,
+        "lower_min_binary below OUTPUTS_BULK should stay pinned at 16: {lower:?}"
+    );
+    Ok(())
+}
+
 // ─────────────────── cross-range messages lost after a restore
 
 /// A one-node cluster with two ranges, SDK: `Caller/run` (object) = `ctx.call(Leaf/echo,

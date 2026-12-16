@@ -867,6 +867,7 @@ Data-plane audit log of the tenant (`GET /audit`, last 24 hours): every action b
 | `QueueDebounce` | — pending keyed debounce entries; inspected via sys_queue.pending_debounce_keys and GET /queues/{name}/debounce |
 | `QueueDebounceDue` | — internal deadline-ordered debounce schedule index |
 | `QueueKeyInFlight` | — internal per-key singleton invocation pointers; inspected via GET /scope/{scope}/queues/{name}/singleton/{key} |
+| `InvocationOutput` | — spilled bulk invocation completion payloads (> 4 KiB); status and length live in Table::InvocationStatus (sys_invocation), output bytes are read via GET /invocations/{id} |
 
 ## Feature coverage matrix
 

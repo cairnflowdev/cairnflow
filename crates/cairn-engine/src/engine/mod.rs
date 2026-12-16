@@ -198,6 +198,11 @@ pub struct Engine<S: RangeStore = cairn_store::SlateDb> {
     /// The `queues/coalesce` gate as it was at range open (RFC 0004).
     /// Off ⇒ `debounceMs`/`debounceMaxWaitMs`/`singletonMode` queue fields are refused.
     queues_coalesce: bool,
+    /// The `outputs/bulk` gate as it was at range open (RFC 0006).
+    /// Off ⇒ inline completion outputs stay in `Table::InvocationStatus` (`0x00`);
+    /// on ⇒ inline completion outputs > [`crate::INLINE_OUTPUT_CAP`] spill to
+    /// `Table::InvocationOutput` (`0x29`, `Region::Bulk`).
+    outputs_bulk: bool,
     /// The segments the shell just PUT for the frame currently going through
     /// [`Self::step_sealed`] — `(sha, gen)`; empty outside that.
     sealed_fresh: Vec<([u8; 32], u64)>,
@@ -326,6 +331,7 @@ impl<S: RangeStore> Engine<S> {
             queues: false,
             queues_dlq: false,
             queues_coalesce: false,
+            outputs_bulk: false,
             sealed_fresh: Vec::new(),
             sealed_old_bytes: 0,
             value_store: None,
@@ -611,6 +617,18 @@ impl<S: RangeStore> Engine<S> {
     /// The `queues/coalesce` gate this engine was opened with (RFC 0004).
     pub fn queues_coalesce(&self) -> bool {
         self.queues_coalesce
+    }
+
+    /// The cluster's `outputs/bulk` gate as it was at range open
+    /// ([`cairn_store::migrate::ClusterVersion::outputs_bulk_on`]). Off by default.
+    pub fn with_outputs_bulk(mut self, on: bool) -> Self {
+        self.outputs_bulk = on;
+        self
+    }
+
+    /// The `outputs/bulk` gate this engine was opened with (RFC 0006).
+    pub fn outputs_bulk(&self) -> bool {
+        self.outputs_bulk
     }
 
     /// The `queues/` chunk store for this range (shared with the shell for `&Released` I/O).

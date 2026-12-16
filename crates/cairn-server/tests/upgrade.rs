@@ -2567,3 +2567,122 @@ async fn lower_min_binary_refuses_to_drop_below_queues_gate_floor() -> Result<()
     );
     Ok(())
 }
+
+/// End-to-end bulk output spill (RFC 0006): a fresh cluster boots with `outputs/bulk` on,
+/// completes an invocation with a 16 KiB output, serves the exact output through both leader
+/// and follower reads, and passes `cairn-ctl verify --open-dbs`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn outputs_bulk_end_to_end_with_follower_and_verify() -> Result<()> {
+    use {
+        common::fake_sdk::{FakeSdk, Step},
+        serde_json::Value,
+        slatedb::object_store::{memory::InMemory, ObjectStore},
+    };
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let stores = cairn_store::ObjectStores::single(cairn_store::StoreLocation::from_store(
+        store,
+        "",
+        "memory://",
+    ));
+
+    let big_output = "x".repeat(16 << 10);
+    let big_json = serde_json::to_string(&big_output)?;
+    let sdk = FakeSdk::builder()
+        .service(
+            "Bulk",
+            "echo",
+            vec![Step::Output(bytes::Bytes::from(big_json.clone()))],
+        )
+        .spawn()
+        .await?;
+
+    let mut cfg = NodeConfig::new(stores.clone(), NodeMode::single(1));
+    cfg.tick_interval = Some(Duration::from_millis(50));
+    let node = node::start(cfg).await.map_err(|e| anyhow!("{e}"))?;
+    let http = reqwest::Client::new();
+
+    // Register deployment.
+    let reg = http
+        .post(format!("{}/deployments", node.url()))
+        .json(&serde_json::json!({ "uri": sdk.url }))
+        .send()
+        .await?;
+    ensure!(
+        reg.status().is_success(),
+        "register failed: {}",
+        reg.status()
+    );
+
+    // Invoke and verify full 16 KiB output comes back intact.
+    let inv = http
+        .post(format!("{}/invoke/Bulk/echo", node.url()))
+        .json(&serde_json::json!({}))
+        .send()
+        .await?;
+    ensure!(inv.status().is_success(), "invoke failed: {}", inv.status());
+    let body: Value = inv.json().await?;
+    let id = body["id"].as_str().unwrap().to_string();
+    ensure!(
+        body["status"] == "completed" && body["output"] == big_json,
+        "unexpected invoke response: status={} output_len={}",
+        body["status"],
+        body["output"].as_str().map_or(0, str::len)
+    );
+
+    // Read back via GET /invocations/{id} (leader).
+    let get = http
+        .get(format!("{}/invocations/{id}", node.url()))
+        .send()
+        .await?
+        .json::<Value>()
+        .await?;
+    ensure!(
+        get["status"] == "completed" && get["output"] == big_json,
+        "GET /invocations/{{id}} did not resolve bulk output"
+    );
+
+    // Follower read through FollowerReads must also resolve the bulk row.
+    let raw_id = cairn_store::keys::id_from_hex(&id).unwrap();
+    let follower = cairn_server::follower::FollowerReads::new(
+        stores.clone(),
+        Duration::from_millis(20),
+    );
+    let mut got_follower = None;
+    for _ in 0..50 {
+        if let Some(st) = follower.status(cairn_store::PartitionId(0), &raw_id).await {
+            got_follower = Some(st);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    ensure!(
+        got_follower
+            == Some(cairn_engine::InvocationStatus::Completed(
+                cairn_engine::InvocationOutput::Inline(bytes::Bytes::from(big_json.clone()))
+            )),
+        "follower did not resolve bulk output: {got_follower:?}"
+    );
+    let got_times = follower
+        .status_times(cairn_store::PartitionId(0), &raw_id)
+        .await;
+    ensure!(
+        got_times.as_ref().map(|(s, _)| s)
+            == Some(&cairn_engine::InvocationStatus::Completed(
+                cairn_engine::InvocationOutput::Inline(bytes::Bytes::from(big_json))
+            )),
+        "follower status_times did not resolve bulk output"
+    );
+
+    // Shutdown so memtable flushes cleanly, then run `cairn-ctl verify --open-dbs`.
+    node.shutdown().await;
+    let cli = cairn_server::ctl::Ctl::new(stores);
+    let rep = cli
+        .verify(cairn_server::ctl::VerifyOptions {
+            open_dbs: true,
+            ..Default::default()
+        })
+        .await?;
+    let errors: Vec<_> = rep.findings.iter().filter(|f| f.heals.is_none()).collect();
+    ensure!(errors.is_empty(), "verify found errors: {errors:?}");
+    Ok(())
+}

@@ -31,11 +31,26 @@ use {
 /// Cap on assembling outside the engine: a larger logical output ⇒ `413 value_too_large`.
 pub const MAX_ASSEMBLE: u64 = 64 << 20;
 
+/// Maximum inline completion output kept directly inside `Table::InvocationStatus`
+/// (`Region::Hot`). Larger inline outputs spill to `Table::InvocationOutput`
+/// (`Region::Bulk`, `0x29`) once gate `outputs/bulk` is on (RFC 0006).
+pub const INLINE_OUTPUT_CAP: usize = 4 << 10;
+
+/// Maximum spilled bulk output size whose SST blocks are inserted into the block cache
+/// on read (`ReadOptions::with_cache_blocks(true)`). Larger spilled outputs bypass the
+/// block cache so one-off large outputs do not evict hot blocks (RFC 0006).
+pub const BULK_OUTPUT_CACHE_MAX: usize = 64 << 10;
+
 /// The output of a `completed` invocation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InvocationOutput {
     Inline(Bytes),
     Segmented(SegmentedOutput),
+    /// Output bytes live in `Table::InvocationOutput` (`0x29`, `Region::Bulk`), paired
+    /// with a 13-byte `COMPLETED_BULK` (`6`) stub in `Table::InvocationStatus` (RFC 0006).
+    /// Resolved to [`Self::Inline`] at the storage boundary (`Engine::status`,
+    /// `Engine::status_meta`, `FollowerCache::status*`, `Engine::archive_snapshot`).
+    Bulk { len: u32 },
 }
 
 impl From<Bytes> for InvocationOutput {
@@ -50,6 +65,7 @@ impl InvocationOutput {
         match self {
             Self::Inline(b) => b.len() as u64,
             Self::Segmented(s) => s.len(),
+            Self::Bulk { len } => u64::from(*len),
         }
     }
 
@@ -57,12 +73,12 @@ impl InvocationOutput {
         self.len() == 0
     }
 
-    /// Inline bytes; `None` when segmented — the caller assembles outside the
-    /// engine and never reads the tail as the whole value.
+    /// Inline bytes; `None` when segmented or unresolved bulk — the caller
+    /// assembles outside the engine (segmented) or resolves from `Table::InvocationOutput`.
     pub fn inline(&self) -> Option<&Bytes> {
         match self {
             Self::Inline(b) => Some(b),
-            Self::Segmented(_) => None,
+            Self::Segmented(_) | Self::Bulk { .. } => None,
         }
     }
 
@@ -71,6 +87,10 @@ impl InvocationOutput {
         match self {
             Self::Inline(b) => cairn_protocol::value::inline(b.clone()),
             Self::Segmented(s) => s.value.encode(),
+            Self::Bulk { .. } => {
+                debug_assert!(false, "bulk output must be resolved before to_value()");
+                cairn_protocol::value::inline(Bytes::new())
+            }
         }
     }
 
@@ -79,6 +99,13 @@ impl InvocationOutput {
         match self {
             Self::Inline(b) => crate::ReplyResult::Value(b),
             Self::Segmented(s) => crate::ReplyResult::Segmented(s),
+            Self::Bulk { .. } => {
+                debug_assert!(false, "bulk output must be resolved before into_reply()");
+                crate::ReplyResult::Failure {
+                    code: 500,
+                    message: "unresolved bulk output".into(),
+                }
+            }
         }
     }
 }

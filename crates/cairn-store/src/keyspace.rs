@@ -270,10 +270,18 @@ pub enum Table {
     /// `queue_id[24] ‖ queue_epoch(u64 BE) ‖ key_hash[16] → invocation_id[24]`.
     /// Bulk region: bounded by live keyed runs; never read by `rebuild_derived`.
     QueueKeyInFlight = 0x28,
+    /// **Spilled invocation completion output** (RFC 0006):
+    /// `id[24] → raw output bytes`.
+    /// Bulk region (`0x02`): holds inline completion outputs larger than the inline cap
+    /// (4 KiB) so `Table::InvocationStatus` in `Region::Hot` stays ~13 bytes
+    /// (`COMPLETED_BULK = 6 ‖ at_ms(8B) ‖ output_len(4B)`). Written atomically with
+    /// `Table::InvocationStatus` once gate [`crate::migrate::OUTPUTS_BULK`] is on; deleted
+    /// in `Engine::purge` and tenant purge.
+    InvocationOutput = 0x29,
 }
 
 impl Table {
-    pub const ALL: [Table; 35] = [
+    pub const ALL: [Table; 36] = [
         Table::InvocationStatus,
         Table::Journal,
         Table::State,
@@ -309,6 +317,7 @@ impl Table {
         Table::QueueDebounce,
         Table::QueueDebounceDue,
         Table::QueueKeyInFlight,
+        Table::InvocationOutput,
     ];
 
     pub fn from_u8(b: u8) -> Option<Self> {
@@ -368,7 +377,8 @@ pub const fn region_of(table: Table) -> Region {
         | Table::QueueIdempExpiry
         | Table::QueueDebounce
         | Table::QueueDebounceDue
-        | Table::QueueKeyInFlight => Region::Bulk,
+        | Table::QueueKeyInFlight
+        | Table::InvocationOutput => Region::Bulk,
         _ => Region::Hot,
     }
 }
@@ -846,6 +856,18 @@ pub fn invocation_status(id: &InvocationId) -> Vec<u8> {
 /// The id from a status key.
 pub fn parse_invocation_status(key: &[u8]) -> Option<InvocationId> {
     Cursor(entity_body(key, Table::InvocationStatus)?).id()
+}
+
+/// Bulk completion output row for `id` (RFC 0006): `0x02 ‖ owner_pk ‖ 0x29 ‖ id[24]`.
+pub fn invocation_output(id: &InvocationId) -> Vec<u8> {
+    entity(own(id), Table::InvocationOutput, id)
+}
+
+/// The id from a bulk completion output key.
+pub fn parse_invocation_output(key: &[u8]) -> Option<InvocationId> {
+    let mut c = Cursor(entity_body(key, Table::InvocationOutput)?);
+    let id = c.id()?;
+    c.is_empty().then_some(id)
 }
 
 /// A row of [`Index::Invocations`]: `id → status code`.
@@ -2749,7 +2771,8 @@ pub fn row_owner(key: &[u8]) -> RowOwner<'_> {
             | Table::QueueIdempExpiry
             | Table::QueueDebounce
             | Table::QueueDebounceDue
-            | Table::QueueKeyInFlight => by_id(Cursor(body).id()),
+            | Table::QueueKeyInFlight
+            | Table::InvocationOutput => by_id(Cursor(body).id()),
         };
     }
     if Region::of_key(key) != Some(Region::Derived) || key.len() < INDEX_HEADER_LEN {
@@ -2816,6 +2839,7 @@ mod tests {
         let own_a = Some(partition_key_of(&A));
         for k in [
             invocation_status(&A),
+            invocation_output(&A),
             journal_entry(&A, 0),
             timer(&A, 1),
             retry(&A),
@@ -2996,6 +3020,7 @@ mod tests {
             queue_debounce(&A, 1, &[5; 16]),
             queue_debounce_due(&A, 1, 900, &[5; 16]),
             queue_key_in_flight(&A, 1, &[6; 16]),
+            invocation_output(&A),
         ]
     }
 
@@ -3209,6 +3234,7 @@ mod tests {
                     | Table::QueueDebounce
                     | Table::QueueDebounceDue
                     | Table::QueueKeyInFlight
+                    | Table::InvocationOutput
             ) {
                 Region::Bulk
             } else {
@@ -3718,6 +3744,9 @@ mod tests {
     fn every_parser_round_trips_its_constructor() {
         let bob = sc("bob");
         assert_eq!(parse_invocation_status(&invocation_status(&A)), Some(A));
+        assert_eq!(parse_invocation_output(&invocation_output(&A)), Some(A));
+        assert_eq!(parse_invocation_output(&invocation_status(&A)), None);
+        assert_eq!(parse_invocation_status(&invocation_output(&A)), None);
         assert_eq!(parse_ix_invocation(&ix_invocation(&A)), Some(A));
         assert_eq!(parse_journal_index(&journal_entry(&A, 300)), Some(300));
         assert_eq!(
@@ -3785,6 +3814,7 @@ mod tests {
                 let k = &key[..n];
                 let _ = (table_of(k), owner_of(k), Region::of_key(k));
                 assert_eq!(parse_invocation_status(k), None);
+                assert_eq!(parse_invocation_output(k), None);
                 assert_eq!(parse_journal_index(k), None);
                 let _ = parse_state_user_key(k);
                 assert_eq!(parse_timer(k), None);

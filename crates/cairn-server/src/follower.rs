@@ -147,6 +147,29 @@ impl FollowerReads {
         self
     }
 
+    /// Resolves a `COMPLETED_BULK` stub via `Table::InvocationOutput` (`0x29`, bulk region)
+    /// on a follower reader, using `cache_blocks` only up to `BULK_OUTPUT_CACHE_MAX`
+    /// (RFC 0006). Returns `None` if the bulk row is missing so the caller falls back to
+    /// the leader.
+    async fn resolve_bulk(
+        slot: &Slot,
+        id: &[u8; 24],
+        status: InvocationStatus,
+    ) -> Option<InvocationStatus> {
+        let InvocationStatus::Completed(cairn_engine::InvocationOutput::Bulk { len }) = status else {
+            return Some(status);
+        };
+        let cache_blocks = (len as usize) <= cairn_engine::BULK_OUTPUT_CACHE_MAX;
+        let bytes = slot
+            .reader
+            .invocation_output(id, cache_blocks)
+            .await
+            .ok()??;
+        Some(InvocationStatus::Completed(
+            cairn_engine::InvocationOutput::Inline(bytes),
+        ))
+    }
+
     /// Invocation status, read from the reader. `None` = cannot be served from
     /// here (reader not open yet, reader wedged, id not seen yet, or a
     /// **non-final** status while the range has a stale unexposed tail —
@@ -161,7 +184,10 @@ impl FollowerReads {
             status,
             InvocationStatus::Completed(_) | InvocationStatus::Failed { .. }
         );
-        (done || !self.tail_stale(&slot)).then_some(status)
+        if !done && self.tail_stale(&slot) {
+            return None;
+        }
+        Self::resolve_bulk(&slot, id, status).await
     }
 
     /// Like [`Self::status`], with timestamps: the status row's `create_ts`
@@ -187,6 +213,7 @@ impl FollowerReads {
         if !done && self.tail_stale(&slot) {
             return None;
         }
+        let status = Self::resolve_bulk(&slot, id, status).await?;
         // `createdAt` from the metadata row, as at the leader; a missing row
         // (impossible with format 10) ⇒ the `create_ts` of entry 0.
         let created = match slot

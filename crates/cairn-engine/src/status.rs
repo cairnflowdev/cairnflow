@@ -44,12 +44,19 @@ const PAUSED: u8 = 4;
 /// `completed` carrying a segmented output: `tag ‖ t ‖ SegmentedOutput`. Only
 /// written once the `values/segmented` gate is on (an old binary never meets it).
 const COMPLETED_SEGMENTED: u8 = 5;
+/// `completed` whose inline output (> 4 KiB) was spilled to `Table::InvocationOutput`
+/// (`0x29`, bulk region): `tag(1B) ‖ t(8B) ‖ output_len(4B)` = 13 bytes (RFC 0006).
+/// Only written once the `outputs/bulk` gate is on.
+const COMPLETED_BULK: u8 = 6;
 
 impl InvocationStatus {
     /// The tag byte of a status that is **final** for an `/invoke` waiter:
     /// `completed`, `failed`, `paused` — the first byte of [`Self::encode`].
     pub fn is_settled_tag(tag: u8) -> bool {
-        matches!(tag, COMPLETED | COMPLETED_SEGMENTED | FAILED | PAUSED)
+        matches!(
+            tag,
+            COMPLETED | COMPLETED_SEGMENTED | COMPLETED_BULK | FAILED | PAUSED
+        )
     }
 
     /// Encodes, with `at_ms` = the time it entered the class (ignored for `running`/`suspended`).
@@ -67,6 +74,11 @@ impl InvocationStatus {
                 b.put_u8(COMPLETED_SEGMENTED);
                 b.put_u64(at_ms);
                 s.encode_into(&mut b);
+            }
+            Self::Completed(crate::InvocationOutput::Bulk { len }) => {
+                b.put_u8(COMPLETED_BULK);
+                b.put_u64(at_ms);
+                b.put_u32(*len);
             }
             Self::Failed { code, message } => {
                 b.put_u8(FAILED);
@@ -88,7 +100,7 @@ impl InvocationStatus {
     /// `suspended` (class `active`: `t` = creation time) or when broken.
     pub fn decode_at(raw: &[u8]) -> Option<u64> {
         match raw.first()? {
-            &(COMPLETED | COMPLETED_SEGMENTED | FAILED | PAUSED) => {
+            &(COMPLETED | COMPLETED_SEGMENTED | COMPLETED_BULK | FAILED | PAUSED) => {
                 Some(u64::from_be_bytes(raw.get(1..9)?.try_into().ok()?))
             }
             _ => None,
@@ -110,7 +122,7 @@ impl InvocationStatus {
         Some(match tag {
             RUNNING | SUSPENDED => Class::Active,
             PAUSED => Class::Paused,
-            COMPLETED | COMPLETED_SEGMENTED => Class::Completed,
+            COMPLETED | COMPLETED_SEGMENTED | COMPLETED_BULK => Class::Completed,
             FAILED => Class::Failed,
             _ => return None,
         })
@@ -121,7 +133,10 @@ impl InvocationStatus {
             return None;
         }
         let tag = b.get_u8();
-        if matches!(tag, COMPLETED | COMPLETED_SEGMENTED | FAILED | PAUSED) {
+        if matches!(
+            tag,
+            COMPLETED | COMPLETED_SEGMENTED | COMPLETED_BULK | FAILED | PAUSED
+        ) {
             if b.len() < 8 {
                 return None;
             }
@@ -134,6 +149,13 @@ impl InvocationStatus {
             COMPLETED_SEGMENTED => Self::Completed(crate::InvocationOutput::Segmented(
                 crate::SegmentedOutput::decode(b)?,
             )),
+            COMPLETED_BULK => {
+                if b.len() != 4 {
+                    return None;
+                }
+                let len = b.get_u32();
+                Self::Completed(crate::InvocationOutput::Bulk { len })
+            }
             FAILED | PAUSED => {
                 if b.len() < 4 {
                     return None;
@@ -183,7 +205,7 @@ impl InvocationStatus {
         match tag {
             RUNNING => Some("running"),
             SUSPENDED => Some("suspended"),
-            COMPLETED | COMPLETED_SEGMENTED => Some("completed"),
+            COMPLETED | COMPLETED_SEGMENTED | COMPLETED_BULK => Some("completed"),
             FAILED => Some("failed"),
             PAUSED => Some("paused"),
             _ => None,
@@ -209,7 +231,10 @@ impl InvocationStatus {
     /// them (`Engine::restore_chunk`): ending removes the queue entry in the
     /// same commit. Unknown tag ⇒ `false` (read the entry to be sure).
     pub fn tag_is_finished(tag: u8) -> bool {
-        matches!(tag, COMPLETED | COMPLETED_SEGMENTED | FAILED)
+        matches!(
+            tag,
+            COMPLETED | COMPLETED_SEGMENTED | COMPLETED_BULK | FAILED
+        )
     }
 }
 
@@ -241,6 +266,8 @@ mod tests {
                     },
                 },
             )),
+            // Bulk output stub: 13 bytes, same class.
+            InvocationStatus::Completed(crate::InvocationOutput::Bulk { len: 32_768 }),
             InvocationStatus::Failed {
                 code: 570,
                 message: "journal differs from code".into(),
@@ -277,6 +304,26 @@ mod tests {
             InvocationStatus::decode(Bytes::from_static(&[3, 0, 0, 0, 0, 0, 0, 0, 1, 0])),
             None
         );
+        // COMPLETED_BULK must have exactly 8B timestamp + 4B length.
+        assert_eq!(
+            InvocationStatus::decode(Bytes::from_static(&[6, 0, 0, 0, 0, 0, 0, 0, 1, 0])),
+            None
+        );
+        assert_eq!(
+            InvocationStatus::decode(Bytes::from_static(&[
+                6, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 99
+            ])),
+            None
+        );
+        assert!(InvocationStatus::is_settled_tag(COMPLETED_BULK));
+        assert_eq!(InvocationStatus::tag_name(COMPLETED_BULK), Some("completed"));
+        assert_eq!(
+            InvocationStatus::tag_class(COMPLETED_BULK),
+            Some(Class::Completed)
+        );
+        assert!(InvocationStatus::tag_is_finished(COMPLETED_BULK));
+        assert!(!InvocationStatus::tag_is_live(COMPLETED_BULK));
+        assert!(!InvocationStatus::tag_is_runnable(COMPLETED_BULK));
     }
 }
 

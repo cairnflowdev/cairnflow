@@ -623,6 +623,11 @@ pub struct ClusterStatus {
     pub queues_coalesce: bool,
     /// That gate's step — [`migrate::QUEUES_COALESCE`].
     pub queues_coalesce_knows: u32,
+    /// The bulk invocation outputs gate (`outputs_bulk=on` and a sufficient `min_binary` —
+    /// [`migrate::ClusterVersion::outputs_bulk_on`], RFC 0006).
+    pub outputs_bulk: bool,
+    /// That gate's step — [`migrate::OUTPUTS_BULK`].
+    pub outputs_bulk_knows: u32,
     pub sessions: Vec<SessionView>,
 }
 
@@ -1095,6 +1100,20 @@ impl Ctl {
                                 Some(r.0),
                                 format!("cannot read the Db for the queue check: {e}"),
                             ));
+                        }
+                        // (o) — bulk invocation output parity (`COMPLETED_BULK` ↔ `Table::InvocationOutput`).
+                        let mut bo = bulk_output_findings(&reader, r.0, &deleting).await;
+                        if bo.as_ref().is_ok_and(|f| !f.is_empty()) {
+                            settle(&reader).await;
+                            bo = bulk_output_findings(&reader, r.0, &deleting).await;
+                        }
+                        match bo {
+                            Ok(findings) => rep.findings.extend(findings),
+                            Err(e) => rep.findings.push(Finding::new(
+                                "bulk_output",
+                                Some(r.0),
+                                format!("cannot read the Db for the bulk output check: {e}"),
+                            )),
                         }
                         let _ = reader.close().await;
                     }
@@ -2053,6 +2072,8 @@ impl Ctl {
             queues_dlq_knows: migrate::QUEUES_DLQ,
             queues_coalesce: cv.queues_coalesce_on(),
             queues_coalesce_knows: migrate::QUEUES_COALESCE,
+            outputs_bulk: cv.outputs_bulk_on(),
+            outputs_bulk_knows: migrate::OUTPUTS_BULK,
             sessions: self.sessions(now).await?,
         })
     }
@@ -2834,6 +2855,23 @@ impl Ctl {
         .await
     }
 
+    /// `cluster enable-outputs-bulk`: turns on the `outputs/bulk` gate (step 16, RFC 0006).
+    /// Refused while there is a live session whose binary does not know step 16; CAS
+    /// `min_binary=16`, wait, check again, CAS `outputs_bulk=on`.
+    pub async fn enable_outputs_bulk(&self, opts: &RepairOptions) -> CtlResult<RepairReport> {
+        self.enable_gate(
+            opts,
+            &OneWayGate {
+                k: migrate::OUTPUTS_BULK,
+                what: "bulk invocation outputs gate",
+                failpoint: "ctl::enable_outputs_bulk::raised",
+                on: migrate::ClusterVersion::outputs_bulk_on,
+                set: |cv| cv.outputs_bulk = true,
+            },
+        )
+        .await
+    }
+
     /// `cluster enable-tenant-purge`: turns on the `tenants/purge` gate — refused while
     /// there is a session of a binary not knowing step 11 (that binary reads `deleting` as
     /// `suspended`: it does not block reads and does not delete rows), CAS
@@ -3244,7 +3282,9 @@ impl Ctl {
         // One-way gates: v6 outbox rows, callers carrying the `cairnflow-call-placement`
         // marker, `Streams` rows or schedules may already be in the Db, the key registry
         // may already be `/2` — a binary not knowing that step must not start again.
-        let floor = if cv.queues_coalesce {
+        let floor = if cv.outputs_bulk {
+            migrate::OUTPUTS_BULK
+        } else if cv.queues_coalesce {
             migrate::QUEUES_COALESCE
         } else if cv.queues_dlq {
             migrate::QUEUES_DLQ
@@ -3867,6 +3907,132 @@ async fn settle(reader: &cairn_store::PartitionReader) {
             (still, last) = (0, now);
         }
     }
+}
+
+/// **(o) bulk invocation outputs** (RFC 0006): every `COMPLETED_BULK` status stub in
+/// `Table::InvocationStatus` (`0x00`) has a matching `Table::InvocationOutput` (`0x29`,
+/// `0x02`) row with the exact byte length, and no orphan `Table::InvocationOutput` row
+/// exists without a `COMPLETED_BULK` stub. Rows belonging to a tenant in `deleting` are
+/// reported with `heals`.
+async fn bulk_output_findings(
+    reader: &cairn_store::PartitionReader,
+    range: u32,
+    deleting: &BTreeSet<String>,
+) -> cairn_store::Result<Vec<Finding>> {
+    use cairn_store::query_index as qi;
+    let mut bulk_stubs: std::collections::BTreeMap<cairn_store::keys::InvocationId, u32> =
+        std::collections::BTreeMap::new();
+    let mut bulk_rows: std::collections::BTreeMap<cairn_store::keys::InvocationId, usize> =
+        std::collections::BTreeMap::new();
+    let mut tenants: std::collections::BTreeMap<cairn_store::keys::InvocationId, String> =
+        std::collections::BTreeMap::new();
+    let mut overflow = false;
+    reader
+        .scan_fold(&[], |k, v| {
+            match table_of(k) {
+                Some(Table::InvocationMeta) => {
+                    if let (Some(id), Some(m)) =
+                        (qi::parse_meta_key(k), qi::InvocationMeta::decode(v))
+                    {
+                        tenants.insert(id, m.tenant);
+                    }
+                }
+                Some(Table::InvocationStatus) => {
+                    if let Some(id) = cairn_store::keys::parse_invocation_status(k) {
+                        if let Some(cairn_engine::InvocationStatus::Completed(
+                            cairn_engine::InvocationOutput::Bulk { len },
+                        )) = cairn_engine::InvocationStatus::decode(bytes::Bytes::copy_from_slice(v))
+                        {
+                            bulk_stubs.insert(id, len);
+                        }
+                    }
+                }
+                Some(Table::InvocationOutput) => {
+                    if let Some(id) = cairn_store::keys::parse_invocation_output(k) {
+                        bulk_rows.insert(id, v.len());
+                    }
+                }
+                _ => {}
+            }
+            if bulk_stubs.len() >= QUERY_VERIFY_MAX_ROWS
+                || bulk_rows.len() >= QUERY_VERIFY_MAX_ROWS
+            {
+                overflow = true;
+                return false;
+            }
+            true
+        })
+        .await?;
+    if overflow {
+        return Ok(vec![Finding::new(
+            "bulk_output",
+            Some(range),
+            "range too large for the in-memory bulk output check — skipped",
+        )
+        .heals("not checked")]);
+    }
+    let purging = |id: &cairn_store::keys::InvocationId| {
+        tenants
+            .get(id)
+            .is_some_and(|t| deleting.contains(t.as_str()))
+    };
+    let mut out = Vec::new();
+    let mut missing = 0usize;
+    let mut missing_purging = 0usize;
+    let mut size_mismatch = 0usize;
+    for (id, want_len) in &bulk_stubs {
+        match bulk_rows.get(id) {
+            None if purging(id) => missing_purging += 1,
+            None => missing += 1,
+            Some(&got) if got != (*want_len as usize) => size_mismatch += 1,
+            Some(_) => {}
+        }
+    }
+    let mut orphan = 0usize;
+    let mut orphan_purging = 0usize;
+    for id in bulk_rows.keys() {
+        if !bulk_stubs.contains_key(id) {
+            if purging(id) {
+                orphan_purging += 1;
+            } else {
+                orphan += 1;
+            }
+        }
+    }
+    if missing > 0 {
+        out.push(Finding::new(
+            "bulk_output",
+            Some(range),
+            format!("{missing} COMPLETED_BULK status rows are missing their Table::InvocationOutput row"),
+        ));
+    }
+    if size_mismatch > 0 {
+        out.push(Finding::new(
+            "bulk_output",
+            Some(range),
+            format!("{size_mismatch} Table::InvocationOutput rows disagree with their status stub length"),
+        ));
+    }
+    if orphan > 0 {
+        out.push(Finding::new(
+            "bulk_output",
+            Some(range),
+            format!("{orphan} orphan Table::InvocationOutput rows have no COMPLETED_BULK status stub"),
+        ));
+    }
+    if missing_purging > 0 || orphan_purging > 0 {
+        out.push(
+            Finding::new(
+                "bulk_output",
+                Some(range),
+                format!(
+                    "{missing_purging} missing / {orphan_purging} orphan bulk output rows belong to tenants in deleting"
+                ),
+            )
+            .heals("tenant purge round deletes the rest"),
+        );
+    }
+    Ok(out)
 }
 
 /// **(i) the query index**: every metadata row matches exactly the set of index rows
