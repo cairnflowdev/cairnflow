@@ -156,7 +156,8 @@ impl FollowerReads {
         id: &[u8; 24],
         status: InvocationStatus,
     ) -> Option<InvocationStatus> {
-        let InvocationStatus::Completed(cairn_engine::InvocationOutput::Bulk { len }) = status else {
+        let InvocationStatus::Completed(cairn_engine::InvocationOutput::Bulk { len }) = status
+        else {
             return Some(status);
         };
         let cache_blocks = (len as usize) <= cairn_engine::BULK_OUTPUT_CACHE_MAX;

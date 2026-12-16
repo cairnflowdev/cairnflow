@@ -32,10 +32,33 @@ impl RangeOps {
     /// transient: roll back and call again, and the engine's hand-over cleans that
     /// segment. Hence `Busy` (`503`), not `Failed`.
     /// The native WAL has no segments; F3 in the fork is still the net for it.
-    pub(super) async fn ensure_wal_drained(&self, sources: &[PartitionId]) -> OpResult<()> {
+    /// Reads source owner records (in parallel for merges), verifies every quiesced source
+    /// has drained its shared WAL (`wal_segments.is_empty()`, SM-4), and returns:
+    /// - `min_data`: the lowest `data` version across the sources (reused by `claim_children`
+    ///   without a second `read_owner` round-trip);
+    /// - `known_wal_name`: `Some(Some(SHARED_WAL_NAME))` when every source carries
+    ///   `WalKind::Shared`, so `clone_range_with_wal`/`union_ranges_with_wal` skip redundant
+    ///   `manifest_wal_name` GETs.
+    pub(super) async fn ensure_wal_drained(
+        &self,
+        sources: &[PartitionId],
+    ) -> OpResult<(Option<u32>, Option<Option<&'static str>>)> {
         let (store, prefix) = (self.stores.main().store(), self.stores.main().prefix());
-        for p in sources {
-            let rec = cairn_store::read_owner(store, prefix, *p).await?;
+        let recs = futures::future::try_join_all(sources.iter().map(|p| async move {
+            Ok::<_, StoreError>((*p, cairn_store::read_owner(store, prefix, *p).await?))
+        }))
+        .await?;
+        let mut min_data: Option<u32> = None;
+        let mut all_shared = !recs.is_empty();
+        for (p, rec) in recs {
+            let d = rec.as_ref().and_then(|r| r.data).unwrap_or(0);
+            min_data = Some(min_data.map_or(d, |m| m.min(d)));
+            if !matches!(
+                rec.as_ref().map(|r| &r.wal_kind),
+                Some(cairn_store::WalKind::Shared)
+            ) {
+                all_shared = false;
+            }
             if let Some(r) = rec.filter(|r| !r.wal_segments.is_empty()) {
                 tracing::warn!(
                     range = p.0,
@@ -50,7 +73,8 @@ impl RangeOps {
                 )));
             }
         }
-        Ok(())
+        let wal_name = all_shared.then_some(Some(cairn_store::SHARED_WAL_NAME));
+        Ok((min_data.filter(|d| *d > 0), wal_name))
     }
 
     /// Engine of range `e` on this node, **if it is leading**.
@@ -93,64 +117,44 @@ impl RangeOps {
     }
 
     /// Take the child ranges in the node's session (step 6 of the protocol) — `Create`: the
-    /// children are brand new, an owner record cannot already exist.
-    ///
-    /// The children's owner record already carries `data` = the lowest of the parents':
-    /// a child Db is a copy (or union) of the parent Db, so it is already at the data
-    /// version of the slowest parent — no range-level step runs again.
+    /// children are brand new, an owner record cannot already exist. Claims all children
+    /// concurrently and reuses `data` (the lowest parent `data` version read in
+    /// [`Self::ensure_wal_drained`]).
     pub(super) async fn claim_children(
         &self,
-        parents: &[PartitionId],
         children: &[PartitionId],
+        data: Option<u32>,
     ) -> OpResult<Vec<LeaseKeeper>> {
         let session = &self.session;
-        let mut data: Option<u32> = None;
-        for p in parents {
-            // A parent without a record or without `data` ≡ 0.
-            let d = cairn_store::read_owner(
-                self.stores.main().store(),
-                self.stores.main().prefix(),
-                *p,
-            )
-            .await?
-            .and_then(|r| r.data)
-            .unwrap_or(0);
-            data = Some(data.map_or(d, |m| m.min(d)));
-        }
-        let data = data.filter(|d| *d > 0);
-        let mut keepers = Vec::new();
-        for c in children {
-            match session.claim_child(*c, data).await {
-                Ok(Claim::Won(_, k)) => keepers.push(k),
-                // `Held(None)`: the node's session was just lost or is suspended
-                // in the middle of writing the owner record (the record points to an
-                // incarnation that was abandoned or is no longer valid — the roll-back
-                // cleans it up together with the child Db), or the record just changed
-                // underfoot (`Create` really lost — our own ambiguous outcome has already
-                // been resolved as a win by `put_resolving`; a brand new child has no other
-                // writer: `factory` only opens ranges in the table). Both are transient:
-                // `503`, the caller retries (SM-7).
-                Ok(Claim::Held(None)) => {
-                    forget(keepers);
-                    return Err(RangeOpError::Busy(format!(
-                        "cannot take child range {}: the node's session was just lost or is suspended, \
-                         or the owner record just changed — rolled back, retry",
-                        c.0
-                    )));
-                }
-                // Another live session holds a brand new child: abnormal — `500`.
-                Ok(Claim::Held(Some(by))) => {
-                    forget(keepers);
-                    return Err(RangeOpError::Failed(format!(
-                        "cannot take child range {}: it is at {:?}",
-                        c.0, by.session
-                    )));
-                }
+        let results = futures::future::join_all(children.iter().map(|&c| async move {
+            match session.claim_child(c, data).await {
+                Ok(Claim::Won(_, k)) => Ok(k),
+                Ok(Claim::Held(None)) => Err(RangeOpError::Busy(format!(
+                    "cannot take child range {}: the node's session was just lost or is suspended, \
+                     or the owner record just changed — rolled back, retry",
+                    c.0
+                ))),
+                Ok(Claim::Held(Some(by))) => Err(RangeOpError::Failed(format!(
+                    "cannot take child range {}: it is at {:?}",
+                    c.0, by.session
+                ))),
+                Err(e) => Err(e.into()),
+            }
+        }))
+        .await;
+        let mut keepers = Vec::with_capacity(children.len());
+        let mut first_err: Option<RangeOpError> = None;
+        for res in results {
+            match res {
+                Ok(k) => keepers.push(k),
                 Err(e) => {
-                    forget(keepers);
-                    return Err(e.into());
+                    first_err.get_or_insert(e);
                 }
             }
+        }
+        if let Some(err) = first_err {
+            forget(keepers);
+            return Err(err);
         }
         Ok(keepers)
     }

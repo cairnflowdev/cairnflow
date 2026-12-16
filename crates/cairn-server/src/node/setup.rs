@@ -1003,12 +1003,12 @@ pub(super) fn spawn_metering(
         tasks.push(tokio::spawn(cairn_store::io_source::tagged(
             "metering",
             async move {
-                // The token price table: loaded at start, then on every flush tick.
+                // The token price table: loaded once at start; subsequent changes are picked
+                // up by `RefreshLoop` via `control/registry-gen` (zero idle GETs per tick).
                 crate::pricing::refresh(&store, &prefix).await;
                 loop {
                     cairn_store::pace::beat(every).await;
                     metering.flush().await;
-                    crate::pricing::refresh(&store, &prefix).await;
                 }
             },
         )));

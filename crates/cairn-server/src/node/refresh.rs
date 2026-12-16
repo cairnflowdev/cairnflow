@@ -54,6 +54,11 @@ pub(super) struct RefreshLoop {
     pub(super) etags: cairn_store::entropy::HashMap<cairn_store::TenantId, Option<String>>,
     /// A "registry changed" notification (from this node or a peer) kicks the loop at once.
     pub(super) sync: crate::registry_sync::RegistrySync,
+    /// Main object store + prefix for refreshing the `pricing` table when `registry-gen` advances.
+    pub(super) pricing_store: (
+        Arc<dyn slatedb::object_store::ObjectStore>,
+        slatedb::object_store::path::Path,
+    ),
     pub(super) extensions: Vec<Arc<dyn crate::ext::NodeExtension>>,
     pub(super) ext_ctx: Option<crate::ext::ExtensionContext>,
 }
@@ -74,6 +79,7 @@ impl RefreshLoop {
             table,
             etags,
             sync,
+            pricing_store,
             extensions,
             ext_ctx,
         } = self;
@@ -159,6 +165,9 @@ impl RefreshLoop {
                         failed = true;
                         tracing::debug!(error = %e, "cannot re-read captures/");
                     }
+                    // Token price table: refreshed alongside the other cluster registries
+                    // whenever `control/registry-gen` advances (zero idle GETs).
+                    crate::pricing::refresh(&pricing_store.0, &pricing_store.1).await;
                     let round = refresh_registry(&deployments, &registry, &mut etags).await;
                     if round.changed {
                         handles.deployments_changed().await;
@@ -302,8 +311,32 @@ pub(super) fn spawn_intent_reconciler(
             async move {
                 cairn_store::failpoint::in_node(&node, async move {
                     let mut reconciler = crate::split::IntentReconciler::default();
+                    let mut table_rx = cluster.subscribe();
+                    let active_every = every.max(Duration::from_millis(100));
+                    // When idle (no intents in RAM, no pending unheld intents) and using a
+                    // production interval (>= 1 s), wake immediately on table updates and
+                    // keep a 5-minute safety net instead of reloading `cluster.conf` every 15 s.
+                    let idle_every = if active_every >= Duration::from_secs(1) {
+                        active_every.max(Duration::from_secs(300))
+                    } else {
+                        active_every
+                    };
                     loop {
-                        cairn_store::pace::beat(every.max(Duration::from_millis(100))).await;
+                        let has_intent = reconciler.has_pending()
+                            || cluster.table().ranges().iter().any(|r| r.intent.is_some());
+                        if has_intent {
+                            cairn_store::pace::beat(active_every).await;
+                        } else {
+                            tokio::select! {
+                                biased;
+                                r = table_rx.changed() => {
+                                    if r.is_err() {
+                                        return;
+                                    }
+                                }
+                                _ = cairn_store::pace::beat(idle_every) => {}
+                            }
+                        }
                         if !crate::gc::is_runner(&cluster, &handles).await {
                             continue;
                         }

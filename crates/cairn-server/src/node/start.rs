@@ -844,6 +844,10 @@ pub async fn start(cfg: NodeConfig) -> Result<RunningNode, Error> {
             table: cluster.clone(),
             etags: deploy_etags,
             sync: registry_sync,
+            pricing_store: (
+                Arc::clone(stores.main().store()),
+                stores.main().prefix().clone(),
+            ),
             extensions: extensions.clone(),
             ext_ctx,
         }

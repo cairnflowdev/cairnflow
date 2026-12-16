@@ -50,7 +50,9 @@ pub enum InvocationOutput {
     /// with a 13-byte `COMPLETED_BULK` (`6`) stub in `Table::InvocationStatus` (RFC 0006).
     /// Resolved to [`Self::Inline`] at the storage boundary (`Engine::status`,
     /// `Engine::status_meta`, `FollowerCache::status*`, `Engine::archive_snapshot`).
-    Bulk { len: u32 },
+    Bulk {
+        len: u32,
+    },
 }
 
 impl From<Bytes> for InvocationOutput {

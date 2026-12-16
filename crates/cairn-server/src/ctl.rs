@@ -994,20 +994,23 @@ impl Ctl {
             .filter(|(_, l)| l.state.as_deref() == Some("deleting"))
             .map(|(t, _)| t.as_str().to_string())
             .collect();
-        // (b), (c).
+        // (b), (c). Read each live range's manifest ONCE via `external_db_refs` (which
+        // returns `None` when the Db has no manifest) instead of reading it separately for
+        // existence and for `external_dbs`.
         for entry in t.ranges() {
             let r = entry.id;
             rep.ranges_checked += 1;
-            let Some(exists) = read_item(
+            let Some(refs) = read_item(
                 &opts,
                 &mut rep,
                 |e| Skipped::new("db", Some(r.0), format!("ranges/{} (manifest)", r.0), e),
-                || self.stores.range_db_exists(r),
+                || self.stores.external_db_refs(r),
             )
             .await?
             else {
                 continue;
             };
+            let exists = refs.is_some();
             // No manifest and not known whether the range has an owner: cannot be
             // classified (data loss or never opened) — skipped, already counted above.
             if !exists && unknown_owner.contains(&r.0) {
@@ -1129,23 +1132,6 @@ impl Ctl {
                     )),
                 }
             }
-            let Some(refs) = read_item(
-                &opts,
-                &mut rep,
-                |e| {
-                    Skipped::new(
-                        "external_db",
-                        Some(r.0),
-                        format!("ranges/{} (external_dbs)", r.0),
-                        e,
-                    )
-                },
-                || self.stores.external_db_refs(r),
-            )
-            .await?
-            else {
-                continue;
-            };
             for e in refs.unwrap_or_default() {
                 rep.external_refs_checked += 1;
                 let what = match &e.status {
@@ -3097,16 +3083,27 @@ impl Ctl {
         if !opts.apply {
             return Ok(rep);
         }
-        if !crate::pricing::write(main.store(), main.prefix(), &next, tag)
+        let gen = crate::registry_gen::RegistryGen::new(
+            std::sync::Arc::clone(main.store()),
+            main.prefix(),
+            None,
+        );
+        let open = gen
+            .begin()
             .await
-            .map_err(CtlError::Refused)?
-        {
+            .map_err(|e| CtlError::Refused(format!("cannot open control/registry-gen: {e}")))?;
+        let wrote = crate::pricing::write(main.store(), main.prefix(), &next, tag)
+            .await
+            .map_err(CtlError::Refused);
+        let _ = gen.seal(open).await;
+        if !wrote? {
             return Err(CtlError::Refused(
                 "pricing just changed — run again to see the new state".into(),
             ));
         }
         rep.cleanup.push(
-            "nodes load the price table at the next metering flush tick (default 60 s)".into(),
+            "nodes load the price table at the next registry refresh tick (control/registry-gen)"
+                .into(),
         );
         rep.applied = true;
         rep.audit = Some(self.audit(opts, &rep).await?);
@@ -3967,7 +3964,8 @@ async fn bulk_output_findings(
                     if let Some(id) = cairn_store::keys::parse_invocation_status(k) {
                         if let Some(cairn_engine::InvocationStatus::Completed(
                             cairn_engine::InvocationOutput::Bulk { len },
-                        )) = cairn_engine::InvocationStatus::decode(bytes::Bytes::copy_from_slice(v))
+                        )) =
+                            cairn_engine::InvocationStatus::decode(bytes::Bytes::copy_from_slice(v))
                         {
                             bulk_stubs.insert(id, len);
                         }
@@ -3980,8 +3978,7 @@ async fn bulk_output_findings(
                 }
                 _ => {}
             }
-            if bulk_stubs.len() >= QUERY_VERIFY_MAX_ROWS
-                || bulk_rows.len() >= QUERY_VERIFY_MAX_ROWS
+            if bulk_stubs.len() >= QUERY_VERIFY_MAX_ROWS || bulk_rows.len() >= QUERY_VERIFY_MAX_ROWS
             {
                 overflow = true;
                 return false;
@@ -4043,7 +4040,9 @@ async fn bulk_output_findings(
         out.push(Finding::new(
             "bulk_output",
             Some(range),
-            format!("{orphan} orphan Table::InvocationOutput rows have no COMPLETED_BULK status stub"),
+            format!(
+                "{orphan} orphan Table::InvocationOutput rows have no COMPLETED_BULK status stub"
+            ),
         ));
     }
     if missing_purging > 0 || orphan_purging > 0 {

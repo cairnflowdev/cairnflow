@@ -54,8 +54,8 @@
 //! | [`Action::Quiesce`] | — | `split/ops.rs:split_after_intent`: `ActiveGuard::mark_quiesced` + `quiesce_held` |
 //! | [`Action::Close`] | `Enter(Close)` | `ensure_intent_ours` + `ObjectStores::close_range_db_at` |
 //! | [`Action::Clone`] | `Enter(CloneFirst)` | `ensure_intent_ours` + `cairn-store/src/config/range_db.rs:clone_range`/`union_ranges` |
-//! | [`Action::Claim`] | `Enter(Claim)` | `ensure_intent_ours` + `split/steps.rs:claim_children` |
-//! | [`Action::Prepare`], [`Action::CommitCas`] | `Enter(Commit)`, `CommitCas` | `ClusterConfig::update(marked_version, …)` |
+//! | [`Action::Claim`] | `Enter(Claim)` | `ensure_intent_ours` + `split/steps.rs:claim_children` (parallel child claim) |
+//! | [`Action::Prepare`], [`Action::CommitCas`] | `Enter(Commit)`, `CommitCas` | `ClusterConfig::update(marked_version, …)` + `ledger_committed` (overlapped with `wait_led_here`, completing before `Retire`) |
 //! | [`Action::Retire`] | — | `EngineHandle::retire` (tombstone) |
 //! | [`Action::Fail`], [`Action::Vanish`], [`Action::Crash`] | `Failed`, `Vanished` | a failed step, a panicking task, a dead node |
 //! | [`Action::RbClear`] | `Clear`, `Cleared`, `RollBackFailed` | `split/rollback.rs:roll_back_matching` (marks, then CAS) |

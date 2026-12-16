@@ -2643,10 +2643,8 @@ async fn outputs_bulk_end_to_end_with_follower_and_verify() -> Result<()> {
 
     // Follower read through FollowerReads must also resolve the bulk row.
     let raw_id = cairn_store::keys::id_from_hex(&id).unwrap();
-    let follower = cairn_server::follower::FollowerReads::new(
-        stores.clone(),
-        Duration::from_millis(20),
-    );
+    let follower =
+        cairn_server::follower::FollowerReads::new(stores.clone(), Duration::from_millis(20));
     let mut got_follower = None;
     for _ in 0..50 {
         if let Some(st) = follower.status(cairn_store::PartitionId(0), &raw_id).await {

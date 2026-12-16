@@ -431,8 +431,8 @@ impl<S: RangeStore> Engine<S> {
         limit: usize,
     ) -> Result<(Vec<VQueueRow>, Option<RestoreCursor>)> {
         let limit = limit.max(1);
-        let use_vqueue = self.running_index_active()
-            && !matches!(after, Some(RestoreCursor::ById(_)));
+        let use_vqueue =
+            self.running_index_active() && !matches!(after, Some(RestoreCursor::ById(_)));
         if use_vqueue {
             let after_key = match after {
                 Some(RestoreCursor::VQueue(k)) => Some(k.as_slice()),

@@ -91,7 +91,12 @@ async fn old_range_backfills_running_index_without_full_rebuild() {
         for n in 220..225u64 {
             batch.delete(keys::ix_running(&id(n)).into());
         }
-        db.write(batch).await.unwrap().await_durable().await.unwrap();
+        db.write(batch)
+            .await
+            .unwrap()
+            .await_durable()
+            .await
+            .unwrap();
         db.close().await.unwrap();
     }
 
@@ -132,7 +137,12 @@ async fn gate_off_falls_back_to_invocations_index_when_old_binary_omitted_runnin
         let db = bucket.open();
         let mut batch = cairn_store::Batch::default();
         batch.delete(keys::ix_running(&id(1)).into());
-        db.write(batch).await.unwrap().await_durable().await.unwrap();
+        db.write(batch)
+            .await
+            .unwrap()
+            .await_durable()
+            .await
+            .unwrap();
         db.close().await.unwrap();
     }
 
@@ -152,8 +162,9 @@ async fn gate_off_falls_back_to_invocations_index_when_old_binary_omitted_runnin
 async fn gate_on_recovers_and_restores_in_o_live_despite_completed_history() {
     let bucket = RangeBucket::new();
     let mut eng = open_engine(&bucket, true).await;
-    let done = InvocationStatus::Completed(InvocationOutput::Inline(Bytes::from_static(b"\"done\"")))
-        .encode(T0);
+    let done =
+        InvocationStatus::Completed(InvocationOutput::Inline(Bytes::from_static(b"\"done\"")))
+            .encode(T0);
     // Seed 3,000 completed invocations.
     for chunk in (0..3000u64).step_by(500) {
         let mut muts = Mutations::new();

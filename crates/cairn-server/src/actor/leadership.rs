@@ -629,7 +629,6 @@ pub(super) async fn step_down(
                 )
             }
         };
-        let mut keeper = keeper;
         if sealed.is_err() {
             // A dirty handover: count and mark it. The keeper's handover rotates the log
             // stream before writing the owner record (`LeaseKeeper::rotate_live_logs`): the
@@ -638,22 +637,26 @@ pub(super) async fn step_down(
                 k.note_dirty_yield();
             }
         }
-        if sealed.is_ok() {
-            // Every frame of the range is in L0: with the shared WAL, the handover / tombstone
-            // write below clears `wal_segment` — the receiver replays nothing. If the seal
-            // missed, the handover is **dirty**: the receiver seals our log.
-            if let Some(k) = keeper.as_mut() {
+        let keeper = match (release, sealed.is_ok(), keeper) {
+            // Clean step-down (resign / rebalance / shutdown): coalesce `writer_sealed`
+            // and `release` into ONE owner-record CAS (`wal_segments = []`, `released = true`).
+            (true, true, Some(k)) => {
+                k.seal_and_release().await;
+                None
+            }
+            // Quiesce (split / merge, lease stays held): clear `wal_segments` in place.
+            (false, true, Some(mut k)) => {
                 if let Err(e) = k.writer_sealed().await {
                     tracing::warn!(error = %e, "cannot CAS the clean owner record after seal");
                 }
+                Some(k)
             }
-        }
-        let keeper = match (release, keeper) {
-            (true, Some(k)) => {
+            // Dirty step-down (seal failed/timed out): `release` rotates live logs and yields.
+            (true, false, Some(k)) => {
                 k.release().await;
                 None
             }
-            (_, k) => k,
+            (_, _, k) => k,
         };
         (sealed, keeper, epoch)
     };

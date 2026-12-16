@@ -111,7 +111,10 @@ quiesce, clone, claim the children, commit, retire.
   (`--features testkit`).
 - **SM-5. A child carries only the entity zone of its pk span.** The projection takes two byte
   ranges per source (`keyspace::owned_ranges`). The derived zone lies outside every range and is
-  rebuilt when the child opens. `union_ranges` (merge) joins sources that do not overlap.
+  rebuilt when the child opens (`PartitionWriter::rebuild_derived` checks with one bounded scan
+  whether the derived zone is already empty to skip 14 prefix clears on fresh clones, then streams
+  `Region::Hot` in 1,024-row cursor chunks with O(1 MiB) RAM). `union_ranges` (merge) joins sources
+  that do not overlap.
   Test: `crates/cairn-store/tests/range_clone.rs::clone_union_and_discard_follow_the_pk_span`.
 - **SM-6. `WrongRange` (D23) is returned before the engine does anything.** The check runs twice:
   at HTTP (`ingress/internal.rs::{inbound, inbound_batch}` through `owning_engine`,
@@ -595,13 +598,16 @@ quiesce, clone, claim the children, commit, retire.
      one `error!` line.
   4. **The intent reconciliation round** (`IntentReconciler`, on the D-d runner — `is_runner`,
      tick `--reconcile-intents-every-s`, default 15 s; it used to share the
-     `--retire-orphans-every-s` tick): each round reloads the table; for each intent it asks the node
-     leading each source (`GET /internal/ranges/{id}/coordinator`) — a coordinator always leads its
-     sources, and a node that took a source from it has already rolled back in `factory`. Nobody
-     holding it for **two rounds in a row** with the **same** intent ⇒ the core decides: an op that
-     finished preparing ⇒ roll forward (SM-3), otherwise `roll_back_if`. Cannot ask ⇒ treated as
-     held. When the commit wins the sources have left the table and there is no intent left to see
-     (the part after the commit is SM-8/SM-11).
+     `--retire-orphans-every-s` tick): the loop subscribes to `ClusterConfig::subscribe()`, waking
+     immediately on any table version change and polling at `every` only while intents are pending
+     (falling back to a 5-minute safety net when idle and `every >= 1 s`). Each round reloads the
+     table; for each intent it asks the node leading each source
+     (`GET /internal/ranges/{id}/coordinator`) — a coordinator always leads its sources, and a node
+     that took a source from it has already rolled back in `factory`. Nobody holding it for **two
+     rounds in a row** with the **same** intent ⇒ the core decides: an op that finished preparing ⇒
+     roll forward (SM-3), otherwise `roll_back_if`. Cannot ask ⇒ treated as held. When the commit
+     wins the sources have left the table and there is no intent left to see (the part after the
+     commit is SM-8/SM-11).
   Safety does not rest on round 4's answer: a roll-back is a CAS, the counterweight of the commit
   CAS (SM-3); wrongly rolling back an operation that is still alive (an old routing table) only
   makes it fail, and it does not recreate children (RD5). Tripwire `split::reconcile::roll_back`
@@ -926,7 +932,14 @@ quiesce, clone, claim the children, commit, retire.
    this very core.
 4. `crates/cairn-server/src/split/`: `mod.rs` — the header doc (9 steps), `RangeOps`; `ops.rs` —
    `RangeOps::{start, split, split_after_intent}`; `merge.rs` — `merge, merge_after_intent`;
-   `book.rs` — `OpBook`; `active.rs` — `ActiveIntents`; `steps.rs` — `claim_children`,
+   `ops.rs` (`RangeOps::{start, split, split_after_intent}`) and `merge.rs` (`merge,
+  merge_after_intent`) minimize the quiesce window by reading source owner records in parallel in
+  `ensure_wal_drained` (reusing both `min_data` for `claim_children` and `known_wal_name` for
+  `clone_range_with_wal`/`union_ranges_with_wal`), flushing/quiescing/closing the two merge sources
+  in parallel, claiming split children in parallel in `claim_children`, and overlapping
+  `ledger_committed` with `wait_led_here` before retiring the sources. Clean leadership step-down
+  coalesces `writer_sealed` + `release` into one owner-record CAS (`LeaseKeeper::seal_and_release`).
+  `book.rs` — `OpBook`; `active.rs` — `ActiveIntents`; `steps.rs` — `claim_children`,
    `gather_here`, `ensure_intent_ours`, `roll_back_here`/`settle_in_background`,
    `undo_stray_intent`; `rollback.rs` — `roll_back`/`roll_back_if`, `discard_own_orphans`;
    `reconcile.rs` — `IntentReconciler` (SM-15).
