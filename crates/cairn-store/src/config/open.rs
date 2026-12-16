@@ -147,7 +147,7 @@ impl ObjectStores {
         crate::format::ensure(self.main.store(), self.main.prefix(), true).await?;
         let path = self.range_path(range);
         let compactor = self.compactor_options();
-        let settings = slatedb::Settings {
+        let mut settings = slatedb::Settings {
             flush_interval: Some(self.flush_interval),
             manifest_poll_interval: self.polls.manifest,
             min_filter_keys: MIN_FILTER_KEYS,
@@ -160,6 +160,11 @@ impl ObjectStores {
             garbage_collector_options: shared.is_none().then(|| gc_options(&self.polls, range)),
             ..Default::default()
         };
+        if let Some(max_unflushed) = self.max_unflushed_bytes {
+            let cap = max_unflushed.max(8 << 20);
+            settings.max_unflushed_bytes = cap;
+            settings.l0_sst_size_bytes = settings.l0_sst_size_bytes.min(cap / 2);
+        }
         let mut attempt = 0usize;
         loop {
             let floor = crate::writer_clock::read_stored_floor(self, range).await?;

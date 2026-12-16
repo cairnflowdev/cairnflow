@@ -50,6 +50,7 @@ pub mod invoker;
 pub mod l0;
 pub mod lease;
 pub mod lineage;
+pub mod memory_budget;
 pub mod metering;
 pub mod metrics;
 #[cfg(feature = "testkit")]
