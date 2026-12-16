@@ -351,7 +351,7 @@ impl Throttle {
     }
 
     /// Defer creating this local child call to a later drain pass?
-    /// Sticky within `drain_loop` until [`Self::begin_pass`].
+    /// Sticky within `drain_loop` until [`Self::begin_outbox_pass`].
     pub fn defer_dispatch(&self) -> bool {
         self.defer(&self.sticky_dispatch, Shed::Dispatch)
     }
@@ -359,9 +359,9 @@ impl Throttle {
     /// Defer a background work item outside `drain_loop` (schedules, durable queues)?
     ///
     /// Unlike [`Self::defer_dispatch`], this does **not** latch `sticky_dispatch`:
-    /// `sticky_dispatch` is cleared only at the start of a drainer pass (`begin_pass`),
-    /// so latching it from a loop that never calls `begin_pass` would stall background
-    /// dispatch even after L0 recovers.
+    /// `sticky_dispatch` is cleared only at the start of an outbox drainer pass
+    /// ([`Self::begin_outbox_pass`]), so latching it from a loop that never calls
+    /// `begin_outbox_pass` would stall background dispatch even after L0 recovers.
     pub fn defer_background(&self) -> bool {
         if !self.roll(self.level()) {
             return false;
@@ -961,5 +961,25 @@ mod tests {
         let t = Throttle::new(L0ThrottleConfig::off(), 8, || 8, Arc::default());
         assert!((0..1_000).all(|_| t.admit_ingress()));
         assert_eq!(t.level(), 0.0);
+    }
+
+    #[test]
+    fn begin_inbound_and_outbox_pass_clear_only_their_own_sticky_latch() {
+        let t = throttle_at(Rc::new(Cell::new(l0_cap())));
+        assert!((0..1_000).any(|_| t.defer_inbound()));
+        assert!((0..1_000).any(|_| t.defer_dispatch()));
+        assert!(t.sticky_inbound.get() && t.sticky_dispatch.get());
+
+        // Starting an inbound pass clears only `sticky_inbound`, leaving `sticky_dispatch` intact.
+        t.begin_inbound_pass();
+        assert!(!t.sticky_inbound.get());
+        assert!(t.sticky_dispatch.get());
+
+        // Re-latch inbound, then start an outbox pass: only `sticky_dispatch` clears.
+        assert!((0..1_000).any(|_| t.defer_inbound()));
+        assert!(t.sticky_inbound.get());
+        t.begin_outbox_pass();
+        assert!(t.sticky_inbound.get());
+        assert!(!t.sticky_dispatch.get());
     }
 }

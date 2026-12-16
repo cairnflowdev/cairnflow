@@ -1291,8 +1291,7 @@ async fn split_siblings_share_block_cache_entries() -> Result<()> {
     let stores = ObjectStores::single(StoreLocation::from_store(faulty.clone(), "", "memory://"));
 
     let left_id = cairn_store::make_invocation_id(PartitionKey(0x0010_0000), [0x11; 16]);
-    let right_id =
-        cairn_store::make_invocation_id(PartitionKey(0xFFFF_0000_0000_0000), [0x22; 16]);
+    let right_id = cairn_store::make_invocation_id(PartitionKey(0xFFFF_0000_0000_0000), [0x22; 16]);
 
     // 1. Write one row in each half of range 0, flush to SST, and seal.
     let mut parent = writer(&stores, 0).await?;

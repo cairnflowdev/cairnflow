@@ -68,16 +68,29 @@ Instead, introduce a dedicated derived range marker:
 
 - Because `0x01 || 0xFB` lives in `Region::Derived`, SlateDB multi-range projection/union
   filters it out on split/merge just like `0x01 || 0xFF`.
-- `rebuild_derived` deletes `0x01 || 0xFB` in step 1 alongside `0x01 || 0xFF`, populates
-  `Index::Running`, and writes both `0x01 || 0xFF` and `0x01 || 0xFB` atomically in step 4.
-- On an existing range where `0x01 || 0xFF` already matches `marker` but `0x01 || 0xFB` does
-  **not** match `marker` (a range last rebuilt by an older binary): `ensure_derived` runs a
-  lightweight **one-pass backfill** (`backfill_running_index`):
-  1. Delete any stale `Index::Running` rows.
-  2. Scan `Index::Invocations` (`0x01 || 0x09`, already small derived region — never `Region::Hot`)
-     and write `ix_running(id)` in 1,024-row batches for every row with tag `STATUS_RUNNING`.
-  3. Write `0x01 || 0xFB = marker`.
-  4. Never touch `0x01 || 0xFF` or any of the other 13 derived indexes.
+- Writing and trusting `0x01 || 0xFB` is **strictly gated on gate 17 (`running_index_on`)**
+  via `PartitionWriter::ensure_derived_with_running_index(marker, running_index_on)` and
+  `rebuild_derived_with_running_index(marker, running_index_on)`:
+  - **While gate 17 is OFF (`running_index_on == false`):** `ensure_derived_with_running_index`
+    and `rebuild_derived_with_running_index` do **not** write `0x01 || 0xFB` (and delete any
+    stale `0x01 || 0xFB` found on disk), and leave `running_index_ready == false`. This
+    prevents an older pre-17 binary that later takes leadership during a rolling upgrade from
+    leaving a stale `0x01 || 0xFB` behind that would cause a post-gate-17 open to skip
+    backfilling `Index::Running`.
+  - **Once gate 17 is ON (`running_index_on == true`, `min_binary >= 17`):**
+    - `rebuild_derived_with_running_index` deletes `0x01 || 0xFB` in step 1 alongside
+      `0x01 || 0xFF`, populates `Index::Running`, and writes both `0x01 || 0xFF` and
+      `0x01 || 0xFB` atomically in step 4.
+    - On an existing range where `0x01 || 0xFF` already matches `marker` but `0x01 || 0xFB`
+      does **not** match `marker` (a range last rebuilt before gate 17 was enabled):
+      `ensure_derived_with_running_index` runs a lightweight **one-pass backfill**
+      (`backfill_running_index`):
+      1. Delete any stale `Index::Running` rows.
+      2. Scan `Index::Invocations` (`0x01 || 0x09`, already small derived region — never
+         `Region::Hot`) and write `ix_running(id)` in 1,024-row batches for every row with
+         tag `STATUS_RUNNING`.
+      3. Write `0x01 || 0xFB = marker`.
+      4. Never touch `0x01 || 0xFF` or any of the other 13 derived indexes.
 
 ### 2.3 One-Way Migration Gate Step 17 (`index/running`)
 
@@ -151,6 +164,13 @@ In `crates/cairn-server/src/node/spawner.rs`:
 
 ## 4. Deviations from the accepted version
 
+- **`0x01 || 0xFB` is written only when gate 17 (`running_index_on`) is ON:** Originally §2.2
+  proposed writing `0x01 || 0xFB` unconditionally on every range open. If a pre-17 binary took
+  leadership during a rolling upgrade after a new binary had already written `0x01 || 0xFB`,
+  enabling gate 17 later would see the stale marker and skip `backfill_running_index`, missing
+  invocations created by the pre-17 binary. `ensure_derived_with_running_index` and
+  `rebuild_derived_with_running_index` therefore write `0x01 || 0xFB` strictly when gate 17 is
+  enabled (and delete any stale `0x01 || 0xFB` while gate 17 is off).
 - **`WARM_DELAY` set to `2 s` instead of `0 s`:** Running `warm_sst_metadata` at `t = 0` raced
   with `restore_flow`, `recover`, and the first post-takeover turns, causing concurrent duplicate
   SST block GETs (`cairn-server::open_cost::opening_a_range_reads_each_sst_block_once` caught

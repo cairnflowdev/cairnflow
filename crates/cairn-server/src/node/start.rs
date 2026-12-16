@@ -132,7 +132,8 @@ pub async fn start(cfg: NodeConfig) -> Result<RunningNode, Error> {
         Some(every) => stores.with_flush_interval(every),
         None => stores,
     };
-    if let Some(cap) = replay_ram_budget_bytes.or_else(|| memory_budget.map(|b| b.replay_ram_bytes)) {
+    if let Some(cap) = replay_ram_budget_bytes.or_else(|| memory_budget.map(|b| b.replay_ram_bytes))
+    {
         crate::replay_budget::NODE.set_cap(cap);
     }
     let stores = if let Some(b) = memory_budget {

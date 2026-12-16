@@ -200,12 +200,15 @@ all others: **no network call while holding the engine** (D16).
 - **FL-8. On a leader change counters return to 0, and VO locks are rebuilt** from the store
   (`restore_flow`) **before the first permit grant** (previously "before the first command": one
   engine hold walked the queue tombstones of the whole history — 1.1–1.8 s at 10⁶ finished
-  invocations). The rebuild goes **in chunks** like `recover`: each chunk is one engine hold — at
-  most `restore_chunk` (1 024) rows of the `Invocations` index after the cursor, the queue entries
-  of the unfinished invocations among them (`Engine::restore_chunk`; the queue index keyed
-  `(queue, stage, seq, id)` cannot cut tombstones), core `Event::LeaderUp` per entry, the chunk's
-  stage changes in one commit, the RAM locks rebuilt — **in the same hold**; the engine is
-  released between two chunks. While rebuilding, the range serves reads, creation (`Inbox`),
+  invocations). The rebuild goes **in chunks** like `recover`: each chunk is one engine hold.
+  When migration gate 17 (`index/running`, RFC 0007) is active (`Engine::running_index_active()`),
+  `Engine::restore_flow_chunk` scans `Index::VQueue` (`0x01 || 0x08`) directly in 1 024-row chunks
+  — decoding `(queue, stage, seq, id)` straight from the index key with zero `Table::VQueueIndex`
+  point-GETs and skipping all finished invocation history. While gate 17 is off, it falls back to
+  scanning at most `restore_chunk` (1 024) rows of the `Invocations` index after the cursor and
+  reading the queue entries of the unfinished invocations among them (`Engine::restore_chunk`).
+  In both paths, core `Event::LeaderUp` per entry, the chunk's stage changes in one commit, and
+  the RAM locks are rebuilt **in the same hold**; the engine is released between two chunks. While rebuilding, the range serves reads, creation (`Inbox`),
   cancellation, the drainers, background ticks and `recover` — but the scheduler's **grant gate**
   is closed (`Scheduler::{close_gate, open_gate}`): requesters wait at the gate **before** entering
   the core, so every decision of the core (the lock holder at the head of the line, `held_lock` of

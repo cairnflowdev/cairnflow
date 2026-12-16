@@ -1859,11 +1859,7 @@ mod tests {
     /// off so newly written SSTs remain uncompressed.
     #[test]
     fn sst_lz4_needs_the_line_and_min_binary() {
-        let on = |raw: &str| {
-            ClusterVersion::decode(raw.as_bytes())
-                .unwrap()
-                .sst_lz4_on()
-        };
+        let on = |raw: &str| ClusterVersion::decode(raw.as_bytes()).unwrap().sst_lz4_on();
         assert!(on(
             "cairnflow-cluster-version/1\nversion=2\nmin_binary=18\nsst_lz4=on\n"
         ));
