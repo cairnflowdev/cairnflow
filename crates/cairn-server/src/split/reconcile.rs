@@ -54,6 +54,11 @@ pub struct IntentReconciler {
 }
 
 impl IntentReconciler {
+    /// Whether the previous round saw at least one unheld intent waiting for confirmation.
+    pub fn has_pending(&self) -> bool {
+        !self.unheld.is_empty()
+    }
+
     pub async fn run_once(
         &mut self,
         ops: &RangeOps,

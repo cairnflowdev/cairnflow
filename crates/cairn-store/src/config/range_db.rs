@@ -196,7 +196,20 @@ impl ObjectStores {
         dst: RangeId,
         span: (PartitionKey, PartitionKey),
     ) -> Result<()> {
-        self.union_ranges(&[(src, span)], dst).await
+        self.union_ranges_with_wal(&[(src, span)], dst, None).await
+    }
+
+    /// Like [`Self::clone_range`], skipping the `manifest_wal_name` read when the caller
+    /// already knows the source's WAL name (e.g. `Some(Some(SHARED_WAL_NAME))`).
+    pub async fn clone_range_with_wal(
+        &self,
+        src: RangeId,
+        dst: RangeId,
+        span: (PartitionKey, PartitionKey),
+        wal_name: Option<Option<&str>>,
+    ) -> Result<()> {
+        self.union_ranges_with_wal(&[(src, span)], dst, wal_name)
+            .await
     }
 
     /// Merge several Dbs (each one partition key span, projected as in
@@ -206,6 +219,17 @@ impl ObjectStores {
         &self,
         sources: &[(RangeId, (PartitionKey, PartitionKey))],
         dst: RangeId,
+    ) -> Result<()> {
+        self.union_ranges_with_wal(sources, dst, None).await
+    }
+
+    /// Like [`Self::union_ranges`], reusing a caller-supplied `wal_name` when known
+    /// (`None` reads `manifest_wal_name(head)`).
+    pub async fn union_ranges_with_wal(
+        &self,
+        sources: &[(RangeId, (PartitionKey, PartitionKey))],
+        dst: RangeId,
+        known_wal_name: Option<Option<&str>>,
     ) -> Result<()> {
         let Some((head, rest)) = sources.split_first() else {
             return Err(StoreError::BadClusterConfig {
@@ -230,8 +254,15 @@ impl ObjectStores {
         // the same kind as the admin that builds the child). A parent on the shared WAL has
         // sealed cleanly — `SharedWalAdmin` copies no frame, and refuses a source that
         // still has frames not yet down in L0.
-        let wal_name = self.manifest_wal_name(head.0 .0).await?.flatten();
-        let admin = self.admin_with(self.range_path(dst.0), wal_name.as_deref());
+        let owned_wal_name;
+        let wal_name: Option<&str> = match known_wal_name {
+            Some(known) => known,
+            None => {
+                owned_wal_name = self.manifest_wal_name(head.0 .0).await?.flatten();
+                owned_wal_name.as_deref()
+            }
+        };
+        let admin = self.admin_with(self.range_path(dst.0), wal_name);
         let mut builder = admin.create_clone_builder_from_source(spec(head));
         for s in rest {
             builder = builder.with_source(spec(s));
@@ -608,18 +639,17 @@ impl ObjectStores {
     /// Db has no manifest. The final checkpoint a clone places on its source is a
     /// checkpoint **with no expiry** (`expires == false`).
     pub async fn range_checkpoints(&self, range: RangeId) -> Result<Vec<RangeCheckpoint>> {
-        let admin = self.admin(range.0);
-        if admin_io(admin.read_manifest(None)).await?.is_none() {
+        let Some(manifest) = admin_io(self.admin(range.0).read_manifest(None)).await? else {
             return Ok(Vec::new());
-        }
-        Ok(admin_io(admin.list_checkpoints(None))
-            .await?
-            .into_iter()
+        };
+        Ok(manifest
+            .checkpoints()
+            .iter()
             .map(|c| RangeCheckpoint {
                 id: c.id.to_string(),
                 expires: c.expire_time.is_some(),
                 created_by: self.checkpoint_child(c.name.as_deref()),
-                name: c.name,
+                name: c.name.clone(),
             })
             .collect())
     }

@@ -297,7 +297,7 @@ impl RangeOps {
         // Epoch of the writer just quiesced: the closed mark is conditioned on it.
         let quiesced_epoch = sealed_epoch(handle, parent.id)?;
         clock.lap("quiesce")?;
-        self.ensure_wal_drained(&[parent.id]).await?;
+        let (parent_data, wal_name) = self.ensure_wal_drained(&[parent.id]).await?;
         // ── 5. Clone the two children (F3 is the net: if the parent is not closed SlateDB refuses).
         //
         // Before each child-creating step (Db, owner record): the intent is still ours
@@ -326,7 +326,12 @@ impl RangeOps {
             &cairn_store::retry::ops::SPLIT_CLONE,
             CLONE_BOUND,
             "clone of the left child",
-            async { Ok(self.stores.clone_range(parent.id, left, left_span).await?) },
+            async {
+                Ok(self
+                    .stores
+                    .clone_range_with_wal(parent.id, left, left_span, wal_name)
+                    .await?)
+            },
         )
         .await?;
         clock.lap("cloneLeft")?;
@@ -339,7 +344,7 @@ impl RangeOps {
             async {
                 Ok(self
                     .stores
-                    .clone_range(parent.id, right, right_span)
+                    .clone_range_with_wal(parent.id, right, right_span, wal_name)
                     .await?)
             },
         )
@@ -352,7 +357,7 @@ impl RangeOps {
             &cairn_store::retry::ops::SPLIT_CLAIM,
             CLAIM_BOUND,
             "taking the children",
-            self.claim_children(&[parent.id], &[left, right]),
+            self.claim_children(&[left, right], parent_data),
         )
         .await?;
         clock.lap("ownerClaim")?;
@@ -382,17 +387,20 @@ impl RangeOps {
         // its own (their owner records point at this session).
         forget(keepers);
         clock.lap_committed("commitCas");
-        self.ledger_committed(&mut ledger, done).await;
         tracing::info!(
             range = parent.id.0,
             left = left.0,
             right = right.0,
             "split done"
         );
-        // ── 8. The two children have their leader here (the follow_table loop builds the engines).
-        for c in [left, right] {
-            self.wait_led_here(c).await;
-        }
+        // ── 8. Open both children and advance the ledger to `Committed` concurrently:
+        //       the children start serving immediately after `commitCas`, and `ledger_committed`
+        //       finishes before `window_closes()` and `retire()`.
+        tokio::join!(
+            self.wait_led_here(left),
+            self.wait_led_here(right),
+            self.ledger_committed(&mut ledger, done),
+        );
         clock.lap_committed("open");
         clock.window_closes();
         // ── 9. The parent retires. The follow_table loop also does this when it sees the parent

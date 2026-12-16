@@ -148,27 +148,33 @@ impl RangeOps {
         // ── Gather the other range onto this node (D-e): its owner hands it over, we take it.
         let other_handle = self.gather_here(&other, (lo.id, intent)).await?;
         clock.lap("gather")?;
-        // ── Flush, quiesce both.
-        for h in [&mine.1, &other_handle] {
-            h.flush_memtable().await?;
-        }
+        // ── Flush, quiesce both in parallel.
+        tokio::try_join!(mine.1.flush_memtable(), other_handle.flush_memtable())?;
         clock.lap("flush")?;
         reset_quiesce_stats(&self.stats, lo.id);
         reset_quiesce_stats(&self.stats, hi.id);
         clock.window_opens();
         // SM-13 — after gathering: the other range was just opened here to be quiesced.
         active.mark_quiesced();
-        for h in [&mine.1, &other_handle] {
-            h.quiesce_held(QUIESCE_GRACE, active.quiesce_hold()).await?;
-            quiesced.push(h.clone());
+        let (q_mine, q_other) = tokio::join!(
+            mine.1.quiesce_held(QUIESCE_GRACE, active.quiesce_hold()),
+            other_handle.quiesce_held(QUIESCE_GRACE, active.quiesce_hold()),
+        );
+        if q_mine.is_ok() {
+            quiesced.push(mine.1.clone());
         }
+        if q_other.is_ok() {
+            quiesced.push(other_handle.clone());
+        }
+        q_mine?;
+        q_other?;
         // Epochs of the two writers just quiesced: the closed mark is conditioned on them.
         let quiesced_epochs = [
             (mine.0.id, sealed_epoch(&mine.1, mine.0.id)?),
             (other.id, sealed_epoch(&other_handle, other.id)?),
         ];
         clock.lap("quiesce")?;
-        self.ensure_wal_drained(&[lo.id, hi.id]).await?;
+        let (parent_data, wal_name) = self.ensure_wal_drained(&[lo.id, hi.id]).await?;
         // ── Union. Before each child-creating step: the intent is still ours.
         let closed = self.ensure_intent_ours(Stage::Close, lo.id, intent).await?;
         // `Closed` ledger (with the epochs of the two writers just quiesced) before the closed mark.
@@ -176,11 +182,14 @@ impl RangeOps {
             r.sealed = quiesced_epochs.iter().map(|(p, e)| (p.0, *e)).collect()
         })
         .await?;
-        // Closed mark on the very Db of both sources (SM-17).
+        // Closed mark on the very Db of both sources (SM-17) in parallel.
         cairn_store::failpoint!("merge::before_close");
-        for (r, epoch) in quiesced_epochs {
-            self.stores.close_range_db_at(r, epoch).await?;
-        }
+        tokio::try_join!(
+            self.stores
+                .close_range_db_at(quiesced_epochs[0].0, quiesced_epochs[0].1),
+            self.stores
+                .close_range_db_at(quiesced_epochs[1].0, quiesced_epochs[1].1),
+        )?;
         let cloned = core::stage(Stage::CloneFirst, cairn_split::Standing::Pending, lo.id)?;
         self.advance_ledger(&mut ledger, cloned, |_| {}).await?;
         bounded(
@@ -190,12 +199,13 @@ impl RangeOps {
             async {
                 Ok(self
                     .stores
-                    .union_ranges(
+                    .union_ranges_with_wal(
                         &[
                             (lo.id, (PartitionKey(lo.start), PartitionKey(lo.end))),
                             (hi.id, (PartitionKey(hi.start), PartitionKey(hi.end))),
                         ],
                         into,
+                        wal_name,
                     )
                     .await?)
             },
@@ -207,7 +217,7 @@ impl RangeOps {
             &cairn_store::retry::ops::SPLIT_CLAIM,
             CLAIM_BOUND,
             "taking the children",
-            self.claim_children(&[lo.id, hi.id], &[into]),
+            self.claim_children(&[into], parent_data),
         )
         .await?;
         clock.lap("ownerClaim")?;
@@ -233,9 +243,11 @@ impl RangeOps {
         };
         forget(keepers);
         clock.lap_committed("commitCas");
-        self.ledger_committed(&mut ledger, done).await;
         tracing::info!(left = lo.id.0, right = hi.id.0, into = into.0, "merge done");
-        self.wait_led_here(into).await;
+        tokio::join!(
+            self.wait_led_here(into),
+            self.ledger_committed(&mut ledger, done),
+        );
         clock.lap_committed("open");
         clock.window_closes();
         for h in [&mine.1, &other_handle] {

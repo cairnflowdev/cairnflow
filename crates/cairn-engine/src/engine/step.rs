@@ -621,7 +621,10 @@ pub(super) fn terminal_completion(s: InvocationStatus) -> CompletionResult {
             })
         }
         InvocationStatus::Completed(crate::InvocationOutput::Bulk { .. }) => {
-            debug_assert!(false, "bulk output must be resolved before terminal_completion()");
+            debug_assert!(
+                false,
+                "bulk output must be resolved before terminal_completion()"
+            );
             CompletionResult::CallFailure(pb::Failure {
                 code: 500,
                 message: "unresolved bulk output".into(),

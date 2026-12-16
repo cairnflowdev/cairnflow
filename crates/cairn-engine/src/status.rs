@@ -317,7 +317,10 @@ mod tests {
             None
         );
         assert!(InvocationStatus::is_settled_tag(COMPLETED_BULK));
-        assert_eq!(InvocationStatus::tag_name(COMPLETED_BULK), Some("completed"));
+        assert_eq!(
+            InvocationStatus::tag_name(COMPLETED_BULK),
+            Some("completed")
+        );
         assert_eq!(
             InvocationStatus::tag_class(COMPLETED_BULK),
             Some(Class::Completed)

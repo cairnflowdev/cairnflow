@@ -130,7 +130,9 @@ async fn gate_off_keeps_large_inline_outputs_in_hot_status_row() {
     );
     assert_eq!(
         eng.status(&id).await.unwrap(),
-        Some(InvocationStatus::Completed(InvocationOutput::Inline(payload)))
+        Some(InvocationStatus::Completed(InvocationOutput::Inline(
+            payload
+        )))
     );
 }
 

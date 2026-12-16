@@ -391,6 +391,50 @@ impl LeaseKeeper {
         self.validity.lost().await
     }
 
+    /// Coalesces [`Self::writer_sealed`] and [`Self::release`] into a single owner-record
+    /// CAS (`wal_segments = []`, `wal_floor_id = floor`, `released = true`) when a cleanly
+    /// sealed range is stepping down (resign, rebalance, shutdown) — saving 1 owner CAS PUT
+    /// per handover while preserving dirty-yield accounting if the release CAS fails.
+    pub async fn seal_and_release(mut self) {
+        let dirty_wal = if let Some(wal) = self.shared.take() {
+            let p = self.partition.0;
+            wal.forget_db(p);
+            if let Some(floor) = wal.last_wal_id(p) {
+                self.mark_wal_clean(floor);
+                Some(wal)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        self.validity.revoke();
+        let Some(version) = self.owner_version.take() else {
+            if let Some(wal) = dirty_wal {
+                wal.note_dirty_yield(self.partition.0);
+            }
+            return;
+        };
+        let p = self.partition.0;
+        let pending = self.pending(version, false);
+        let write = write_release(&self.inner, p, &pending);
+        match crate::retry::deadline(
+            &crate::retry::ops::KEEPER_RELEASE,
+            RELEASE_WRITE_BOUND,
+            write,
+        )
+        .await
+        {
+            Ok(Ok(_)) => released(&self.inner, p, self.term),
+            _ => {
+                if let Some(wal) = dirty_wal {
+                    wal.note_dirty_yield(p);
+                }
+                self.hand_off_release(pending);
+            }
+        }
+    }
+
     /// Yields: revokes the grant, writes "released" (waiting at most
     /// [`RELEASE_WRITE_BOUND`]); if the write does not make it, the session retries in the
     /// background — a partition must not be orphaned by one failed write.

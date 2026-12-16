@@ -2121,7 +2121,9 @@ impl<S: RangeStore> PartitionWriter<S> {
         };
         let mut after: Option<InvocationId> = None;
         loop {
-            let chunk = self.invocation_tags_after(after.as_ref(), CHUNK, how).await?;
+            let chunk = self
+                .invocation_tags_after(after.as_ref(), CHUNK, how)
+                .await?;
             let done = chunk.len() < CHUNK;
             after = chunk.last().map(|(id, _)| *id);
             let mut m = Mutations::new();
@@ -2176,132 +2178,175 @@ impl<S: RangeStore> PartitionWriter<S> {
         m.delete("running_ready", keyspace::running_ready());
         self.commit(m).await?;
 
-        // ── 2. Old index rows. The largest `seq` of the three ordered indexes is the
-        //       lower bound for the reissue in step 3 (their tombstones lie below it).
+        // ── 2. Old index rows. On a freshly projected/unioned child Db, `Region::Derived`
+        //       is empty: one bounded check skips all 14 `Index::REBUILT` prefix scans.
+        //       Otherwise scan each rebuilt index to collect tombstones and the `seq` lower bound.
         self.note_floors_high().await?;
-        let mut old = Vec::new();
-        for ix in Index::REBUILT {
-            let mut s = self.scan_prefix(&keyspace::index_prefix(ix), true).await?;
-            while let Some(kv) = s.next().await? {
-                if matches!(ix, Index::Outbox | Index::Signal | Index::Inbound) {
-                    if let Some((seq, _)) = keyspace::parse_ix_seq(&kv.key, ix) {
-                        self.note_seq_high(seq);
+        let derived_non_empty = {
+            let (dlo, dhi) = keyspace::Region::Derived.bounds();
+            let mut s = self.scan_range(dlo, dhi, false).await?;
+            s.next().await?.is_some()
+        };
+        if derived_non_empty {
+            let mut old = Vec::new();
+            for ix in Index::REBUILT {
+                let mut s = self.scan_prefix(&keyspace::index_prefix(ix), true).await?;
+                while let Some(kv) = s.next().await? {
+                    if matches!(ix, Index::Outbox | Index::Signal | Index::Inbound) {
+                        if let Some((seq, _)) = keyspace::parse_ix_seq(&kv.key, ix) {
+                            self.note_seq_high(seq);
+                        }
                     }
+                    old.push(kv.key.to_vec());
                 }
-                old.push(kv.key.to_vec());
             }
-        }
-        stats.removed = old.len();
-        for chunk in old.chunks(CHUNK) {
-            let mut m = Mutations::new();
-            for k in chunk {
-                m.delete("rebuild", k.clone());
+            stats.removed = old.len();
+            for chunk in old.chunks(CHUNK) {
+                let mut m = Mutations::new();
+                for k in chunk {
+                    m.delete("rebuild", k.clone());
+                }
+                self.commit(m).await?;
             }
-            self.commit(m).await?;
         }
 
-        // ── 3. Scan the hot region.
-        let mut puts: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        // ── 3. Scan the hot region in bounded chunks of `CHUNK` rows and flush derived
+        //       writes immediately per chunk (O(1 MiB) RAM instead of buffering the entire
+        //       hot region). Ordered indexes (`Outbox`/`Signal`/`Inbound`, bounded by live
+        //       in-flight rows) are collected across chunks so `seq`s can be sorted & reissued.
         let mut ordered: Vec<(u64, Index, bytes::Bytes, bytes::Bytes)> = Vec::new();
-        {
-            let (lo, hi) = keyspace::Region::Hot.bounds();
-            let mut s = self.scan_range(lo, hi, true).await?;
-            while let Some(kv) = s.next().await? {
-                stats.scanned += 1;
-                stats.bytes += (kv.key.len() + kv.value.len()) as u64;
-                let k = &kv.key;
-                let v = &kv.value;
-                let due = || keyspace::decode_due(v).map(|(d, _)| d);
-                match keyspace::table_of(k) {
-                    Some(Table::InvocationStatus) => {
-                        if let Some(id) = keyspace::parse_invocation_status(k) {
-                            let tag = v.get(..1).unwrap_or(&[]);
-                            puts.push((keyspace::ix_invocation(&id), tag.to_vec()));
-                            if tag == [keyspace::STATUS_RUNNING] {
-                                puts.push((keyspace::ix_running(&id), vec![]));
+        let (mut lo, hi) = keyspace::Region::Hot.bounds();
+        let how = ScanHow::Bulk {
+            cache_blocks: self.opening.get(),
+        };
+        loop {
+            let mut puts: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(CHUNK);
+            let mut seen = 0usize;
+            let mut last_key: Option<Vec<u8>> = None;
+            {
+                let mut s = self.scan_with(lo, hi.clone(), how).await?;
+                while seen < CHUNK {
+                    let Some(kv) = s.next().await? else { break };
+                    seen += 1;
+                    stats.scanned += 1;
+                    stats.bytes += (kv.key.len() + kv.value.len()) as u64;
+                    last_key = Some(kv.key.to_vec());
+                    let k = &kv.key;
+                    let v = &kv.value;
+                    let due = || keyspace::decode_due(v).map(|(d, _)| d);
+                    match keyspace::table_of(k) {
+                        Some(Table::InvocationStatus) => {
+                            if let Some(id) = keyspace::parse_invocation_status(k) {
+                                let tag = v.get(..1).unwrap_or(&[]);
+                                puts.push((keyspace::ix_invocation(&id), tag.to_vec()));
+                                if tag == [keyspace::STATUS_RUNNING] {
+                                    puts.push((keyspace::ix_running(&id), vec![]));
+                                }
                             }
                         }
-                    }
-                    Some(Table::Pins) => {
-                        if let (Some(id), Ok(d)) = (keyspace::parse_pin(k), std::str::from_utf8(v))
-                        {
-                            puts.push((keyspace::ix_deployment(d, &id), vec![]));
+                        Some(Table::Pins) => {
+                            if let (Some(id), Ok(d)) =
+                                (keyspace::parse_pin(k), std::str::from_utf8(v))
+                            {
+                                puts.push((keyspace::ix_deployment(d, &id), vec![]));
+                            }
                         }
-                    }
-                    Some(Table::Timers) => {
-                        if let (Some((id, cid)), Some(due)) = (keyspace::parse_timer(k), due()) {
-                            puts.push((keyspace::ix_timer(due, &id, cid), vec![]));
+                        Some(Table::Timers) => {
+                            if let (Some((id, cid)), Some(due)) = (keyspace::parse_timer(k), due())
+                            {
+                                puts.push((keyspace::ix_timer(due, &id, cid), vec![]));
+                            }
                         }
-                    }
-                    Some(Table::Retries) => {
-                        if let (Some(id), Some(due)) = (keyspace::parse_retry(k), due()) {
-                            puts.push((keyspace::ix_retry(due, &id), vec![]));
+                        Some(Table::Retries) => {
+                            if let (Some(id), Some(due)) = (keyspace::parse_retry(k), due()) {
+                                puts.push((keyspace::ix_retry(due, &id), vec![]));
+                            }
                         }
-                    }
-                    Some(Table::Purges) => {
-                        if let (Some(id), Some(due)) = (keyspace::parse_purge(k), due()) {
-                            puts.push((keyspace::ix_purge(due, &id), vec![]));
+                        Some(Table::Purges) => {
+                            if let (Some(id), Some(due)) = (keyspace::parse_purge(k), due()) {
+                                puts.push((keyspace::ix_purge(due, &id), vec![]));
+                            }
                         }
-                    }
-                    Some(Table::Delayed) => {
-                        if let (Some((id, cid)), Some(due)) = (keyspace::parse_delayed(k), due()) {
-                            puts.push((keyspace::ix_delayed(due, &id, cid), vec![]));
+                        Some(Table::Delayed) => {
+                            if let (Some((id, cid)), Some(due)) =
+                                (keyspace::parse_delayed(k), due())
+                            {
+                                puts.push((keyspace::ix_delayed(due, &id, cid), vec![]));
+                            }
                         }
-                    }
-                    Some(Table::Schedules) => {
-                        if let (Some(id), Some(due)) = (keyspace::parse_schedule(k), due()) {
-                            puts.push((keyspace::ix_schedule_due(due, &id), vec![]));
+                        Some(Table::Schedules) => {
+                            if let (Some(id), Some(due)) = (keyspace::parse_schedule(k), due()) {
+                                puts.push((keyspace::ix_schedule_due(due, &id), vec![]));
+                            }
                         }
-                    }
-                    Some(Table::QueueHead) => {
-                        if let (Some(id), Some(due)) = (keyspace::parse_queue_head(k), due()) {
-                            puts.push((keyspace::ix_queue_due(due, &id), vec![]));
+                        Some(Table::QueueHead) => {
+                            if let (Some(id), Some(due)) = (keyspace::parse_queue_head(k), due()) {
+                                puts.push((keyspace::ix_queue_due(due, &id), vec![]));
+                            }
                         }
-                    }
-                    Some(Table::Audit) => {
-                        if keyspace::parse_audit(k).is_some() {
-                            puts.push((keyspace::ix_audit(k), vec![]));
+                        Some(Table::Audit) => {
+                            if keyspace::parse_audit(k).is_some() {
+                                puts.push((keyspace::ix_audit(k), vec![]));
+                            }
                         }
-                    }
-                    Some(Table::VQueueIndex) => {
-                        if let (Some(id), Some((queue, stage, seq))) = (
-                            keyspace::parse_vqueue_index(k),
-                            keyspace::decode_vqueue_index(v),
-                        ) {
-                            puts.push((keyspace::ix_vqueue(&queue, stage, seq, &id), vec![]));
+                        Some(Table::VQueueIndex) => {
+                            if let (Some(id), Some((queue, stage, seq))) = (
+                                keyspace::parse_vqueue_index(k),
+                                keyspace::decode_vqueue_index(v),
+                            ) {
+                                puts.push((keyspace::ix_vqueue(&queue, stage, seq, &id), vec![]));
+                            }
                         }
-                    }
-                    Some(t @ (Table::Outbox | Table::SignalOutbox | Table::Inbound)) => {
-                        let ix = match t {
-                            Table::Outbox => Index::Outbox,
-                            Table::SignalOutbox => Index::Signal,
-                            _ => Index::Inbound,
-                        };
-                        if let Some((seq, _)) = keyspace::decode_seq(v) {
-                            ordered.push((seq, ix, kv.key.clone(), kv.value.clone()));
+                        Some(t @ (Table::Outbox | Table::SignalOutbox | Table::Inbound)) => {
+                            let ix = match t {
+                                Table::Outbox => Index::Outbox,
+                                Table::SignalOutbox => Index::Signal,
+                                _ => Index::Inbound,
+                            };
+                            if let Some((seq, _)) = keyspace::decode_seq(v) {
+                                ordered.push((seq, ix, kv.key.clone(), kv.value.clone()));
+                            }
                         }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
+            if !puts.is_empty() {
+                stats.written += puts.len();
+                let mut m = Mutations::new();
+                for (k, v) in puts {
+                    m.put("rebuild", k, &v);
+                }
+                self.commit(m).await?;
+            }
+            if seen < CHUNK {
+                break;
+            }
+            let Some(mut next_lo) = last_key else { break };
+            next_lo.push(0);
+            if next_lo >= hi {
+                break;
+            }
+            lo = next_lo;
         }
         ordered.sort_by(|a, b| (a.0, &a.2).cmp(&(b.0, &b.2)));
         let base = ordered
             .iter()
             .map(|o| o.0)
             .fold(self.seq_high.get(), u64::max);
+        let mut ordered_puts: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(ordered.len() * 2);
         for (i, (old_seq, ix, ekey, value)) in ordered.into_iter().enumerate() {
             let seq = base + i as u64 + 1;
             self.note_seq_high(seq);
             if seq != old_seq {
                 if let Some((_, payload)) = keyspace::decode_seq(&value) {
-                    puts.push((ekey.to_vec(), keyspace::encode_seq(seq, payload)));
+                    ordered_puts.push((ekey.to_vec(), keyspace::encode_seq(seq, payload)));
                 }
             }
-            puts.push((keyspace::ix_seq(ix, seq, &ekey), vec![]));
+            ordered_puts.push((keyspace::ix_seq(ix, seq, &ekey), vec![]));
         }
-        stats.written = puts.len();
-        for chunk in puts.chunks(CHUNK) {
+        stats.written += ordered_puts.len();
+        for chunk in ordered_puts.chunks(CHUNK) {
             let mut m = Mutations::new();
             for (k, v) in chunk {
                 m.put("rebuild", k.clone(), v);

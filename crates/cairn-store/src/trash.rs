@@ -519,36 +519,70 @@ impl Trash {
         // The entry is written only when at least one real object exists at its original
         // spot — a repeated (idempotent) deletion leaves no empty entry. An unconditional
         // overwrite: the id belongs to this call alone.
-        let obj_dir = self.obj_dir(id);
-        let mut entry_written = false;
-        let mut n = 0;
+        //
+        // Non-manifest objects move concurrently (`buffer_unordered(16)`), then `manifest/`
+        // objects move sequentially last so a crash midway leaves the manifest intact at its
+        // original location until every SST has been moved.
+        let mut non_manifest: Vec<(Path, String)> = Vec::new();
+        let mut manifest: Vec<(Path, String)> = Vec::new();
         for (from, rel) in objects.iter().zip(rels) {
-            if !entry_written {
-                match self.store.head(from).await {
-                    Ok(_) => {}
-                    Err(OsError::NotFound { .. }) => continue,
-                    Err(e) => return Err(io(e)),
-                }
-                self.store
-                    .put(&self.entry_path(id), encode_entry(subject, reason).into())
-                    .await
-                    .map_err(io)?;
-                entry_written = true;
+            if rel.starts_with("manifest/") || rel.contains("/manifest/") {
+                manifest.push((from.clone(), rel));
+            } else {
+                non_manifest.push((from.clone(), rel));
             }
-            let to = Path::from(format!("{}/{rel}", obj_dir.as_ref()));
-            match self.store.copy(from, &to).await {
-                Ok(()) => {}
+        }
+        // Confirm at least one object still exists before writing the trash entry.
+        let mut any_exists = false;
+        for (from, _) in non_manifest.iter().chain(manifest.iter()) {
+            match self.store.head(from).await {
+                Ok(_) => {
+                    any_exists = true;
+                    break;
+                }
                 Err(OsError::NotFound { .. }) => continue,
+                Err(e) => return Err(io(e)),
+            }
+        }
+        if !any_exists {
+            return Ok(0);
+        }
+        self.store
+            .put(&self.entry_path(id), encode_entry(subject, reason).into())
+            .await
+            .map_err(io)?;
+        async fn move_one(store: Arc<dyn ObjectStore>, from: Path, to: Path) -> Result<usize> {
+            match store.copy(&from, &to).await {
+                Ok(()) => {}
+                Err(OsError::NotFound { .. }) => return Ok(0),
                 Err(e) => return Err(io(e)),
             }
             // The "copied, not yet deleted" gap: dying here leaves the object in both places.
             crate::failpoint!("trash::move::before_delete", |arg: Option<String>| {
                 Err(crate::failpoint::error("trash::move::before_delete", arg))
             });
-            match self.store.delete(from).await {
-                Ok(()) | Err(OsError::NotFound { .. }) => n += 1,
-                Err(e) => return Err(io(e)),
+            match store.delete(&from).await {
+                Ok(()) | Err(OsError::NotFound { .. }) => Ok(1),
+                Err(e) => Err(io(e)),
             }
+        }
+        let obj_dir = self.obj_dir(id);
+        let store = Arc::clone(&self.store);
+        let mut n = 0usize;
+        if !non_manifest.is_empty() {
+            use futures::StreamExt;
+            let futs = non_manifest.into_iter().map(|(from, rel)| {
+                let to = Path::from(format!("{}/{rel}", obj_dir.as_ref()));
+                move_one(Arc::clone(&store), from, to)
+            });
+            let mut stream = futures::stream::iter(futs).buffer_unordered(16);
+            while let Some(res) = stream.next().await {
+                n += res?;
+            }
+        }
+        for (from, rel) in manifest {
+            let to = Path::from(format!("{}/{rel}", obj_dir.as_ref()));
+            n += move_one(Arc::clone(&store), from, to).await?;
         }
         Ok(n)
     }
