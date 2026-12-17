@@ -796,6 +796,7 @@ impl Backlog {
     }
 
     /// Whether row `seq` is in the book.
+    #[cfg(any(test, debug_assertions))]
     pub(crate) fn contains(&self, seq: u64) -> bool {
         self.rows.contains_key(&seq)
     }
@@ -887,6 +888,7 @@ impl RowLedger {
         self.rows.remove(&seq);
     }
 
+    #[cfg(any(test, debug_assertions))]
     pub(crate) fn contains(&self, seq: u64) -> bool {
         self.rows.contains_key(&seq)
     }
