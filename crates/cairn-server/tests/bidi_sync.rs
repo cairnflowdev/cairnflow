@@ -254,10 +254,12 @@ fn is_run_ack(f: &Frame) -> bool {
     )
 }
 
-/// With a 60 ms WAL PUT and a 60 ms `read_fence` GET (`sessions/`), a `BIDI_STREAM`
+/// With a 150 ms WAL PUT and a 150 ms `read_fence` GET (`sessions/`), a `BIDI_STREAM`
 /// `echo` must overlap the final WAL PUT with `read_fence` inside `sh.finish`
-/// (`~120 ms` = PUT #1 + max(PUT #2, GET)), instead of syncing early in `drive_bidi`
-/// and then waiting for `read_fence` serially (`~180 ms` = PUT #1 + PUT #2 + GET).
+/// (`~300 ms` = PUT #1 + max(PUT #2, GET)), instead of syncing early in `drive_bidi`
+/// and then waiting for `read_fence` serially (`~450 ms` = PUT #1 + PUT #2 + GET).
+/// Using 150 ms delays leaves > 100 ms of scheduling headroom on busy CI runners
+/// while still separating overlapped (`~310 ms`) from serialized (`>= 450 ms`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bidi_echo_overlaps_final_wal_put_with_read_fence() -> Result<()> {
     let store = FaultyStore::wrap(Arc::new(InMemory::new()));
@@ -288,26 +290,37 @@ async fn bidi_echo_overlaps_final_wal_put_with_read_fence() -> Result<()> {
         store.add_rule(Rule::new(
             OpSet::PUT,
             PathMatch::Class(PathClass::NodeWal),
-            Action::Delay(Duration::from_millis(60)),
+            Action::Delay(Duration::from_millis(150)),
         ));
         store.add_rule(Rule::new(
             OpSet::GET,
             PathMatch::Prefix("sessions/".into()),
-            Action::Delay(Duration::from_millis(60)),
+            Action::Delay(Duration::from_millis(150)),
         ));
 
+        let puts_before = store
+            .counts()
+            .get(cairn_store::testkit::Op::Put, PathClass::NodeWal);
         let t0 = Instant::now();
         let (code, out) = common::invoke(&node.url(), "BidiBench", "echo", None, "null").await?;
         let elapsed = t0.elapsed();
+        let puts = store
+            .counts()
+            .get(cairn_store::testkit::Op::Put, PathClass::NodeWal)
+            - puts_before;
         ensure!(
             code == 200 && out["status"] == "completed" && out["output"] == "\"ok\"",
             "invoke failed: {code} {out}"
         );
-        // Old code: PUT#1 (60) + PUT#2 at sdk.rs:1295 (60) + read_fence GET (60) >= 180 ms.
-        // Optimized: PUT#1 (60) + max(PUT#2, read_fence GET) (60)                 ~= 125 ms.
         ensure!(
-            elapsed < Duration::from_millis(160),
-            "BIDI echo took {elapsed:?} (expected < 160ms; old code serialized final PUT and read_fence ~185ms)"
+            puts <= 2,
+            "BIDI echo issued {puts} WAL PUTs (expected <= 2)"
+        );
+        // Old code: PUT#1 (150) + PUT#2 at sdk.rs (150) + read_fence GET (150) >= 450 ms.
+        // Optimized: PUT#1 (150) + max(PUT#2, read_fence GET) (150)            ~= 310 ms.
+        ensure!(
+            elapsed < Duration::from_millis(420),
+            "BIDI echo took {elapsed:?} (expected < 420ms; old code serialized final PUT and read_fence >= 450ms)"
         );
         Ok(())
     }
@@ -319,9 +332,9 @@ async fn bidi_echo_overlaps_final_wal_put_with_read_fence() -> Result<()> {
 
 /// Under concurrent load on the same range, `drive_bidi`'s `Step::Again` with an
 /// empty `tail` (`ctx.run`) must not wait on an extra `engine.sync()` per step.
-/// With a 50 ms WAL PUT and 6 concurrent `run3` invocations, 5 WAL syncs (open +
-/// 3 runs + final) finish in ~300–450 ms, whereas paying 2 syncs per `ctx.run`
-/// stretches latency past 550 ms.
+/// With an 80 ms WAL PUT and 6 concurrent `run3` invocations, 5 WAL syncs (open +
+/// 3 runs + final) finish in ~550–650 ms, whereas paying 2 syncs per `ctx.run`
+/// stretches latency past 1,100 ms.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bidi_run3_under_concurrency_skips_empty_step_again_sync() -> Result<()> {
     let store = FaultyStore::wrap(Arc::new(InMemory::new()));
@@ -351,12 +364,12 @@ async fn bidi_run3_under_concurrency_skips_empty_step_again_sync() -> Result<()>
         store.add_rule(Rule::new(
             OpSet::PUT,
             PathMatch::Class(PathClass::NodeWal),
-            Action::Delay(Duration::from_millis(50)),
+            Action::Delay(Duration::from_millis(80)),
         ));
         store.add_rule(Rule::new(
             OpSet::GET,
             PathMatch::Prefix("sessions/".into()),
-            Action::Delay(Duration::from_millis(50)),
+            Action::Delay(Duration::from_millis(80)),
         ));
 
         let url = node.url();
@@ -381,10 +394,10 @@ async fn bidi_run3_under_concurrency_skips_empty_step_again_sync() -> Result<()>
         }
         durations.sort();
         let median = durations[durations.len() / 2];
-        // Old code: ~8-9 WAL sync cycles at 50ms + serial read_fence => median ~785ms.
-        // Optimized: ~5 WAL sync cycles overlapped with read_fence    => median ~505ms.
+        // Old code: ~8-9 WAL sync cycles at 80ms + serial read_fence => median >= 1100ms.
+        // Optimized: ~5 WAL sync cycles overlapped with read_fence   => median ~550-650ms.
         ensure!(
-            median < Duration::from_millis(580),
+            median < Duration::from_millis(900),
             "concurrent BIDI run3 median {median:?} too slow (all={durations:?}); empty Step::Again/end sync still blocking"
         );
         Ok(())
