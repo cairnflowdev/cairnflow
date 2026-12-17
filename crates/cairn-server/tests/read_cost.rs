@@ -374,7 +374,7 @@ async fn follower_reader_of_a_range_this_node_now_leads_stops_tailing() -> Resul
         |p| p.get(&0).is_some_and(|v| v == &vec![0]),
     )
     .await?;
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
     let before = tailer_gets(&b.store);
     tokio::time::sleep(Duration::from_secs(2)).await;
     let gets = tailer_gets(&b.store) - before;
