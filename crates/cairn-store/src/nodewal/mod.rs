@@ -77,10 +77,10 @@ pub use acquire::*;
 /// refused by SlateDB.
 pub const SHARED_WAL_NAME: &str = "cairnflow-shared/1";
 
-/// Shared WAL tuning knobs. The defaults are provisional: W = 1 PUT in flight per stream,
-/// S = 2 streams, T = 60 s, a 2 s PUT bound, `stall_max` = 3 × the PUT bound. Cost
-/// measurements suggested W = 2 / S = 1 — changing the defaults is a product decision; all
-/// four knobs W, S, window and object cap can be tuned here.
+/// Shared WAL tuning knobs. Defaults: W = 2 PUTs in flight per stream (adaptive linger
+/// batches for `window` while a PUT is already in flight, and acks remain in strict seq
+/// order — NW-1), S = 2 streams, T = 60 s, a 2 s PUT bound, `stall_max` = 3 × the PUT
+/// bound. All four knobs W, S, window and object cap can be tuned here.
 #[derive(Clone, Debug)]
 pub struct NodeWalConfig {
     /// The stream's batching window (D-h).
@@ -163,7 +163,7 @@ impl Default for NodeWalConfig {
         Self {
             window: crate::DEFAULT_FLUSH_INTERVAL,
             stripes: 2,
-            inflight: 1,
+            inflight: 2,
             object_cap: 1 << 20,
             linger: DEFAULT_LINGER,
             frame_age_flush: Duration::from_secs(60),

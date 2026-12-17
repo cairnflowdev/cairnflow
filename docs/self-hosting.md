@@ -385,7 +385,7 @@ Every flag is first read from its environment variable; the command line wins. T
 | `--deploy-refresh-ms N` | `CAIRNFLOW_DEPLOY_REFRESH_MS` | `30000` | Interval for re-reading the cluster-level registries (deployments, keys, tenants, captures, range windows). Only a **safety net**: the node that takes a registry write notifies peers at once over the internal port (`/internal/registry/changed`); this interval is the delay when a notification is missed (a peer just joined, the network dropped packets). The quarantine list follows `min(N, 5000)` |
 | `--wal-kind shared` | `CAIRNFLOW_WAL_KIND` | `shared` | Only `shared` is left (changes nothing); `slatedb` is refused at startup — the native WAL is gone |
 | `--wal-stripes N` | — | `2` | Number of shared WAL logs per node |
-| `--wal-inflight N` | — | `1` | PUTs in flight per log stream |
+| `--wal-inflight N` | — | `2` | PUTs in flight per log stream |
 | `--wal-window-ms N` | — | = `--flush-interval-ms` | The shared WAL's flush window, node-wide — the default for ranges without their own window (`PUT /ranges/{id}/window`) |
 | `--wal-linger-us N` | — | `1000` | Linger L: the first row after an idle period waits L µs more before the cut, so commits arriving close together (a batch of SDK frames) share one object — fewer PUTs under sparse load, never cutting faster than the window. `0` = cut at once; cap `100000` (100 ms), larger is refused at startup |
 | `--wal-object-cap-bytes N` | — | `1048576` | Size cap of one shared WAL object |

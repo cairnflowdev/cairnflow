@@ -5714,7 +5714,6 @@ async fn forced_flush_does_not_chase_its_own_barrier() -> Result<()> {
 /// Default shared-WAL config sets `W = 2` so a second log object can fly while the
 /// first PUT is still in progress, while acks stay in strict seq order (NW-1).
 #[test]
-#[ignore = "red until NodeWalConfig::default().inflight = 2"]
 fn default_wal_inflight_is_two() {
     assert_eq!(NodeWalConfig::default().inflight, 2);
 }

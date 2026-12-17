@@ -2239,7 +2239,7 @@ fn print_help() {
          (or CAIRNFLOW_WAL_KIND) is still accepted and changes nothing; --wal-kind\n\
          slatedb is refused at startup, before touching the bucket. Shared WAL knobs:\n\
          --wal-stripes N (S, default 2), --wal-inflight N\n\
-         (W, PUTs in flight per stream, default 1), --wal-window-ms N (default from\n\
+         (W, PUTs in flight per stream, default 2), --wal-window-ms N (default from\n\
          --flush-interval-ms), --wal-object-cap-bytes N (default 1 MiB),\n\
          --wal-age-flush-ms N (T, default 60000), --wal-linger-us N (L, default\n\
          1000: the first row after an idle spell waits L more before the cut, batching\n\
@@ -3556,7 +3556,7 @@ mod tests {
             (&["--flush-interval-ms", "3"], |a| a.flush_interval_ms == 3),
             (&["--engine-threads", "4"], |a| a.engine_threads == 4),
             (&["--wal-stripes", "3"], |a| a.node_wal.stripes == 3),
-            (&["--wal-inflight", "2"], |a| a.node_wal.inflight == 2),
+            (&["--wal-inflight", "3"], |a| a.node_wal.inflight == 3),
             (&["--wal-linger-us", "500"], |a| {
                 a.node_wal.linger == Duration::from_micros(500)
             }),
