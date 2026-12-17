@@ -118,7 +118,7 @@ proptest = { workspace = true }
 async-trait = "0.1"
 futures = "0.3"
 # Anti-tamper tests unpack / repack archives as a careful tamperer would.
-zstd = "0.13"
+zstd = "0.14"
 cairn-store = { path = "../cairn-store", features = ["testkit"] }
 # Checks the lifecycle invariants after every commit of the lifecycle core's
 # shell in every test of the crate: panics when durable state leaves the valid
