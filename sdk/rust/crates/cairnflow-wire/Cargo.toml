@@ -1,0 +1,25 @@
+# Copyright (c) The Cairnflow Authors
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "cairnflow-wire"
+description = "Wire framing, canonical proto3 codec, diff, and suspension trees for the Cairnflow Rust SDK."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "Apache-2.0 AND MIT"
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+bytes = { workspace = true }
+prost = { workspace = true }
+thiserror = { workspace = true }
+
+[build-dependencies]
+prost-build = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

@@ -15,6 +15,7 @@ cannot do is offer it to others as a hosted service that competes with ours.
 | `sdk/typescript/` (the SDK you import into your own code, and its own tests and examples) | Apache License 2.0 | [`sdk/typescript/LICENSE`](sdk/typescript/LICENSE) |
 | `sdk/python/` (the Python SDK, and its own tests and examples) | Apache License 2.0 | [`sdk/python/LICENSE`](sdk/python/LICENSE) |
 | `sdk/go/` (the Go SDK, and its own tests and examples) | Apache License 2.0 | [`sdk/go/LICENSE`](sdk/go/LICENSE) |
+| `sdk/rust/` (the Rust SDK, and its own tests and examples) | Apache License 2.0 | [`sdk/rust/LICENSE`](sdk/rust/LICENSE) |
 | `conformance/` (protocol conformance traces and schema) | Apache License 2.0 | [`conformance/LICENSE`](conformance/LICENSE) |
 | `crates/cairn-protocol/proto/protocol.proto` | MIT — derived from the Restate service protocol, with its copyright notice kept | header of the file, [`NOTICE`](NOTICE) |
 | `vendor/slatedb/` (fork of SlateDB) | Apache License 2.0 | `vendor/slatedb/LICENSE` |
@@ -56,7 +57,7 @@ Allowed:
   your behalf.
 - Modifying the engine, forking it, and publishing your changes under the same
   license.
-- Embedding the TypeScript, Python or Go SDK in any application under
+- Embedding the TypeScript, Python, Go or Rust SDK in any application under
   Apache-2.0 — the SDK license has no restriction of this kind.
 
 Not allowed without a commercial license:

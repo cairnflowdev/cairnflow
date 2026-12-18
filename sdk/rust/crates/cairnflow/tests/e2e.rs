@@ -1,0 +1,343 @@
+// Copyright (c) The Cairnflow Authors
+// SPDX-License-Identifier: Apache-2.0
+
+//! End-to-end tests against the real `cairnflow` runtime binary in both `REQUEST_RESPONSE`
+//! and `BIDI_STREAM` modes with verified request identity (`GET /identity`).
+
+use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use cairnflow::prelude::*;
+use cairnflow::{Client, ClientError};
+use serde::{Deserialize, Serialize};
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+
+fn runtime_binary() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("CAIRNFLOW_BINARY") {
+        let pb = PathBuf::from(p);
+        if pb.exists() {
+            return Some(pb);
+        }
+    }
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../..");
+    let candidate = root.join("target/debug/cairnflow");
+    if candidate.exists() {
+        Some(candidate)
+    } else if std::env::var("CAIRNFLOW_E2E_REQUIRE").as_deref() == Ok("1") {
+        panic!(
+            "missing runtime binary {}; build with `cargo build --bin cairnflow`",
+            candidate.display()
+        );
+    } else {
+        None
+    }
+}
+
+struct RunningNode {
+    child: Child,
+    url: String,
+    admin_key: String,
+    _data_dir: PathBuf,
+}
+
+impl Drop for RunningNode {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self._data_dir);
+    }
+}
+
+async fn start_runtime(bin: &PathBuf) -> RunningNode {
+    let uniq = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let data_dir = std::env::temp_dir().join(format!("cairn-rust-e2e-{uniq}"));
+    std::fs::create_dir_all(&data_dir).expect("create temp data dir");
+
+    let admin_key = format!("cf_rust_e2e_{uniq:032x}");
+    let identity_master = format!("rust-e2e-identity-master-secret-{uniq:032x}");
+
+    let mut child = Command::new(bin)
+        .args([
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--tick-interval-ms",
+            "50",
+            "--port",
+            "0",
+            "--node-id",
+            "rust-e2e",
+        ])
+        .env("CAIRNFLOW_ADMIN_KEY", &admin_key)
+        .env("CAIRNFLOW_IDENTITY_MASTER", &identity_master)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn cairnflow binary");
+
+    let stdout = child.stdout.take().expect("stdout");
+    let stderr = child.stderr.take().expect("stderr");
+
+    let (url_tx, url_rx) = oneshot::channel::<String>();
+    let url_tx = Arc::new(std::sync::Mutex::new(Some(url_tx)));
+
+    for stream in [
+        Box::new(stdout) as Box<dyn std::io::Read + Send>,
+        Box::new(stderr) as Box<dyn std::io::Read + Send>,
+    ] {
+        let tx = url_tx.clone();
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stream);
+            for line in reader.lines().map_while(Result::ok) {
+                if let Some(idx) = line.find("listening on http://") {
+                    let rest = &line[idx + "listening on ".len()..];
+                    let addr = rest.split_whitespace().next().unwrap_or(rest).to_string();
+                    if let Some(sender) = tx.lock().unwrap().take() {
+                        let _ = sender.send(addr);
+                    }
+                }
+            }
+        });
+    }
+
+    let url = tokio::time::timeout(Duration::from_secs(30), url_rx)
+        .await
+        .expect("runtime startup timeout")
+        .expect("runtime exited before listening");
+
+    let http = reqwest::Client::new();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Ok(r) = http.get(format!("{url}/health")).send().await {
+            if r.status().is_success() {
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "runtime /health did not become ready");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    RunningNode {
+        child,
+        url,
+        admin_key,
+        _data_dir: data_dir,
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct Order {
+    amount: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct Receipt {
+    receipt: String,
+    total: i64,
+}
+
+struct E2eOrders {
+    charges: Arc<AtomicUsize>,
+}
+
+#[cairnflow::object(name = "OrderService")]
+impl E2eOrders {
+    #[handler]
+    async fn submit(&self, ctx: ObjectContext<'_>, order: Order) -> HandlerResult<Receipt> {
+        if order.amount <= 0 {
+            return Err(TerminalError::with_code(400, "amount must be positive").into());
+        }
+        let total = ctx.get::<i64>("total")?.await?.unwrap_or(0);
+        ctx.sleep(Duration::from_millis(50)).await?;
+        let charges = self.charges.clone();
+        let amount = order.amount;
+        let receipt: String = ctx
+            .run("charge", move |_| async move {
+                charges.fetch_add(1, Ordering::SeqCst);
+                Ok(format!("rcpt-{amount}"))
+            })
+            .await?;
+        let next = total + order.amount;
+        ctx.set("total", &next)?;
+        Ok(Receipt {
+            receipt,
+            total: next,
+        })
+    }
+
+    #[shared]
+    async fn total(&self, ctx: SharedObjectContext<'_>) -> HandlerResult<i64> {
+        Ok(ctx.get::<i64>("total")?.await?.unwrap_or(0))
+    }
+}
+
+struct E2eSignup;
+
+#[cairnflow::workflow(name = "Signup")]
+impl E2eSignup {
+    #[main]
+    async fn run(&self, ctx: WorkflowContext<'_>, email: String) -> HandlerResult<String> {
+        let code = ctx.promise::<String>("code").get().await?;
+        Ok(format!("{email}:{code}"))
+    }
+
+    #[shared]
+    async fn verify(&self, ctx: SharedWorkflowContext<'_>, code: String) -> HandlerResult<()> {
+        ctx.promise::<String>("code").resolve(&code).await
+    }
+}
+
+async fn run_e2e_mode(bin: &PathBuf, bidi: bool) {
+    let node = start_runtime(bin).await;
+    let http = reqwest::Client::new();
+
+    // Fetch the runtime's Ed25519 request identity key ID (GET /identity).
+    let id_resp: serde_json::Value = http
+        .get(format!("{}/identity", node.url))
+        .header("authorization", format!("Bearer {}", node.admin_key))
+        .send()
+        .await
+        .expect("GET /identity")
+        .error_for_status()
+        .expect("GET /identity 200")
+        .json()
+        .await
+        .expect("parse /identity");
+
+    let kids: Vec<String> = id_resp["keys"]
+        .as_array()
+        .expect("identity keys array")
+        .iter()
+        .filter_map(|v| {
+            v.as_str()
+                .map(ToString::to_string)
+                .or_else(|| v.get("kid").and_then(|k| k.as_str()).map(ToString::to_string))
+        })
+        .collect();
+    assert!(!kids.is_empty(), "expected at least one identity kid in {id_resp}");
+
+    let charges = Arc::new(AtomicUsize::new(0));
+    let ep = Endpoint::builder()
+        .bind(E2eOrders {
+            charges: charges.clone(),
+        })
+        .bind(E2eSignup)
+        .bidi(bidi)
+        .identity_keys(kids)
+        .build()
+        .expect("build verified endpoint");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind sdk");
+    let sdk_addr = listener.local_addr().unwrap();
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = HttpServer::new(ep)
+            .serve_with_listener(listener, async move {
+                let _ = stop_rx.await;
+            })
+            .await;
+    });
+
+    // Register the Rust SDK deployment with the runtime.
+    let reg = http
+        .post(format!("{}/deployments", node.url))
+        .header("authorization", format!("Bearer {}", node.admin_key))
+        .json(&serde_json::json!({ "uri": format!("http://{sdk_addr}") }))
+        .send()
+        .await
+        .expect("POST /deployments");
+    let reg_status = reg.status();
+    let reg_body = reg.text().await.unwrap_or_default();
+    assert!(
+        reg_status.is_success(),
+        "register deployment failed ({reg_status}): {reg_body}"
+    );
+
+    // Invoke through the Rust HTTP Client!
+    eprintln!("e2e(bidi={bidi}): registered deployment at {sdk_addr}");
+    let client = Client::builder(&node.url)
+        .api_key(&node.admin_key)
+        .timeout(Duration::from_secs(15))
+        .build();
+
+    let r1: Receipt = client
+        .object("OrderService", "order-1")
+        .call_with("submit", &Order { amount: 40 }, cairnflow::InvokeOptions::new().timeout(Duration::from_secs(10)))
+        .await
+        .expect("first submit");
+    eprintln!("e2e(bidi={bidi}): r1 ok");
+    assert_eq!(
+        r1,
+        Receipt {
+            receipt: "rcpt-40".into(),
+            total: 40
+        }
+    );
+
+    let r2: Receipt = client
+        .object("OrderService", "order-1")
+        .call("submit", &Order { amount: 60 })
+        .await
+        .expect("second submit");
+    assert_eq!(
+        r2,
+        Receipt {
+            receipt: "rcpt-60".into(),
+            total: 100
+        }
+    );
+    assert_eq!(charges.load(Ordering::SeqCst), 2);
+
+    // Shared handler reads accumulated state.
+    let total: i64 = client
+        .object("OrderService", "order-1")
+        .call("total", &())
+        .await
+        .expect("shared total");
+    assert_eq!(total, 100);
+
+    // Terminal error surfaces as ClientError::InvocationFailed(400).
+    let err = client
+        .object("OrderService", "order-1")
+        .call::<_, Receipt>("submit", &Order { amount: -1 })
+        .await
+        .unwrap_err();
+    match err {
+        ClientError::InvocationFailed { code, .. } => assert_eq!(code, 400),
+        other => panic!("expected InvocationFailed(400), got {other:?}"),
+    }
+
+    // Workflow + durable promise resolved via shared handler.
+    let wf = client.workflow("Signup", "user-42");
+    let handle = wf
+        .send("run", &"alice@example.com".to_string())
+        .await
+        .expect("start workflow");
+    wf.call::<_, ()>("verify", &"998877".to_string())
+        .await
+        .expect("verify promise");
+    let wf_out: String = handle
+        .attach(Some(Duration::from_secs(10)))
+        .await
+        .expect("attach workflow");
+    assert_eq!(wf_out, "alice@example.com:998877");
+
+    let _ = stop_tx.send(());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_real_runtime_rr_and_bidi() {
+    let Some(bin) = runtime_binary() else {
+        eprintln!("skipping e2e_real_runtime_rr_and_bidi: target/debug/cairnflow not built");
+        return;
+    };
+    run_e2e_mode(&bin, false).await;
+    run_e2e_mode(&bin, true).await;
+}

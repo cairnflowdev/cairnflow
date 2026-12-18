@@ -13,7 +13,9 @@ AWS Lambda adapter; `BIDI_STREAM` traces need the SDK's `bidi` extra, `h2`). Go 
 `sdk/go/conformance_test.go` (`go test ./...` in `sdk/go`: every trace, h2c for `BIDI_STREAM`
 from the standard library; every trace below wire 6 also against the SDK pinned to its version;
 `REQUEST_RESPONSE` traces whose connections carry no `replay` field also through the AWS Lambda
-adapter).
+adapter). Rust runner: `sdk/rust/crates/cairnflow/tests/conformance.rs` (`cargo test --workspace`
+in `sdk/rust`: every trace over HTTP/1.1, h2c for `BIDI_STREAM`, pinned older wire versions, and
+the AWS Lambda adapter).
 
 ## Where the traces come from
 

@@ -1,0 +1,28 @@
+# Copyright (c) The Cairnflow Authors
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "cairnflow-core"
+description = "Turn execution engine, deterministic executor, replay cache, segmented values, and identity verification for the Cairnflow Rust SDK."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+base64 = { workspace = true }
+bytes = { workspace = true }
+cairnflow-wire = { workspace = true }
+futures = { workspace = true }
+prost = { workspace = true }
+rand_core = { workspace = true }
+ring = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-exclude = ["vendor"]
+exclude = ["vendor", "sdk/rust"]
 members = ["crates/cairn-engine", "crates/cairn-query", "crates/cairn-lifecycle", "crates/cairn-model", "crates/cairn-protocol", "crates/cairn-runtime", "crates/cairn-schedule", "crates/cairn-server", "crates/cairn-split", "crates/cairn-store", "crates/cairn-ui"]
 
 [workspace.package]

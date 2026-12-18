@@ -1,0 +1,22 @@
+# Copyright (c) The Cairnflow Authors
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "cairnflow-test"
+description = "In-process test harness for Cairnflow Rust SDK handlers."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+bytes = { workspace = true }
+cairnflow = { workspace = true }
+cairnflow-core = { workspace = true }
+cairnflow-wire = { workspace = true }
+prost = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }

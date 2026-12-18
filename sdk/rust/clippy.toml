@@ -1,0 +1,6 @@
+# Copyright (c) The Cairnflow Authors
+# SPDX-License-Identifier: Apache-2.0
+
+# Standalone clippy configuration for the Apache-2.0 Rust SDK workspace,
+# overriding the parent engine's clippy.toml (which points at internal `cairn_store`).
+msrv = "1.80.0"

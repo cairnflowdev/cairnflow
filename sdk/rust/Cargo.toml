@@ -1,0 +1,55 @@
+# Copyright (c) The Cairnflow Authors
+# SPDX-License-Identifier: Apache-2.0
+
+[workspace]
+resolver = "2"
+members = [
+    "crates/cairnflow-wire",
+    "crates/cairnflow-core",
+    "crates/cairnflow-macros",
+    "crates/cairnflow",
+    "crates/cairnflow-test",
+    "examples/orderservice",
+]
+
+[workspace.package]
+version = "0.1.0-beta.2"
+edition = "2021"
+rust-version = "1.80"
+license = "Apache-2.0"
+repository = "https://github.com/cairnflowdev/cairnflow"
+homepage = "https://github.com/cairnflowdev/cairnflow"
+
+[workspace.dependencies]
+base64 = "0.22"
+bytes = "1"
+flate2 = "1"
+futures = "0.3"
+http = "1"
+http-body = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "http2", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio", "http1", "http2", "server-auto", "server-graceful"] }
+proc-macro2 = "1"
+proptest = { version = "1", default-features = false, features = ["std"] }
+prost = "0.14"
+prost-build = "0.14"
+quote = "1"
+rand_core = "0.6"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "stream", "gzip"] }
+ring = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+syn = { version = "2", features = ["full", "extra-traits"] }
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "net", "signal", "io-util"] }
+tower = "0.5"
+tracing = "0.1"
+url = "2"
+
+cairnflow-wire = { version = "0.1.0-beta.2", path = "crates/cairnflow-wire" }
+cairnflow-core = { version = "0.1.0-beta.2", path = "crates/cairnflow-core" }
+cairnflow-macros = { version = "0.1.0-beta.2", path = "crates/cairnflow-macros" }
+cairnflow = { version = "0.1.0-beta.2", path = "crates/cairnflow" }
+cairnflow-test = { version = "0.1.0-beta.2", path = "crates/cairnflow-test" }
