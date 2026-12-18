@@ -1,0 +1,15 @@
+# Copyright (c) The Cairnflow Authors
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "orderservice"
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cairnflow = { workspace = true }
+serde = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }

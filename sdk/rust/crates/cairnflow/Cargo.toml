@@ -1,0 +1,45 @@
+# Copyright (c) The Cairnflow Authors
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "cairnflow"
+description = "Rust SDK for Cairnflow durable execution."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[features]
+default = ["server", "client", "macros"]
+server = ["dep:hyper", "dep:hyper-util", "dep:http", "dep:http-body", "dep:http-body-util", "dep:tower", "dep:flate2"]
+client = ["dep:reqwest", "dep:http", "dep:futures", "dep:url"]
+macros = ["dep:cairnflow-macros"]
+lambda = ["server"]
+
+[dependencies]
+base64 = { workspace = true }
+bytes = { workspace = true }
+cairnflow-core = { workspace = true }
+cairnflow-macros = { workspace = true, optional = true }
+cairnflow-wire = { workspace = true }
+flate2 = { workspace = true, optional = true }
+futures = { workspace = true, optional = true }
+http = { workspace = true, optional = true }
+http-body = { workspace = true, optional = true }
+http-body-util = { workspace = true, optional = true }
+hyper = { workspace = true, optional = true }
+hyper-util = { workspace = true, optional = true }
+prost = { workspace = true }
+rand_core = { workspace = true }
+reqwest = { workspace = true, optional = true }
+ring = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tower = { workspace = true, optional = true }
+tracing = { workspace = true }
+url = { workspace = true, optional = true }

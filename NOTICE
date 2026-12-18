@@ -10,8 +10,8 @@ Restate service protocol
 https://github.com/restatedev/service-protocol
 
 Used in: crates/cairn-protocol/proto/protocol.proto (derived from
-dev/restate/service/protocol.proto; modified), and the copy of that file in
-docs/protocol-v1.md section 7.
+dev/restate/service/protocol.proto; modified), sdk/rust/crates/cairnflow-wire/proto/protocol.proto,
+and the copy of that file in docs/protocol-v1.md section 7.
 
 The license of the Restate service protocol, verbatim:
 
