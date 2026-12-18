@@ -818,8 +818,8 @@ async fn p1_6_client_retries_504_handles_429_throttled_and_decodes_crlf_utf8_sse
                                         .body(Full::new(Bytes::from_static(br#"{"id":"inv-99","status":"completed","output":"\"ok\""}"#)))
                                         .unwrap()
                                 } else if path == "/invocations/inv-99/streams/ui" {
-                                    // CRLF delimiters + multi-byte UTF-8 ("café 🚀 日本語")
-                                    let body = "event: record\r\ndata: {\"offset\":0,\"data\":\"café 🚀 日本語\"}\r\n\r\nevent: end\r\ndata: {\"next\":1}\r\n\r\n";
+                                    // CRLF delimiters + multi-byte UTF-8 (2-, 3-, and 4-byte sequences)
+                                    let body = "event: record\r\ndata: {\"offset\":0,\"data\":\"caf\u{00e9} \u{1F680} \u{65E5}\u{672C}\u{8A9E}\"}\r\n\r\nevent: end\r\ndata: {\"next\":1}\r\n\r\n";
                                     Response::builder()
                                         .status(200)
                                         .header("content-type", "text/event-stream")
@@ -862,7 +862,7 @@ async fn p1_6_client_retries_504_handles_429_throttled_and_decodes_crlf_utf8_sse
     assert_eq!(events[0].kind, "record");
     assert_eq!(
         events[0].data.as_ref().and_then(|v| v.as_str()),
-        Some("café 🚀 日本語")
+        Some("caf\u{00e9} \u{1F680} \u{65E5}\u{672C}\u{8A9E}")
     );
     assert_eq!(events[1].kind, "end");
 
@@ -993,8 +993,8 @@ async fn r2_p0_1_sse_clean_eof_terminates_bounded_and_handles_split_utf8_chunks(
                         }
                         let attempt = reqs_srv.fetch_add(1, Ordering::SeqCst);
                         if attempt == 0 {
-                            let payload = "event: record\r\ndata: {\"offset\":0,\"data\":\"café 🚀\"}\r\n\r\n".as_bytes();
-                            // Split right inside the 4-byte rocket emoji!
+                            let payload = "event: record\r\ndata: {\"offset\":0,\"data\":\"caf\u{00e9} \u{1F680}\"}\r\n\r\n".as_bytes();
+                            // Split right inside the 4-byte rocket emoji (F0 9F 9A 80)!
                             let split_at = payload.iter().position(|&b| b == 0xF0).unwrap() + 2;
                             let part1 = &payload[..split_at];
                             let part2 = &payload[split_at..];
@@ -1034,7 +1034,7 @@ async fn r2_p0_1_sse_clean_eof_terminates_bounded_and_handles_split_utf8_chunks(
     assert_eq!(events.len(), 1);
     assert_eq!(
         events[0].data.as_ref().and_then(|v| v.as_str()),
-        Some("café 🚀"),
+        Some("caf\u{00e9} \u{1F680}"),
         "split 4-byte UTF-8 emoji must decode intact"
     );
     assert!(saw_from.load(Ordering::SeqCst) >= 1, "reconnect must pass ?from=1");
