@@ -74,7 +74,7 @@ pub fn invocation_content_type(wire_version: u32) -> &'static str {
 ///
 /// Accepts **both**: a valid v1 SDK returns v1 even when we sent v2 down, and
 /// refusing it would refuse a correctly running deployment.
-fn known_invocation_type(header: &str) -> bool {
+pub(crate) fn known_invocation_type(header: &str) -> bool {
     let media = header.split(';').next().unwrap_or("").trim();
     [
         INVOCATION_V1,
@@ -110,6 +110,8 @@ pub struct Clients {
     /// The issuer of segment read URLs for SDK v6. Default `inline`: the shell
     /// assembles values as before.
     pub values: std::sync::Arc<crate::value_urls::ValueUrls>,
+    /// Connected pull-mode workers and 1-hop cluster proxy (RFC 0009).
+    pub tunnels: crate::tunnel::TunnelPool,
 }
 
 impl Default for Clients {
@@ -156,21 +158,30 @@ impl Signing<'_> {
                 None => h.to_string(),
             })
         });
-        // A fresh nonce per request: two requests of the same turn in the same
-        // second (two quick resumes of a paused BIDI invocation, a resend) must
-        // not carry the same JWT — a verifying SDK opens one stream per JWT.
-        let bound = crate::identity::Bound {
-            host: host.as_deref(),
-            body,
-            nonce: Some(crate::identity::fresh_nonce()),
-        };
-        for (k, v) in self
-            .identity
-            .headers(self.tenant, &aud, self.jti, self.now_ms, bound)
-        {
+        for (k, v) in self.headers(&aud, host.as_deref(), body) {
             req = req.header(k, v);
         }
         req
+    }
+
+    /// Computes request-identity headers for `path` and optional `host`/`body` (shared with
+    /// [`crate::tunnel::TunnelPool`]).
+    pub(crate) fn headers(
+        &self,
+        path: &str,
+        host: Option<&str>,
+        body: Option<&[u8]>,
+    ) -> Vec<(&'static str, String)> {
+        if !self.identity.signs() {
+            return Vec::new();
+        }
+        let bound = crate::identity::Bound {
+            host,
+            body,
+            nonce: Some(crate::identity::fresh_nonce()),
+        };
+        self.identity
+            .headers(self.tenant, path, self.jti, self.now_ms, bound)
     }
 }
 
@@ -210,6 +221,11 @@ impl Clients {
         self
     }
 
+    pub fn with_tunnels(mut self, tunnels: crate::tunnel::TunnelPool) -> Self {
+        self.tunnels = tunnels;
+        self
+    }
+
     pub fn new(
         policy: std::sync::Arc<crate::egress::EgressPolicy>,
         identity: crate::identity::Identity,
@@ -219,6 +235,7 @@ impl Clients {
             bidi: crate::egress::TenantHttp::h2c(policy),
             identity,
             values: Default::default(),
+            tunnels: crate::tunnel::TunnelPool::new(),
         }
     }
 }
@@ -412,6 +429,58 @@ pub struct RrReply {
     pub affinity: Affinity,
 }
 
+/// Dispatches a `REQUEST_RESPONSE` turn to either a pull-mode worker tunnel (`pull://`)
+/// or a standard HTTP push deployment.
+#[allow(clippy::too_many_arguments)]
+pub async fn call_deployment(
+    clients: &Clients,
+    deployment: &crate::discovery::Deployment,
+    service: &str,
+    handler: &str,
+    body: Bytes,
+    signing: Option<Signing<'_>>,
+    tenant: Option<&cairn_store::TenantId>,
+    metered: Option<&str>,
+    gzip: bool,
+    affinity: &Affinity,
+    released: &Released,
+) -> Result<RrReply, InvokeError> {
+    if let Some(pool) = crate::tunnel::pull_pool_name(&deployment.endpoint) {
+        return clients
+            .tunnels
+            .call_rr(
+                &deployment.tenant,
+                &deployment.id,
+                pool,
+                service,
+                handler,
+                deployment.wire_version,
+                body,
+                signing,
+                metered,
+                gzip,
+                affinity,
+                true,
+            )
+            .await;
+    }
+    call(
+        &clients.http,
+        &deployment.endpoint,
+        service,
+        handler,
+        deployment.wire_version,
+        body,
+        signing,
+        tenant,
+        metered,
+        gzip,
+        affinity,
+        released,
+    )
+    .await
+}
+
 /// `POST {endpoint}/invoke/{service}/{handler}` — the turn layer's
 /// `REQUEST_RESPONSE` turn: like [`call_detached`] plus outgoing affinity and
 /// the v5 part of the response.
@@ -549,19 +618,17 @@ async fn call_rr(
 
     let status = resp.status();
     cairn_store::probe::mark("sdk.open_done", u64::from(status.as_u16()));
+    let headers = resp.headers().clone();
     if status == reqwest::StatusCode::CONFLICT
-        && resp
-            .headers()
+        && headers
             .get(REPLAY_HEADER)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.trim().eq_ignore_ascii_case(REPLAY_MISS))
     {
-        let held = resp
-            .headers()
+        let held = headers
             .get(REPLAY_HELD_HEADER)
             .and_then(|v| v.to_str().ok())
             .and_then(parse_held);
-        // A miss body is empty per the protocol; read it (capped) so the connection can be reused.
         let _ = error_body(resp).await;
         return Err(InvokeError::ReplayMiss { held });
     }
@@ -571,9 +638,44 @@ async fn call_rr(
             body: error_body(resp).await,
         });
     }
+    let raw_body = read_capped(resp, RESPONSE_BODY_MAX).await?;
+    parse_rr_response(status, &headers, raw_body, gzip, metered).await
+}
 
-    let ct = resp
-        .headers()
+/// Parses a `REQUEST_RESPONSE` HTTP response (status, replay-miss/affinity headers, gzip,
+/// metering, and wire frames). Shared between push HTTP and pull tunnels.
+pub(crate) async fn parse_rr_response(
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+    raw_body: Bytes,
+    gzip: bool,
+    metered: Option<&str>,
+) -> Result<RrReply, InvokeError> {
+    if status == reqwest::StatusCode::CONFLICT
+        && headers
+            .get(REPLAY_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case(REPLAY_MISS))
+    {
+        let held = headers
+            .get(REPLAY_HELD_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_held);
+        return Err(InvokeError::ReplayMiss { held });
+    }
+    if !status.is_success() {
+        let truncated = if raw_body.len() > 4096 {
+            &raw_body[..4096]
+        } else {
+            &raw_body[..]
+        };
+        return Err(InvokeError::Status {
+            status: status.as_u16(),
+            body: String::from_utf8_lossy(truncated).into_owned(),
+        });
+    }
+
+    let ct = headers
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
@@ -582,8 +684,7 @@ async fn call_rr(
         return Err(InvokeError::WrongContentType(ct));
     }
 
-    let encoding = resp
-        .headers()
+    let encoding = headers
         .get(reqwest::header::CONTENT_ENCODING)
         .map(|v| v.to_str().unwrap_or("?").trim().to_ascii_lowercase());
     let gzipped = match encoding.as_deref() {
@@ -596,34 +697,31 @@ async fn call_rr(
             )))
         }
     };
-    let cache = resp
-        .headers()
+    let cache = headers
         .get(REPLAY_CACHE_HEADER)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.trim().parse::<u32>().ok())
         .filter(|k| *k > 0);
     let affinity = Affinity {
         cookie: crate::turn::replay::cookie_of(
-            resp.headers()
+            headers
                 .get_all(reqwest::header::SET_COOKIE)
                 .iter()
                 .filter_map(|v| v.to_str().ok()),
         ),
-        fly: resp
-            .headers()
+        fly: headers
             .get(AFFINITY_HEADER)
             .and_then(|v| v.to_str().ok())
             .and_then(crate::turn::replay::fly_of),
     };
-    let body = read_capped(resp, RESPONSE_BODY_MAX).await?;
-    crate::metrics::sdk::add_bytes(Rr, FromSdk, body.len());
+    crate::metrics::sdk::add_bytes(Rr, FromSdk, raw_body.len());
     if let Some(t) = metered {
-        crate::metering::sdk_bytes(t, 0, body.len() as u64);
+        crate::metering::sdk_bytes(t, 0, raw_body.len() as u64);
     }
     let body = if gzipped {
-        gunzip_off_engine(body, RESPONSE_BODY_MAX).await?
+        gunzip_off_engine(raw_body, RESPONSE_BODY_MAX).await?
     } else {
-        body
+        raw_body
     };
     Ok(RrReply {
         frames: decode_stream(body)?,
@@ -633,7 +731,7 @@ async fn call_rr(
 }
 
 /// The `accept-encoding`/`content-encoding` value for RR body compression.
-const GZIP: &str = "gzip";
+pub(crate) const GZIP: &str = "gzip";
 
 /// RR request bodies smaller than this go uncompressed. A threshold like 4 MiB
 /// would suit Lambda's payload cap; the goal here is egress bytes, and replay
@@ -660,7 +758,7 @@ const DEFLATE_MAX_RATIO: usize = 1032;
 /// [`compress`] of `body`, on a blocking thread when the body is at least
 /// [`RR_OFFLOAD_MIN`] bytes. `Ok(gzip)` or `Err(body)` (send uncompressed — as
 /// when [`compress`] returns `None`).
-async fn compress_off_engine(body: Bytes) -> Result<Bytes, Bytes> {
+pub(crate) async fn compress_off_engine(body: Bytes) -> Result<Bytes, Bytes> {
     if body.len() < RR_OFFLOAD_MIN {
         return compress(&body).ok_or(body);
     }
@@ -792,7 +890,10 @@ pub fn gunzip_capped(body: &[u8], max: usize) -> Result<Bytes, InvokeError> {
 /// `discovery::discover`): a declared `Content-Length` over it ⇒ refused before
 /// reading; a streamed body over it ⇒ stop reading at the chunk that crosses
 /// and drop the connection.
-async fn read_capped(mut resp: reqwest::Response, max: usize) -> Result<Bytes, InvokeError> {
+pub(crate) async fn read_capped(
+    mut resp: reqwest::Response,
+    max: usize,
+) -> Result<Bytes, InvokeError> {
     if resp.content_length().is_some_and(|n| n > max as u64) {
         return Err(InvokeError::TooLarge(max));
     }
@@ -833,7 +934,7 @@ async fn error_body(mut resp: reqwest::Response) -> String {
 /// unbounded, a slow-reading SDK would only make the runtime's buffer grow
 /// until RAM runs out, instead of slowing the engine down — and slowing the
 /// engine down is exactly what we want.
-const BIDI_QUEUE: usize = 16;
+pub(crate) const BIDI_QUEUE: usize = 16;
 
 /// The open request body to the SDK: a byte queue the turn pushes into.
 ///
@@ -926,7 +1027,7 @@ pub const BIDI_CLOSE_GRACE: std::time::Duration = std::time::Duration::from_secs
 pub struct BidiSession {
     /// `None` only after `drop` has closed the runtime's half.
     to_sdk: Option<tokio::sync::mpsc::Sender<Bytes>>,
-    from_sdk: Pin<Box<dyn futures_core::Stream<Item = reqwest::Result<Bytes>> + Send>>,
+    from_sdk: Pin<Box<dyn futures_core::Stream<Item = Result<Bytes, String>> + Send>>,
     buf: BytesMut,
     dec: FrameDecoder,
     /// The stream has ended (seen in [`Self::buffered`]) — do not poll a
@@ -936,6 +1037,22 @@ pub struct BidiSession {
 }
 
 impl BidiSession {
+    /// Constructs a [`BidiSession`] from transport-agnostic send/receive channels
+    /// (shared with [`crate::tunnel::TunnelPool`]).
+    pub(crate) fn from_parts(
+        to_sdk: tokio::sync::mpsc::Sender<Bytes>,
+        from_sdk: Pin<Box<dyn futures_core::Stream<Item = Result<Bytes, String>> + Send>>,
+        metered: Option<&str>,
+    ) -> Self {
+        Self {
+            to_sdk: Some(to_sdk),
+            from_sdk,
+            buf: BytesMut::new(),
+            dec: FrameDecoder::new(),
+            ended: false,
+            tally: Tally::new(metered),
+        }
+    }
     /// Pushes messages down to the SDK. An empty list is a no-op, not an empty write.
     ///
     /// `_released`: only callable while the engine is released — see
@@ -1058,7 +1175,7 @@ impl Drop for BidiSession {
         };
         let mut from_sdk = std::mem::replace(
             &mut self.from_sdk,
-            Box::pin(futures::stream::empty::<reqwest::Result<Bytes>>()),
+            Box::pin(futures::stream::empty::<Result<Bytes, String>>()),
         );
         let tally = self.tally.clone();
         rt.spawn(async move {
@@ -1086,6 +1203,52 @@ impl Drop for BidiSession {
             }
         });
     }
+}
+
+/// Dispatches a `BIDI_STREAM` turn to either a pull-mode worker tunnel (`pull://`)
+/// or a standard h2c push deployment.
+#[allow(clippy::too_many_arguments)]
+pub async fn open_bidi_deployment(
+    clients: &Clients,
+    deployment: &crate::discovery::Deployment,
+    service: &str,
+    handler: &str,
+    opening: Bytes,
+    signing: Option<Signing<'_>>,
+    tenant: Option<&cairn_store::TenantId>,
+    metered: Option<&str>,
+    released: &Released,
+) -> Result<BidiSession, InvokeError> {
+    if let Some(pool) = crate::tunnel::pull_pool_name(&deployment.endpoint) {
+        return clients
+            .tunnels
+            .open_bidi(
+                &deployment.tenant,
+                &deployment.id,
+                pool,
+                service,
+                handler,
+                deployment.wire_version,
+                opening,
+                signing,
+                metered,
+                true,
+            )
+            .await;
+    }
+    open_bidi(
+        &clients.bidi,
+        &deployment.endpoint,
+        service,
+        handler,
+        deployment.wire_version,
+        opening,
+        signing,
+        tenant,
+        metered,
+        released,
+    )
+    .await
 }
 
 /// Opens a `BIDI_STREAM` turn: `POST {endpoint}/invoke/{service}/{handler}`
@@ -1164,7 +1327,9 @@ pub async fn open_bidi(
 
     Ok(BidiSession {
         to_sdk: Some(tx),
-        from_sdk: Box::pin(resp.bytes_stream()),
+        from_sdk: Box::pin(futures::TryStreamExt::map_err(resp.bytes_stream(), |e| {
+            e.to_string()
+        })),
         buf: BytesMut::new(),
         dec: FrameDecoder::new(),
         ended: false,
@@ -1529,7 +1694,7 @@ mod tests {
             name: String::new(),
         })]);
         let n = (64usize << 20) / frame.len();
-        let chunks: Vec<reqwest::Result<Bytes>> = (0..n).map(|_| Ok(frame.clone())).collect();
+        let chunks: Vec<Result<Bytes, String>> = (0..n).map(|_| Ok(frame.clone())).collect();
         let mut session = BidiSession {
             to_sdk: None,
             from_sdk: Box::pin(futures::StreamExt::chain(

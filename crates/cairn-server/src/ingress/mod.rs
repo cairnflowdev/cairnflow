@@ -89,6 +89,8 @@ pub use queues::{
 mod identity;
 // The cell's OIDC relying party configuration.
 mod oidc;
+// Pull-mode workers (RFC 0009).
+mod workers;
 
 /// Shared ingress application state.
 ///
@@ -242,6 +244,8 @@ pub struct AppStateInner {
     extra_audit: Option<crate::audit::ExtraAuditClass>,
     /// Active node extensions (for `/metrics` rendering).
     extensions: Vec<Arc<dyn crate::ext::NodeExtension>>,
+    /// Pull-mode worker reverse tunnels (RFC 0009), shared with [`crate::invoker::Clients`].
+    tunnels: crate::tunnel::TunnelPool,
 }
 
 impl AppState {
@@ -358,7 +362,14 @@ impl AppState {
             extra_internal: Vec::new(),
             extra_audit: None,
             extensions: Vec::new(),
+            tunnels: crate::tunnel::TunnelPool::new(),
         }))
+    }
+
+    /// Attaches the node-wide pull-mode worker [`crate::tunnel::TunnelPool`].
+    pub fn with_tunnels(mut self, tunnels: crate::tunnel::TunnelPool) -> Self {
+        self.inner_mut().tunnels = tunnels;
+        self
     }
 
     /// Attaches extension routers, audit classifiers, and metric hooks.
@@ -897,6 +908,7 @@ pub fn router(state: AppState) -> HttpRouter {
         .route("/tenant", get(get_tenant))
         .route("/audit", get(audit::get_audit))
         .route("/deployments", post(register).get(list_deployments))
+        .route("/workers/connect", get(workers::connect_worker))
         .route(
             "/deployments/{id}",
             get(get_deployment).delete(delete_deployment),
@@ -1282,6 +1294,12 @@ pub fn internal_router(state: AppState) -> HttpRouter {
             "/internal/ranges/merge-facts",
             get(range_load::internal_merge_facts),
         )
+        .route(
+            "/internal/pull/workers",
+            get(workers::internal_pull_workers),
+        )
+        .route("/internal/pull/rr", post(workers::internal_pull_rr))
+        .route("/internal/pull/bidi", get(workers::internal_pull_bidi))
         .with_state(state);
     for extra in extra_internal {
         router = router.merge(extra);

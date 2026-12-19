@@ -59,6 +59,7 @@ pub const RESERVED: &[&str] = &[
     "tenant",
     "values",
     "vqueues",
+    "workers",
     "workflow",
 ];
 

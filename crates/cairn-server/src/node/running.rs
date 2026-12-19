@@ -129,6 +129,8 @@ pub struct RunningNode {
     pub(super) extensions: Vec<Arc<dyn crate::ext::NodeExtension>>,
     /// Shutdown signal observed by extensions via `ExtensionContext::shutdown`.
     pub(super) ext_shutdown: tokio::sync::watch::Sender<bool>,
+    /// Pull-mode worker reverse tunnel pool — closed and drained on shutdown.
+    pub(super) tunnels: crate::tunnel::TunnelPool,
 }
 
 /// Wait limit for each shutdown step. Shutdown is cleanup, not a place
@@ -141,6 +143,7 @@ pub(super) const SHUTDOWN_STEP: Duration = Duration::from_secs(5);
 /// closes the command channels and the engine threads end on their own.
 impl Drop for RunningNode {
     fn drop(&mut self) {
+        self.tunnels.trigger_shutdown();
         if let Some(server) = self.server.take() {
             server.abort();
         }
@@ -190,6 +193,9 @@ impl RunningNode {
         if let Some(tx) = self.stop_server.take() {
             let _ = tx.send(());
         }
+        // Signal all pull worker tunnels to stop taking new turns and close once idle so
+        // workers immediately reconnect to surviving nodes (RFC 0009 §5).
+        self.tunnels.trigger_shutdown();
         // Notify extensions and await all of them concurrently under ONE shared
         // SHUTDOWN_STEP budget before sealing engines and closing the cluster session.
         let _ = self.ext_shutdown.send(true);
@@ -267,6 +273,9 @@ impl RunningNode {
                 let _ = server.await;
             }
         }
+        // Ensure all upgraded pull-worker sessions and internal BIDI bridges have closed and
+        // released their `AppState` clones cleanly.
+        self.tunnels.shutdown(SHUTDOWN_STEP).await;
         if let Some(cache) = self.disk_cache.take() {
             cache.release_lock();
         }

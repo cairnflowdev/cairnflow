@@ -1,0 +1,1824 @@
+// Copyright (c) The Cairnflow Authors
+// SPDX-License-Identifier: BUSL-1.1
+//! Pull-mode worker reverse tunnel (RFC 0009): HTTP/2-over-WebSocket (`cairnflow.pull.v1`).
+//!
+//! Workers behind NAT, firewalls, or local development laptops initiate an outbound
+//! WebSocket to `GET /workers/connect?pool=<name>`. Once upgraded, HTTP/2 roles are
+//! reversed on the WebSocket binary stream:
+//!
+//! - The **worker** runs an HTTP/2 server (`GET /discover`, `POST /invoke/{service}/{handler}`).
+//! - This **node** runs an HTTP/2 client (`hyper::client::conn::http2`), multiplexing both
+//!   `REQUEST_RESPONSE` and `BIDI_STREAM` turns with full flow control and PING keepalives.
+//!
+//! In a multi-node cluster, if a range leader has no local worker connected for
+//! `(tenant, deployment_id)`, [`TunnelPool`] locates peers holding one via
+//! `GET /internal/pull/workers` and proxies the turn in **one** signed internal hop
+//! (`POST /internal/pull/rr` or `GET /internal/pull/bidi`).
+
+use {
+    crate::{
+        auth::ClusterSecret,
+        discovery::{self, Deployment, DiscoveryError, DISCOVERY_BODY_MAX, DISCOVERY_TIMEOUT},
+        identity,
+        invoker::{
+            self, Affinity, BidiSession, InvokeError, RrReply, Signing, BIDI_HEADERS_TIMEOUT,
+            RESPONSE_BODY_MAX,
+        },
+        metrics::sdk::{Dir::*, Mode::*},
+        routing::RoutingTable,
+    },
+    axum::{
+        extract::ws::{Message as WsMessage, WebSocket},
+        http::{header, HeaderMap, Request, StatusCode},
+    },
+    bytes::{Bytes, BytesMut},
+    futures::{Sink, SinkExt, Stream, StreamExt},
+    http_body_util::{BodyExt, Full},
+    hyper::body::{Body as HttpBody, Frame as BodyFrame, Incoming},
+    hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer},
+    serde::{Deserialize, Serialize},
+    std::{
+        collections::{BTreeMap, BTreeSet},
+        pin::Pin,
+        sync::{
+            atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+            Arc, Mutex, RwLock,
+        },
+        task::{Context, Poll},
+        time::Duration,
+    },
+    tokio::{
+        io::{AsyncRead, AsyncWrite, ReadBuf},
+        sync::{mpsc, watch, Notify},
+    },
+};
+
+/// URI scheme for pull-mode deployments stored in `Deployment::endpoint`.
+pub const PULL_SCHEME: &str = "pull://";
+
+/// WebSocket subprotocol negotiated on `GET /workers/connect`.
+pub const PULL_SUBPROTOCOL: &str = "cairnflow.pull.v1";
+
+/// Default concurrency limit advertised by a worker when `x-cairn-max-concurrency` is absent.
+pub const DEFAULT_MAX_CONCURRENCY: usize = 100;
+
+/// Upper bound on `x-cairn-max-concurrency` accepted per worker connection.
+pub const MAX_WORKER_CONCURRENCY: usize = 4_096;
+
+/// Tight WebSocket frame/message bounds for `GET /workers/connect` (HTTP/2 frames are small,
+/// typically <= 16 KiB; capping WS frames prevents memory amplification before H2 flow control).
+pub const WS_MAX_FRAME_SIZE: usize = 256 << 10;
+pub const WS_MAX_MESSAGE_SIZE: usize = 1 << 20;
+pub const WS_MAX_WRITE_BUFFER_SIZE: usize = 512 << 10;
+
+/// Maximum binary payload written per WebSocket frame by [`WsByteStream`].
+const WS_WRITE_CHUNK: usize = 64 << 10;
+
+/// Internal header set by `/internal/pull/rr` when the error originated at the proxy hop
+/// rather than the worker SDK (`"transport"` or `"too_large"`).
+pub(crate) const INTERNAL_PULL_PROXY_ERR_HEADER: &str = "x-cairn-pull-proxy-err";
+pub(crate) const INTERNAL_PULL_PROXY_ERR_TRANSPORT: &str = "transport";
+pub(crate) const INTERNAL_PULL_PROXY_ERR_TOO_LARGE: &str = "too_large";
+
+/// Control text frame sent over `/internal/pull/bidi` to signal HTTP/2 request half-close
+/// without tearing down the WebSocket (so the worker's response drains without `RST_STREAM`).
+pub(crate) const INTERNAL_BIDI_END_STREAM: &str = "END_STREAM";
+
+/// First control frame sent back by `/internal/pull/bidi` after opening the stream on the worker.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum InternalBidiOpenReply {
+    Ok,
+    Status { status: u16, body: String },
+    WrongContentType { content_type: String },
+    NoResponseHeaders { url: String },
+    Transport { message: String },
+}
+
+impl InternalBidiOpenReply {
+    pub(crate) fn from_error(err: &InvokeError) -> Self {
+        match err {
+            InvokeError::Status { status, body } => Self::Status {
+                status: *status,
+                body: body.clone(),
+            },
+            InvokeError::WrongContentType(ct) => Self::WrongContentType {
+                content_type: ct.clone(),
+            },
+            InvokeError::NoResponseHeaders { url } => Self::NoResponseHeaders { url: url.clone() },
+            other => Self::Transport {
+                message: other.to_string(),
+            },
+        }
+    }
+
+    fn into_result(self) -> Result<(), InvokeError> {
+        match self {
+            Self::Ok => Ok(()),
+            Self::Status { status, body } => Err(InvokeError::Status { status, body }),
+            Self::WrongContentType { content_type } => {
+                Err(InvokeError::WrongContentType(content_type))
+            }
+            Self::NoResponseHeaders { url } => Err(InvokeError::NoResponseHeaders { url }),
+            Self::Transport { message } => Err(InvokeError::Transport(message)),
+        }
+    }
+}
+
+/// HTTP/2 PING interval on idle/active worker tunnels to detect dead TCP connections.
+const H2_PING_INTERVAL: Duration = Duration::from_secs(20);
+const H2_PING_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// TTL for the in-memory cache of peer nodes holding pull workers.
+const PEER_CACHE_TTL: Duration = Duration::from_secs(2);
+const PEER_QUERY_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Returns `true` when `endpoint` is a pull-mode deployment URI (`pull://<pool>`).
+pub fn is_pull_endpoint(endpoint: &str) -> bool {
+    endpoint.starts_with(PULL_SCHEME)
+}
+
+/// Canonical deployment endpoint string for a pull worker pool.
+pub fn pull_endpoint(pool: &str) -> String {
+    format!("{PULL_SCHEME}{pool}")
+}
+
+/// Extracts the pool name from a `pull://<pool>` endpoint.
+pub fn pull_pool_name(endpoint: &str) -> Option<&str> {
+    endpoint
+        .strip_prefix(PULL_SCHEME)
+        .map(|s| s.trim_end_matches('/'))
+        .filter(|s| !s.is_empty())
+}
+
+/// Virtual HTTP/2 `:authority` / `Host` used inside a pull tunnel (also signed in Ed25519 JWTs).
+pub fn pull_host(pool: &str) -> String {
+    format!("pull.{pool}")
+}
+
+/// Validates a pull worker pool name (1–128 ASCII chars in `[A-Za-z0-9._-]`).
+pub fn validate_pool_name(pool: &str) -> Result<(), &'static str> {
+    if pool.is_empty() || pool.len() > 128 {
+        return Err("pool name must be between 1 and 128 characters");
+    }
+    if !pool
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err("pool name may contain only ASCII letters, digits, '.', '_' and '-'");
+    }
+    Ok(())
+}
+
+/// Copies ONLY Cairnflow Ed25519 request-identity headers into a worker-bound request.
+/// Never copies `x-cairn-timestamp` / `x-cairn-signature` / `x-cairn-content-sha256`
+/// (those carry internal `ClusterSecret` HMACs and must never be exposed to customer workers).
+fn copy_identity_headers(
+    forward_headers: &HeaderMap,
+    mut req: axum::http::request::Builder,
+) -> axum::http::request::Builder {
+    for name in [identity::SCHEME_HEADER, identity::JWT_HEADER] {
+        if let Some(v) = forward_headers.get(name) {
+            req = req.header(name, v);
+        }
+    }
+    req
+}
+
+// ── Streaming HTTP/2 request body for hyper client ────────────────────────
+
+/// Request body sent over an HTTP/2 client connection inside a pull tunnel.
+pub(crate) enum TunnelReqBody {
+    Full(Option<Bytes>),
+    Stream {
+        rx: mpsc::Receiver<Bytes>,
+        /// When `Some`, every chunk pulled onto the wire is billed to `Bidi/ToSdk`
+        /// metrics and tenant metering (including the opening `Start` batch).
+        metered: Option<String>,
+        count_metrics: bool,
+    },
+}
+
+impl TunnelReqBody {
+    fn full(bytes: Bytes) -> Self {
+        if bytes.is_empty() {
+            Self::Full(None)
+        } else {
+            Self::Full(Some(bytes))
+        }
+    }
+
+    fn stream(rx: mpsc::Receiver<Bytes>, metered: Option<&str>, count_metrics: bool) -> Self {
+        Self::Stream {
+            rx,
+            metered: metered.map(str::to_string),
+            count_metrics,
+        }
+    }
+}
+
+impl HttpBody for TunnelReqBody {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<BodyFrame<Self::Data>, Self::Error>>> {
+        match &mut *self {
+            TunnelReqBody::Full(opt) => Poll::Ready(opt.take().map(|b| Ok(BodyFrame::data(b)))),
+            TunnelReqBody::Stream {
+                rx,
+                metered,
+                count_metrics,
+            } => match rx.poll_recv(cx) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(Some(b)) => {
+                    if *count_metrics {
+                        crate::metrics::sdk::add_bytes(Bidi, ToSdk, b.len());
+                    }
+                    if let Some(t) = metered.as_deref() {
+                        crate::metering::sdk_bytes(t, b.len() as u64, 0);
+                    }
+                    Poll::Ready(Some(Ok(BodyFrame::data(b))))
+                }
+                Poll::Ready(None) => Poll::Ready(None),
+            },
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        matches!(self, TunnelReqBody::Full(None))
+    }
+}
+
+// ── WebSocket → AsyncRead + AsyncWrite adapter ────────────────────────────
+
+/// Adapts an axum [`WebSocket`] into a continuous binary byte stream for HTTP/2.
+pub(crate) struct WsByteStream {
+    ws: WebSocket,
+    read_buf: Bytes,
+    eof: bool,
+}
+
+impl WsByteStream {
+    pub(crate) fn new(ws: WebSocket) -> Self {
+        Self {
+            ws,
+            read_buf: Bytes::new(),
+            eof: false,
+        }
+    }
+}
+
+impl AsyncRead for WsByteStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if !self.read_buf.is_empty() {
+            let n = self.read_buf.len().min(buf.remaining());
+            buf.put_slice(&self.read_buf.split_to(n));
+            return Poll::Ready(Ok(()));
+        }
+        if self.eof {
+            return Poll::Ready(Ok(()));
+        }
+        loop {
+            match Pin::new(&mut self.ws).poll_next(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => {
+                    self.eof = true;
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Ready(Some(Err(e))) => {
+                    self.eof = true;
+                    return Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        e.to_string(),
+                    )));
+                }
+                Poll::Ready(Some(Ok(WsMessage::Binary(data)))) => {
+                    if data.is_empty() {
+                        continue;
+                    }
+                    let n = data.len().min(buf.remaining());
+                    buf.put_slice(&data[..n]);
+                    if n < data.len() {
+                        self.read_buf = data.slice(n..);
+                    }
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Ready(Some(Ok(WsMessage::Close(_)))) => {
+                    self.eof = true;
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Ready(Some(Ok(
+                    WsMessage::Text(_) | WsMessage::Ping(_) | WsMessage::Pong(_),
+                ))) => {
+                    continue;
+                }
+            }
+        }
+    }
+}
+
+impl AsyncWrite for WsByteStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        if data.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        match Pin::new(&mut self.ws).poll_ready(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => {
+                return Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    e.to_string(),
+                )));
+            }
+            Poll::Ready(Ok(())) => {}
+        }
+        let n = data.len().min(WS_WRITE_CHUNK);
+        let msg = WsMessage::Binary(Bytes::copy_from_slice(&data[..n]));
+        if let Err(e) = Pin::new(&mut self.ws).start_send(msg) {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                e.to_string(),
+            )));
+        }
+        Poll::Ready(Ok(n))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.ws)
+            .poll_flush(cx)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::BrokenPipe, e.to_string()))
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.ws)
+            .poll_close(cx)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::BrokenPipe, e.to_string()))
+    }
+}
+
+// ── Worker connection & pool ──────────────────────────────────────────────
+
+/// One live HTTP/2-over-WebSocket worker connection attached to a deployment.
+pub struct WorkerConn {
+    id: u64,
+    pool: String,
+    max_concurrency: usize,
+    inflight: Arc<AtomicUsize>,
+    inflight_zero: Arc<Notify>,
+    sender: hyper::client::conn::http2::SendRequest<TunnelReqBody>,
+    closed: Arc<AtomicBool>,
+}
+
+impl WorkerConn {
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn pool(&self) -> &str {
+        &self.pool
+    }
+
+    pub fn inflight(&self) -> usize {
+        self.inflight.load(Ordering::Acquire)
+    }
+
+    pub async fn wait_inflight_zero(&self) {
+        loop {
+            let notified = self.inflight_zero.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.inflight.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    pub fn mark_closed(&self) {
+        self.closed.store(true, Ordering::Release);
+    }
+
+    pub fn is_alive(&self) -> bool {
+        !self.closed.load(Ordering::Acquire) && !self.sender.is_closed()
+    }
+}
+
+pub struct InflightGuard {
+    inflight: Arc<AtomicUsize>,
+    zero: Arc<Notify>,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        if self.inflight.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.zero.notify_waiters();
+        }
+    }
+}
+
+/// Summary of connected local pull workers for one `(tenant, deployment_id)`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullWorkerSummary {
+    pub tenant: String,
+    pub deployment_id: String,
+    pub pool: String,
+    pub workers: usize,
+}
+
+struct PeerCluster {
+    node_id: String,
+    self_addr: String,
+    routing: RoutingTable,
+    session: cairn_store::Session,
+    secret: ClusterSecret,
+    http: reqwest::Client,
+    cache: Mutex<PeerCache>,
+}
+
+#[derive(Default)]
+struct PeerCache {
+    fetched_at: Option<tokio::time::Instant>,
+    /// `(tenant, deployment_id) -> Vec<internal_addr>`.
+    by_deployment: BTreeMap<(String, String), Vec<String>>,
+}
+
+type WorkerMap = BTreeMap<(String, String), Vec<Arc<WorkerConn>>>;
+type RegLockMap = BTreeMap<(String, String), std::sync::Weak<tokio::sync::Mutex<()>>>;
+
+struct TunnelPoolInner {
+    next_id: AtomicU64,
+    peer_rr: AtomicUsize,
+    /// `(tenant, deployment_id) -> live worker connections`.
+    workers: RwLock<WorkerMap>,
+    cluster: RwLock<Option<Arc<PeerCluster>>>,
+    /// Serializes `register_or_reuse_pull_deployment` per `(tenant, pool)` on this node.
+    reg_locks: Mutex<RegLockMap>,
+    /// Broadcasts node shutdown to all upgraded worker sessions and internal BIDI bridges.
+    shutdown_tx: watch::Sender<bool>,
+    /// Live upgraded tasks (`run_worker_session` + `internal_pull_bidi`).
+    active_sessions: AtomicUsize,
+    drained: Notify,
+}
+
+/// RAII tracker for an upgraded WebSocket task so [`TunnelPool::shutdown`] can await drain.
+pub struct SessionGuard {
+    pool: TunnelPool,
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        if self
+            .pool
+            .inner
+            .active_sessions
+            .fetch_sub(1, Ordering::AcqRel)
+            == 1
+        {
+            self.pool.inner.drained.notify_waiters();
+        }
+    }
+}
+
+/// Node-wide registry of connected pull-mode workers and optional 1-hop cluster proxy.
+#[derive(Clone)]
+pub struct TunnelPool {
+    inner: Arc<TunnelPoolInner>,
+}
+
+impl std::fmt::Debug for TunnelPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let total: usize = self
+            .inner
+            .workers
+            .read()
+            .map(|m| m.values().map(Vec::len).sum())
+            .unwrap_or(0);
+        f.debug_struct("TunnelPool")
+            .field("connected_workers", &total)
+            .finish()
+    }
+}
+
+impl Default for TunnelPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// RAII handle removing a worker from [`TunnelPool`] when its WebSocket closes.
+pub struct WorkerGuard {
+    pool: TunnelPool,
+    tenant: String,
+    deployment_id: String,
+    worker: Arc<WorkerConn>,
+}
+
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        self.worker.mark_closed();
+        self.pool
+            .remove_worker(&self.tenant, &self.deployment_id, self.worker.id);
+    }
+}
+
+impl TunnelPool {
+    pub fn new() -> Self {
+        let (shutdown_tx, _) = watch::channel(false);
+        Self {
+            inner: Arc::new(TunnelPoolInner {
+                next_id: AtomicU64::new(1),
+                peer_rr: AtomicUsize::new(0),
+                workers: RwLock::new(BTreeMap::new()),
+                cluster: RwLock::new(None),
+                reg_locks: Mutex::new(BTreeMap::new()),
+                shutdown_tx,
+                active_sessions: AtomicUsize::new(0),
+                drained: Notify::new(),
+            }),
+        }
+    }
+
+    /// Attaches cluster routing, membership session, and secret so [`TunnelPool`] can proxy
+    /// pull turns across nodes (including nodes currently leading 0 ranges).
+    pub fn attach_cluster(
+        &self,
+        node_id: String,
+        self_addr: String,
+        routing: RoutingTable,
+        session: cairn_store::Session,
+        secret: ClusterSecret,
+    ) {
+        let peer = Arc::new(PeerCluster {
+            node_id,
+            self_addr: self_addr.trim_end_matches('/').to_string(),
+            routing,
+            session,
+            secret,
+            http: invoker::internal_http(),
+            cache: Mutex::new(PeerCache::default()),
+        });
+        *self.inner.cluster.write().unwrap() = Some(peer);
+    }
+
+    /// Returns `true` once node shutdown has been triggered on this pool.
+    pub fn is_shutting_down(&self) -> bool {
+        *self.inner.shutdown_tx.borrow()
+    }
+
+    /// Subscribes to the node shutdown signal.
+    pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.inner.shutdown_tx.subscribe()
+    }
+
+    /// Tracks an upgraded WebSocket session until it exits.
+    pub fn track_session(&self) -> SessionGuard {
+        self.inner.active_sessions.fetch_add(1, Ordering::AcqRel);
+        SessionGuard { pool: self.clone() }
+    }
+
+    /// Serializes pull deployment registration/promotion for `(tenant, pool)` on this node.
+    pub async fn lock_registration(
+        &self,
+        tenant: &str,
+        pool: &str,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut map = self.inner.reg_locks.lock().unwrap();
+            map.retain(|_, v| v.strong_count() > 0);
+            let key = (tenant.to_string(), pool.to_string());
+            if let Some(existing) = map.get(&key).and_then(std::sync::Weak::upgrade) {
+                existing
+            } else {
+                let fresh = Arc::new(tokio::sync::Mutex::new(()));
+                map.insert(key, Arc::downgrade(&fresh));
+                fresh
+            }
+        };
+        lock.lock_owned().await
+    }
+
+    /// Signals all live worker sessions and internal BIDI bridges to close without blocking.
+    pub fn trigger_shutdown(&self) {
+        let _ = self.inner.shutdown_tx.send(true);
+        let mut map = self.inner.workers.write().unwrap();
+        for list in map.values() {
+            for w in list {
+                w.mark_closed();
+            }
+        }
+        map.clear();
+    }
+
+    /// Gracefully shuts down all connected pull workers and internal BIDI bridges, awaiting
+    /// clean closure up to `max_wait` so workers immediately fail over to surviving nodes and
+    /// `AppState` references drop cleanly (RFC 0009 §5).
+    pub async fn shutdown(&self, max_wait: Duration) {
+        self.trigger_shutdown();
+        let drain = async {
+            loop {
+                let notified = self.inner.drained.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.inner.active_sessions.load(Ordering::Acquire) == 0 {
+                    return;
+                }
+                notified.await;
+            }
+        };
+        if tokio::time::timeout(max_wait, drain).await.is_err() {
+            let remaining = self.inner.active_sessions.load(Ordering::Acquire);
+            tracing::warn!(
+                remaining,
+                "pull worker tunnel drain exceeded shutdown budget"
+            );
+        }
+    }
+
+    /// Performs the HTTP/2 client handshake over an upgraded worker WebSocket, spawns the
+    /// HTTP/2 connection driver, and runs `GET /discover` inside the tunnel.
+    pub async fn handshake_and_discover(
+        &self,
+        ws: WebSocket,
+        pool: &str,
+        max_concurrency: usize,
+        signing: Option<(&crate::identity::Identity, &str)>,
+    ) -> Result<(Arc<WorkerConn>, Deployment, tokio::task::JoinHandle<()>), DiscoveryError> {
+        let io = TokioIo::new(WsByteStream::new(ws));
+        let mut h2_builder = hyper::client::conn::http2::Builder::new(TokioExecutor::new());
+        h2_builder
+            .timer(TokioTimer::new())
+            .keep_alive_interval(Some(H2_PING_INTERVAL))
+            .keep_alive_timeout(H2_PING_TIMEOUT)
+            .keep_alive_while_idle(true);
+
+        let (sender, conn) = tokio::time::timeout(
+            DISCOVERY_TIMEOUT,
+            h2_builder.handshake::<_, TunnelReqBody>(io),
+        )
+        .await
+        .map_err(|_| DiscoveryError::Malformed("HTTP/2 tunnel handshake timed out".into()))?
+        .map_err(|e| DiscoveryError::Malformed(format!("HTTP/2 tunnel handshake failed: {e}")))?;
+
+        let closed = Arc::new(AtomicBool::new(false));
+        let closed_for_task = Arc::clone(&closed);
+        let pool_name = pool.to_string();
+        let driver = tokio::spawn(async move {
+            if let Err(e) = conn.await {
+                tracing::debug!(pool = %pool_name, error = %e, "pull worker HTTP/2 tunnel closed");
+            }
+            closed_for_task.store(true, Ordering::Release);
+        });
+
+        let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+        let worker = Arc::new(WorkerConn {
+            id,
+            pool: pool.to_string(),
+            max_concurrency: max_concurrency.clamp(1, MAX_WORKER_CONCURRENCY),
+            inflight: Arc::new(AtomicUsize::new(0)),
+            inflight_zero: Arc::new(Notify::new()),
+            sender,
+            closed,
+        });
+
+        let deployment = match discover_over_worker(&worker, pool, signing).await {
+            Ok(d) => d,
+            Err(e) => {
+                worker.mark_closed();
+                driver.abort();
+                return Err(e);
+            }
+        };
+
+        Ok((worker, deployment, driver))
+    }
+
+    /// Registers an authenticated, discovered worker under `(tenant, deployment_id)`.
+    pub fn register_worker(
+        &self,
+        tenant: &str,
+        deployment_id: &str,
+        worker: Arc<WorkerConn>,
+    ) -> WorkerGuard {
+        let key = (tenant.to_string(), deployment_id.to_string());
+        if !self.is_shutting_down() {
+            let mut map = self.inner.workers.write().unwrap();
+            let list = map.entry(key).or_default();
+            list.retain(|w| w.is_alive());
+            list.push(Arc::clone(&worker));
+        } else {
+            worker.mark_closed();
+        }
+        WorkerGuard {
+            pool: self.clone(),
+            tenant: tenant.to_string(),
+            deployment_id: deployment_id.to_string(),
+            worker,
+        }
+    }
+
+    fn remove_worker(&self, tenant: &str, deployment_id: &str, worker_id: u64) {
+        let mut map = self.inner.workers.write().unwrap();
+        let key = (tenant.to_string(), deployment_id.to_string());
+        if let Some(list) = map.get_mut(&key) {
+            list.retain(|w| w.id != worker_id && w.is_alive());
+            if list.is_empty() {
+                map.remove(&key);
+            }
+        }
+    }
+
+    /// Lists all `(tenant, deployment_id)` pairs that currently have at least one live local worker.
+    pub fn connected_deployments(&self) -> Vec<PullWorkerSummary> {
+        let map = self.inner.workers.read().unwrap();
+        let mut out = Vec::new();
+        for ((tenant, deployment_id), list) in map.iter() {
+            let live: Vec<&Arc<WorkerConn>> = list.iter().filter(|w| w.is_alive()).collect();
+            if let Some(first) = live.first() {
+                out.push(PullWorkerSummary {
+                    tenant: tenant.clone(),
+                    deployment_id: deployment_id.clone(),
+                    pool: first.pool.clone(),
+                    workers: live.len(),
+                });
+            }
+        }
+        out
+    }
+
+    /// Number of live local workers connected for `(tenant, deployment_id)`.
+    pub fn worker_count(&self, tenant: &str, deployment_id: &str) -> usize {
+        let map = self.inner.workers.read().unwrap();
+        map.get(&(tenant.to_string(), deployment_id.to_string()))
+            .map(|list| list.iter().filter(|w| w.is_alive()).count())
+            .unwrap_or(0)
+    }
+
+    /// Picks the live local worker with the lowest active in-flight stream count.
+    fn pick_local(
+        &self,
+        tenant: &str,
+        deployment_id: &str,
+    ) -> Option<(Arc<WorkerConn>, InflightGuard)> {
+        if self.is_shutting_down() {
+            return None;
+        }
+        let map = self.inner.workers.read().unwrap();
+        let list = map.get(&(tenant.to_string(), deployment_id.to_string()))?;
+        let best = list
+            .iter()
+            .filter(|w| w.is_alive())
+            .min_by_key(|w| {
+                let n = w.inflight.load(Ordering::Acquire);
+                let over = usize::from(n >= w.max_concurrency);
+                (over, n)
+            })?
+            .clone();
+        best.inflight.fetch_add(1, Ordering::AcqRel);
+        let guard = InflightGuard {
+            inflight: Arc::clone(&best.inflight),
+            zero: Arc::clone(&best.inflight_zero),
+        };
+        Some((best, guard))
+    }
+
+    /// Executes a `REQUEST_RESPONSE` turn against a pull-mode deployment (local fast path,
+    /// falling back to a single signed cluster hop when `allow_peer_proxy` is true).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn call_rr(
+        &self,
+        tenant: &str,
+        deployment_id: &str,
+        pool: &str,
+        service: &str,
+        handler: &str,
+        wire_version: u32,
+        body: Bytes,
+        signing: Option<Signing<'_>>,
+        metered: Option<&str>,
+        gzip: bool,
+        affinity: &Affinity,
+        allow_peer_proxy: bool,
+    ) -> Result<RrReply, InvokeError> {
+        if let Some((worker, _guard)) = self.pick_local(tenant, deployment_id) {
+            return call_rr_on_worker(
+                &worker,
+                pool,
+                service,
+                handler,
+                wire_version,
+                body,
+                signing,
+                metered,
+                gzip,
+                affinity,
+            )
+            .await;
+        }
+        if allow_peer_proxy {
+            let peers = self.find_peers_for(tenant, deployment_id).await;
+            let mut last_err: Option<InvokeError> = None;
+            for peer_addr in peers {
+                match self
+                    .proxy_rr_to_peer(
+                        &peer_addr,
+                        tenant,
+                        deployment_id,
+                        pool,
+                        service,
+                        handler,
+                        wire_version,
+                        body.clone(),
+                        signing,
+                        metered,
+                        gzip,
+                        affinity,
+                    )
+                    .await
+                {
+                    Ok(reply) => return Ok(reply),
+                    Err(e @ InvokeError::Transport(_)) => {
+                        self.invalidate_peer_cache();
+                        last_err = Some(e);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            if let Some(err) = last_err {
+                return Err(err);
+            }
+        }
+        Err(InvokeError::Transport(format!(
+            "no connected pull worker for pool {pool:?} (deployment {deployment_id})"
+        )))
+    }
+
+    /// Opens a `BIDI_STREAM` turn against a pull-mode deployment (local fast path,
+    /// falling back to a single signed WebSocket hop when `allow_peer_proxy` is true).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn open_bidi(
+        &self,
+        tenant: &str,
+        deployment_id: &str,
+        pool: &str,
+        service: &str,
+        handler: &str,
+        wire_version: u32,
+        opening: Bytes,
+        signing: Option<Signing<'_>>,
+        metered: Option<&str>,
+        allow_peer_proxy: bool,
+    ) -> Result<BidiSession, InvokeError> {
+        if let Some((worker, guard)) = self.pick_local(tenant, deployment_id) {
+            return open_bidi_on_worker(
+                &worker,
+                guard,
+                pool,
+                service,
+                handler,
+                wire_version,
+                opening,
+                signing,
+                metered,
+            )
+            .await;
+        }
+        if allow_peer_proxy {
+            let peers = self.find_peers_for(tenant, deployment_id).await;
+            let mut last_err: Option<InvokeError> = None;
+            for peer_addr in peers {
+                match self
+                    .proxy_bidi_to_peer(
+                        &peer_addr,
+                        tenant,
+                        deployment_id,
+                        pool,
+                        service,
+                        handler,
+                        wire_version,
+                        opening.clone(),
+                        signing,
+                        metered,
+                    )
+                    .await
+                {
+                    Ok(session) => return Ok(session),
+                    Err(e @ InvokeError::Transport(_)) => {
+                        self.invalidate_peer_cache();
+                        last_err = Some(e);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            if let Some(err) = last_err {
+                return Err(err);
+            }
+        }
+        Err(InvokeError::Transport(format!(
+            "no connected pull worker for pool {pool:?} (deployment {deployment_id})"
+        )))
+    }
+
+    /// Executes a local-only raw RR request for `/internal/pull/rr` (preserves raw HTTP
+    /// status, headers, and body without double decompression/decoding).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn local_proxy_raw_rr(
+        &self,
+        tenant: &str,
+        deployment_id: &str,
+        pool: &str,
+        service: &str,
+        handler: &str,
+        forward_headers: &HeaderMap,
+        body: Bytes,
+    ) -> Result<(StatusCode, HeaderMap, Bytes), InvokeError> {
+        let Some((worker, _guard)) = self.pick_local(tenant, deployment_id) else {
+            return Err(InvokeError::Transport(format!(
+                "no connected pull worker locally for pool {pool:?} (deployment {deployment_id})"
+            )));
+        };
+        if worker.pool() != pool {
+            return Err(InvokeError::Transport(format!(
+                "worker pool mismatch: expected {:?}, connected {:?}",
+                pool,
+                worker.pool()
+            )));
+        }
+        let host = pull_host(worker.pool());
+        let uri = format!("http://{host}/invoke/{service}/{handler}");
+        let mut req_builder = Request::builder().method("POST").uri(&uri);
+        for name in [
+            header::CONTENT_TYPE,
+            header::ACCEPT,
+            header::ACCEPT_ENCODING,
+            header::CONTENT_ENCODING,
+            header::COOKIE,
+        ] {
+            if let Some(v) = forward_headers.get(&name) {
+                req_builder = req_builder.header(name, v);
+            }
+        }
+        if let Some(v) = forward_headers.get("fly-force-instance-id") {
+            req_builder = req_builder.header("fly-force-instance-id", v);
+        }
+        req_builder = copy_identity_headers(forward_headers, req_builder);
+        let req = req_builder
+            .body(TunnelReqBody::full(body))
+            .map_err(|e| InvokeError::Transport(e.to_string()))?;
+
+        let mut sender = worker.sender.clone();
+        sender
+            .ready()
+            .await
+            .map_err(|e| InvokeError::Transport(format!("pull tunnel not ready: {e}")))?;
+        let resp = sender
+            .send_request(req)
+            .await
+            .map_err(|e| InvokeError::Transport(format!("pull tunnel send failed: {e}")))?;
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let bytes = read_hyper_capped(resp.into_body(), RESPONSE_BODY_MAX).await?;
+        Ok((status, headers, bytes))
+    }
+
+    /// Picks the live local worker with the lowest active in-flight stream count.
+    pub fn pick_local_worker(
+        &self,
+        tenant: &str,
+        deployment_id: &str,
+    ) -> Option<(Arc<WorkerConn>, InflightGuard)> {
+        self.pick_local(tenant, deployment_id)
+    }
+
+    /// Opens a raw HTTP/2 BIDI stream on a pre-selected local worker (for `/internal/pull/bidi`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn open_raw_bidi_on_worker(
+        worker: &WorkerConn,
+        pool: &str,
+        service: &str,
+        handler: &str,
+        forward_headers: &HeaderMap,
+        opening: Bytes,
+    ) -> Result<(mpsc::Sender<Bytes>, Incoming, HeaderMap), InvokeError> {
+        if worker.pool() != pool {
+            return Err(InvokeError::Transport(format!(
+                "worker pool mismatch: expected {:?}, connected {:?}",
+                pool,
+                worker.pool()
+            )));
+        }
+        let host = pull_host(worker.pool());
+        let uri = format!("http://{host}/invoke/{service}/{handler}");
+        let (tx, rx) = mpsc::channel::<Bytes>(invoker::BIDI_QUEUE);
+        if !opening.is_empty() {
+            let _ = tx.try_send(opening);
+        }
+        let mut req_builder = Request::builder().method("POST").uri(&uri);
+        for name in [header::CONTENT_TYPE, header::ACCEPT] {
+            if let Some(v) = forward_headers.get(&name) {
+                req_builder = req_builder.header(name, v);
+            }
+        }
+        req_builder = copy_identity_headers(forward_headers, req_builder);
+        let req = req_builder
+            .body(TunnelReqBody::stream(rx, None, false))
+            .map_err(|e| InvokeError::Transport(e.to_string()))?;
+
+        let mut sender = worker.sender.clone();
+        let resp = tokio::time::timeout(BIDI_HEADERS_TIMEOUT, async {
+            sender
+                .ready()
+                .await
+                .map_err(|e| InvokeError::Transport(format!("pull tunnel not ready: {e}")))?;
+            sender
+                .send_request(req)
+                .await
+                .map_err(|e| InvokeError::Transport(format!("pull tunnel bidi open failed: {e}")))
+        })
+        .await
+        .map_err(|_| InvokeError::NoResponseHeaders { url: uri.clone() })??;
+
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        if !status.is_success() {
+            let err_body = read_hyper_capped(resp.into_body(), 4096)
+                .await
+                .unwrap_or_default();
+            return Err(InvokeError::Status {
+                status: status.as_u16(),
+                body: String::from_utf8_lossy(&err_body).into_owned(),
+            });
+        }
+        let resp_ct = headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        if !invoker::known_invocation_type(&resp_ct) {
+            return Err(InvokeError::WrongContentType(resp_ct));
+        }
+        Ok((tx, resp.into_body(), headers))
+    }
+
+    fn invalidate_peer_cache(&self) {
+        if let Some(peer) = self.inner.cluster.read().unwrap().as_ref() {
+            let mut cache = peer.cache.lock().unwrap();
+            cache.fetched_at = None;
+            cache.by_deployment.clear();
+        }
+    }
+
+    fn rotate_peers(&self, mut addrs: Vec<String>) -> Vec<String> {
+        if addrs.len() > 1 {
+            let off = self.inner.peer_rr.fetch_add(1, Ordering::Relaxed) % addrs.len();
+            addrs.rotate_left(off);
+        }
+        addrs
+    }
+
+    async fn find_peers_for(&self, tenant: &str, deployment_id: &str) -> Vec<String> {
+        let Some(cluster) = self.inner.cluster.read().unwrap().clone() else {
+            return Vec::new();
+        };
+        let key = (tenant.to_string(), deployment_id.to_string());
+        {
+            let cache = cluster.cache.lock().unwrap();
+            if cache
+                .fetched_at
+                .is_some_and(|t| t.elapsed() < PEER_CACHE_TTL)
+            {
+                return cache
+                    .by_deployment
+                    .get(&key)
+                    .cloned()
+                    .map(|v| self.rotate_peers(v))
+                    .unwrap_or_default();
+            }
+        }
+
+        // Union peers from RoutingTable AND live cluster membership so nodes leading 0 ranges
+        // are always discovered.
+        let mut peer_addrs: BTreeSet<String> = BTreeSet::new();
+        for (_, leader) in cluster.routing.snapshot() {
+            if leader.node_id == cluster.node_id {
+                continue;
+            }
+            if let Some(addr) = leader.address {
+                let norm = addr.trim_end_matches('/').to_string();
+                if !norm.is_empty() && norm != cluster.self_addr {
+                    peer_addrs.insert(norm);
+                }
+            }
+        }
+        let members = cluster.session.membership();
+        let member_addrs = tokio::time::timeout(PEER_QUERY_TIMEOUT, members.discover_peers())
+            .await
+            .unwrap_or_else(|_| members.peer_addresses());
+        for addr in member_addrs {
+            let norm = addr.trim_end_matches('/').to_string();
+            if !norm.is_empty() && norm != cluster.self_addr {
+                peer_addrs.insert(norm);
+            }
+        }
+
+        if peer_addrs.is_empty() {
+            let mut cache = cluster.cache.lock().unwrap();
+            cache.fetched_at = Some(tokio::time::Instant::now());
+            cache.by_deployment.clear();
+            return Vec::new();
+        }
+
+        let asks = peer_addrs.into_iter().map(|addr| {
+            let http = cluster.http.clone();
+            let secret = cluster.secret.clone();
+            async move {
+                let url = format!("{addr}/internal/pull/workers");
+                let req = http.get(&url).timeout(PEER_QUERY_TIMEOUT);
+                match secret.send(&http, req).await {
+                    Ok(resp) if resp.status().is_success() => {
+                        let list = resp
+                            .json::<Vec<PullWorkerSummary>>()
+                            .await
+                            .unwrap_or_default();
+                        (addr, list)
+                    }
+                    _ => (addr, Vec::new()),
+                }
+            }
+        });
+        let results = futures::future::join_all(asks).await;
+
+        let mut next_map: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+        for (addr, list) in results {
+            for item in list {
+                if item.workers > 0 {
+                    next_map
+                        .entry((item.tenant, item.deployment_id))
+                        .or_default()
+                        .push(addr.clone());
+                }
+            }
+        }
+        let found = next_map
+            .get(&key)
+            .cloned()
+            .map(|v| self.rotate_peers(v))
+            .unwrap_or_default();
+        {
+            let mut cache = cluster.cache.lock().unwrap();
+            cache.fetched_at = Some(tokio::time::Instant::now());
+            cache.by_deployment = next_map;
+        }
+        found
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn proxy_rr_to_peer(
+        &self,
+        peer_addr: &str,
+        tenant: &str,
+        deployment_id: &str,
+        pool: &str,
+        service: &str,
+        handler: &str,
+        wire_version: u32,
+        body: Bytes,
+        signing: Option<Signing<'_>>,
+        metered: Option<&str>,
+        gzip: bool,
+        affinity: &Affinity,
+    ) -> Result<RrReply, InvokeError> {
+        let cluster =
+            self.inner.cluster.read().unwrap().clone().ok_or_else(|| {
+                InvokeError::Transport("cluster peer proxy not configured".into())
+            })?;
+
+        let base = format!("{}/internal/pull/rr", peer_addr.trim_end_matches('/'));
+        let url = reqwest::Url::parse_with_params(
+            &base,
+            &[
+                ("tenant", tenant),
+                ("deployment_id", deployment_id),
+                ("pool", pool),
+                ("service", service),
+                ("handler", handler),
+            ],
+        )
+        .map_err(|e| InvokeError::Transport(e.to_string()))?;
+
+        let ct = invoker::invocation_content_type(wire_version);
+        let mut req = cluster
+            .http
+            .post(url)
+            .header(reqwest::header::CONTENT_TYPE, ct)
+            .header(reqwest::header::ACCEPT, ct);
+        if let Some(s) = signing {
+            let host = pull_host(pool);
+            let path = format!("/invoke/{service}/{handler}");
+            for (k, v) in s.headers(&path, Some(&host), Some(body.as_ref())) {
+                req = req.header(k, v);
+            }
+        }
+        let body = if gzip {
+            req = req.header(reqwest::header::ACCEPT_ENCODING, invoker::GZIP);
+            match invoker::compress_off_engine(body).await {
+                Ok(z) => {
+                    req = req.header(reqwest::header::CONTENT_ENCODING, invoker::GZIP);
+                    z
+                }
+                Err(body) => body,
+            }
+        } else {
+            body
+        };
+        let sent = body.len();
+        req = req.body(body);
+        if let Some(c) = &affinity.cookie {
+            req = req.header(reqwest::header::COOKIE, c);
+        }
+        if let Some(f) = &affinity.fly {
+            req = req.header("fly-force-instance-id", f);
+        }
+
+        let resp = cluster
+            .secret
+            .send(&cluster.http, req)
+            .await
+            .map_err(|e| InvokeError::Transport(format!("pull peer proxy failed: {e}")))?;
+
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        if let Some(kind) = headers
+            .get(INTERNAL_PULL_PROXY_ERR_HEADER)
+            .and_then(|v| v.to_str().ok())
+        {
+            let msg = invoker::read_capped(resp, 4096)
+                .await
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .unwrap_or_default();
+            return match kind {
+                INTERNAL_PULL_PROXY_ERR_TOO_LARGE => Err(InvokeError::TooLarge(RESPONSE_BODY_MAX)),
+                _ => Err(InvokeError::Transport(if msg.is_empty() {
+                    format!("pull peer proxy returned HTTP {status}")
+                } else {
+                    msg
+                })),
+            };
+        }
+
+        crate::metrics::sdk::add_bytes(Rr, ToSdk, sent);
+        if let Some(t) = metered {
+            crate::metering::sdk_bytes(t, sent as u64, 0);
+        }
+
+        let raw_body = invoker::read_capped(resp, RESPONSE_BODY_MAX).await?;
+        invoker::parse_rr_response(status, &headers, raw_body, gzip, metered).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn proxy_bidi_to_peer(
+        &self,
+        peer_addr: &str,
+        tenant: &str,
+        deployment_id: &str,
+        pool: &str,
+        service: &str,
+        handler: &str,
+        wire_version: u32,
+        opening: Bytes,
+        signing: Option<Signing<'_>>,
+        metered: Option<&str>,
+    ) -> Result<BidiSession, InvokeError> {
+        let cluster =
+            self.inner.cluster.read().unwrap().clone().ok_or_else(|| {
+                InvokeError::Transport("cluster peer proxy not configured".into())
+            })?;
+
+        let http_base = format!("{}/internal/pull/bidi", peer_addr.trim_end_matches('/'));
+        let parsed = reqwest::Url::parse_with_params(
+            &http_base,
+            &[
+                ("tenant", tenant),
+                ("deployment_id", deployment_id),
+                ("pool", pool),
+                ("service", service),
+                ("handler", handler),
+            ],
+        )
+        .map_err(|e| InvokeError::Transport(e.to_string()))?;
+        let path_and_query = match parsed.query() {
+            Some(q) => format!("{}?{q}", parsed.path()),
+            None => parsed.path().to_string(),
+        };
+        let ws_url = if let Some(rest) = parsed.as_str().strip_prefix("http://") {
+            format!("ws://{rest}")
+        } else {
+            return Err(InvokeError::Transport(format!(
+                "internal pull bidi proxy requires http:// peer internal address, got {peer_addr:?}"
+            )));
+        };
+
+        let mut ws_req =
+            tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(
+                ws_url.as_str(),
+            )
+            .map_err(|e| InvokeError::Transport(e.to_string()))?;
+
+        let ct = invoker::invocation_content_type(wire_version);
+        ws_req
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, ct.parse().unwrap());
+        ws_req
+            .headers_mut()
+            .insert(header::ACCEPT, ct.parse().unwrap());
+        if let Some(s) = signing {
+            let host = pull_host(pool);
+            let path = format!("/invoke/{service}/{handler}");
+            for (k, v) in s.headers(&path, Some(&host), Some(opening.as_ref())) {
+                if let (Ok(hn), Ok(hv)) = (
+                    header::HeaderName::from_bytes(k.as_bytes()),
+                    header::HeaderValue::from_str(&v),
+                ) {
+                    ws_req.headers_mut().insert(hn, hv);
+                }
+            }
+        }
+        // Sign the internal WebSocket upgrade request with ClusterSecret (empty body).
+        for (k, v) in cluster.secret.sign_headers("GET", &path_and_query, &[]) {
+            if let (Ok(hn), Ok(hv)) = (
+                header::HeaderName::from_bytes(k.as_bytes()),
+                header::HeaderValue::from_str(&v),
+            ) {
+                ws_req.headers_mut().insert(hn, hv);
+            }
+        }
+
+        let (mut ws_stream, _resp) = tokio::time::timeout(
+            BIDI_HEADERS_TIMEOUT,
+            tokio_tungstenite::connect_async(ws_req),
+        )
+        .await
+        .map_err(|_| InvokeError::NoResponseHeaders {
+            url: ws_url.clone(),
+        })?
+        .map_err(|e| match e {
+            tokio_tungstenite::tungstenite::Error::Http(resp) => {
+                let status = resp.status().as_u16();
+                let body = resp
+                    .into_body()
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    .unwrap_or_default();
+                if status == StatusCode::SERVICE_UNAVAILABLE.as_u16() {
+                    InvokeError::Transport(format!("pull peer proxy returned 503: {body}"))
+                } else {
+                    InvokeError::Status { status, body }
+                }
+            }
+            other => InvokeError::Transport(format!("pull peer bidi connect failed: {other}")),
+        })?;
+
+        // Send opening frames as the first binary message over the internal WebSocket,
+        // then await the peer's open ACK/error control reply before returning BidiSession.
+        let opening_len = opening.len();
+        ws_stream
+            .send(tokio_tungstenite::tungstenite::Message::Binary(opening))
+            .await
+            .map_err(|e| InvokeError::Transport(format!("pull peer bidi opening failed: {e}")))?;
+
+        let open_reply = tokio::time::timeout(BIDI_HEADERS_TIMEOUT, async {
+            while let Some(item) = ws_stream.next().await {
+                match item {
+                    Ok(tokio_tungstenite::tungstenite::Message::Text(txt)) => {
+                        return serde_json::from_str::<InternalBidiOpenReply>(txt.as_str())
+                            .map_err(|e| {
+                                InvokeError::Transport(format!(
+                                    "malformed pull peer bidi open reply: {e}"
+                                ))
+                            });
+                    }
+                    Ok(tokio_tungstenite::tungstenite::Message::Ping(_))
+                    | Ok(tokio_tungstenite::tungstenite::Message::Pong(_)) => continue,
+                    Ok(tokio_tungstenite::tungstenite::Message::Close(_)) => {
+                        return Err(InvokeError::Transport(
+                            "pull peer closed internal bidi socket before open reply".into(),
+                        ));
+                    }
+                    Ok(_) => {
+                        return Err(InvokeError::Transport(
+                            "unexpected frame from pull peer before open reply".into(),
+                        ));
+                    }
+                    Err(e) => {
+                        return Err(InvokeError::Transport(format!(
+                            "pull peer bidi open read failed: {e}"
+                        )));
+                    }
+                }
+            }
+            Err(InvokeError::Transport(
+                "pull peer closed internal bidi socket before open reply".into(),
+            ))
+        })
+        .await
+        .map_err(|_| InvokeError::NoResponseHeaders {
+            url: ws_url.clone(),
+        })??;
+
+        open_reply.into_result()?;
+
+        crate::metrics::sdk::add_bytes(Bidi, ToSdk, opening_len);
+        if let Some(t) = metered {
+            crate::metering::sdk_bytes(t, opening_len as u64, 0);
+        }
+
+        let (mut ws_sink, mut ws_rx) = ws_stream.split();
+        let (to_tx, mut to_rx) = mpsc::channel::<Bytes>(invoker::BIDI_QUEUE);
+        let (from_tx, from_rx) = mpsc::channel::<Result<Bytes, String>>(invoker::BIDI_QUEUE);
+        let metered_out = metered.map(str::to_string);
+
+        tokio::spawn(async move {
+            while let Some(chunk) = to_rx.recv().await {
+                let n = chunk.len();
+                if ws_sink
+                    .send(tokio_tungstenite::tungstenite::Message::Binary(chunk))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                crate::metrics::sdk::add_bytes(Bidi, ToSdk, n);
+                if let Some(ref t) = metered_out {
+                    crate::metering::sdk_bytes(t, n as u64, 0);
+                }
+            }
+            // Half-close the request side via a control text frame (NOT WsMessage::Close) so
+            // the peer can finish draining the worker's HTTP/2 response without RST_STREAM.
+            let _ = ws_sink
+                .send(tokio_tungstenite::tungstenite::Message::Text(
+                    INTERNAL_BIDI_END_STREAM.into(),
+                ))
+                .await;
+            let _ = ws_sink.flush().await;
+        });
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = from_tx.closed() => break,
+                    item = ws_rx.next() => match item {
+                        Some(Ok(tokio_tungstenite::tungstenite::Message::Binary(b))) => {
+                            if !b.is_empty() && from_tx.send(Ok(b)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_))) | None => break,
+                        Some(Ok(_)) => continue,
+                        Some(Err(e)) => {
+                            let _ = from_tx.send(Err(e.to_string())).await;
+                            break;
+                        }
+                    },
+                }
+            }
+        });
+
+        let stream = futures::stream::unfold(from_rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+        Ok(BidiSession::from_parts(to_tx, Box::pin(stream), metered))
+    }
+}
+
+// ── Local worker HTTP/2 operations ────────────────────────────────────────
+
+async fn discover_over_worker(
+    worker: &WorkerConn,
+    pool: &str,
+    signing: Option<(&crate::identity::Identity, &str)>,
+) -> Result<Deployment, DiscoveryError> {
+    let host = pull_host(pool);
+    let uri = format!("http://{host}/discover");
+    let mut req_builder = Request::builder()
+        .method("GET")
+        .uri(&uri)
+        .header(header::ACCEPT, discovery::DISCOVERY_V1);
+    if let Some((identity, tenant)) = signing {
+        let s = Signing {
+            identity,
+            tenant,
+            jti: crate::identity::DISCOVER_JTI,
+            now_ms: cairn_store::entropy::now_ms(),
+        };
+        for (k, v) in s.headers("/discover", Some(&host), None) {
+            req_builder = req_builder.header(k, v);
+        }
+    }
+    let req = req_builder
+        .body(TunnelReqBody::Full(None))
+        .map_err(|e| DiscoveryError::Malformed(e.to_string()))?;
+
+    let mut sender = worker.sender.clone();
+    // Bound the ENTIRE /discover exchange — headers AND body — under DISCOVERY_TIMEOUT.
+    let (ct, body) = tokio::time::timeout(DISCOVERY_TIMEOUT, async {
+        sender
+            .ready()
+            .await
+            .map_err(|e| DiscoveryError::Malformed(format!("tunnel not ready: {e}")))?;
+        let resp = sender
+            .send_request(req)
+            .await
+            .map_err(|e| DiscoveryError::Malformed(format!("/discover failed: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(DiscoveryError::Malformed(format!(
+                "/discover returned HTTP {}",
+                resp.status()
+            )));
+        }
+        let ct = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let body = read_hyper_capped(resp.into_body(), DISCOVERY_BODY_MAX)
+            .await
+            .map_err(|e| match e {
+                InvokeError::TooLarge(_) => DiscoveryError::TooLarge,
+                other => DiscoveryError::Malformed(other.to_string()),
+            })?;
+        Ok::<_, DiscoveryError>((ct, body))
+    })
+    .await
+    .map_err(|_| DiscoveryError::Malformed("/discover timed out over pull tunnel".into()))??;
+
+    discovery::accept_discovered(&pull_endpoint(pool), &ct, &body, "HTTP/2")
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn call_rr_on_worker(
+    worker: &WorkerConn,
+    pool: &str,
+    service: &str,
+    handler: &str,
+    wire_version: u32,
+    body: Bytes,
+    signing: Option<Signing<'_>>,
+    metered: Option<&str>,
+    gzip: bool,
+    affinity: &Affinity,
+) -> Result<RrReply, InvokeError> {
+    let host = pull_host(pool);
+    let path = format!("/invoke/{service}/{handler}");
+    let uri = format!("http://{host}{path}");
+    let ct = invoker::invocation_content_type(wire_version);
+    let mut req_builder = Request::builder()
+        .method("POST")
+        .uri(&uri)
+        .header(header::CONTENT_TYPE, ct)
+        .header(header::ACCEPT, ct);
+
+    if let Some(s) = signing {
+        for (k, v) in s.headers(&path, Some(&host), Some(body.as_ref())) {
+            req_builder = req_builder.header(k, v);
+        }
+    }
+    let body = if gzip {
+        req_builder = req_builder.header(header::ACCEPT_ENCODING, invoker::GZIP);
+        match invoker::compress_off_engine(body).await {
+            Ok(z) => {
+                req_builder = req_builder.header(header::CONTENT_ENCODING, invoker::GZIP);
+                z
+            }
+            Err(body) => body,
+        }
+    } else {
+        body
+    };
+    if let Some(c) = &affinity.cookie {
+        req_builder = req_builder.header(header::COOKIE, c);
+    }
+    if let Some(f) = &affinity.fly {
+        req_builder = req_builder.header("fly-force-instance-id", f);
+    }
+    let sent = body.len();
+    let req = req_builder
+        .body(TunnelReqBody::full(body))
+        .map_err(|e| InvokeError::Transport(e.to_string()))?;
+
+    let mut sender = worker.sender.clone();
+    sender
+        .ready()
+        .await
+        .map_err(|e| InvokeError::Transport(format!("pull tunnel closed: {e}")))?;
+    let resp = sender
+        .send_request(req)
+        .await
+        .map_err(|e| InvokeError::Transport(format!("pull tunnel send failed: {e}")))?;
+
+    crate::metrics::sdk::add_bytes(Rr, ToSdk, sent);
+    if let Some(t) = metered {
+        crate::metering::sdk_bytes(t, sent as u64, 0);
+    }
+
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let raw_body = read_hyper_capped(resp.into_body(), RESPONSE_BODY_MAX).await?;
+    invoker::parse_rr_response(status, &headers, raw_body, gzip, metered).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn open_bidi_on_worker(
+    worker: &WorkerConn,
+    inflight_guard: InflightGuard,
+    pool: &str,
+    service: &str,
+    handler: &str,
+    wire_version: u32,
+    opening: Bytes,
+    signing: Option<Signing<'_>>,
+    metered: Option<&str>,
+) -> Result<BidiSession, InvokeError> {
+    let host = pull_host(pool);
+    let path = format!("/invoke/{service}/{handler}");
+    let uri = format!("http://{host}{path}");
+    let (tx, rx) = mpsc::channel::<Bytes>(invoker::BIDI_QUEUE);
+    let signed_opening = opening.clone();
+    tx.try_send(opening).expect("a fresh queue has room");
+
+    let ct = invoker::invocation_content_type(wire_version);
+    let mut req_builder = Request::builder()
+        .method("POST")
+        .uri(&uri)
+        .header(header::CONTENT_TYPE, ct)
+        .header(header::ACCEPT, ct);
+    if let Some(s) = signing {
+        for (k, v) in s.headers(&path, Some(&host), Some(signed_opening.as_ref())) {
+            req_builder = req_builder.header(k, v);
+        }
+    }
+    let req = req_builder
+        .body(TunnelReqBody::stream(rx, metered, true))
+        .map_err(|e| InvokeError::Transport(e.to_string()))?;
+
+    let mut sender = worker.sender.clone();
+    let resp = tokio::time::timeout(BIDI_HEADERS_TIMEOUT, async {
+        sender
+            .ready()
+            .await
+            .map_err(|e| InvokeError::Transport(format!("pull tunnel closed: {e}")))?;
+        sender
+            .send_request(req)
+            .await
+            .map_err(|e| InvokeError::Transport(format!("pull tunnel bidi open failed: {e}")))
+    })
+    .await
+    .map_err(|_| InvokeError::NoResponseHeaders { url: uri.clone() })??;
+
+    let status = resp.status();
+    if !status.is_success() {
+        let err_body = read_hyper_capped(resp.into_body(), 4096)
+            .await
+            .unwrap_or_default();
+        return Err(InvokeError::Status {
+            status: status.as_u16(),
+            body: String::from_utf8_lossy(&err_body).into_owned(),
+        });
+    }
+    let resp_ct = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    if !invoker::known_invocation_type(&resp_ct) {
+        return Err(InvokeError::WrongContentType(resp_ct));
+    }
+
+    let incoming = resp.into_body();
+    // Hold `inflight_guard` inside the stream state so it drops automatically when the
+    // `BidiSession` ends or is dropped.
+    let stream =
+        futures::stream::unfold((incoming, inflight_guard), |(mut body, guard)| async move {
+            loop {
+                match body.frame().await {
+                    Some(Ok(frame)) => {
+                        if let Ok(data) = frame.into_data() {
+                            if !data.is_empty() {
+                                return Some((Ok(data), (body, guard)));
+                            }
+                        }
+                    }
+                    Some(Err(e)) => return Some((Err(e.to_string()), (body, guard))),
+                    None => return None,
+                }
+            }
+        });
+
+    Ok(BidiSession::from_parts(tx, Box::pin(stream), metered))
+}
+
+async fn read_hyper_capped(mut body: Incoming, max: usize) -> Result<Bytes, InvokeError> {
+    let mut out = BytesMut::new();
+    while let Some(frame_res) = body.frame().await {
+        let frame = frame_res.map_err(|e| InvokeError::Transport(e.to_string()))?;
+        if let Ok(data) = frame.into_data() {
+            if out.len() + data.len() > max {
+                return Err(InvokeError::TooLarge(max));
+            }
+            out.extend_from_slice(&data);
+        }
+    }
+    Ok(out.freeze())
+}
+
+/// Bridges an axum server-side internal WebSocket with a local worker's raw HTTP/2 BIDI stream.
+///
+/// Request half-close is signaled via [`INTERNAL_BIDI_END_STREAM`] (text frame) rather than
+/// closing the WebSocket, allowing the worker's response stream to finish draining cleanly
+/// without sending HTTP/2 `RST_STREAM(CANCEL)`.
+pub async fn bridge_internal_bidi_ws(
+    ws: WebSocket,
+    to_sdk: mpsc::Sender<Bytes>,
+    mut from_sdk: Incoming,
+    _guard: InflightGuard,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let (mut ws_sink, mut ws_rx) = ws.split();
+
+    let mut send_task = tokio::spawn(async move {
+        while let Some(frame_res) = from_sdk.frame().await {
+            match frame_res {
+                Ok(frame) => {
+                    if let Ok(data) = frame.into_data() {
+                        if !data.is_empty() && ws_sink.send(WsMessage::Binary(data)).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = ws_sink.send(WsMessage::Close(None)).await;
+    });
+
+    let mut to_sdk = Some(to_sdk);
+    loop {
+        let stop_wait = async {
+            let _ = shutdown.wait_for(|v| *v).await;
+        };
+        tokio::select! {
+            biased;
+            _ = stop_wait => {
+                to_sdk.take();
+                break;
+            }
+            item = ws_rx.next() => {
+                match item {
+                    Some(Ok(WsMessage::Binary(b))) => {
+                        if !b.is_empty() {
+                            if let Some(ref tx) = to_sdk {
+                                if tx.send(b).await.is_err() {
+                                    to_sdk.take();
+                                }
+                            }
+                        }
+                    }
+                    Some(Ok(WsMessage::Text(t))) if t.as_str() == INTERNAL_BIDI_END_STREAM => {
+                        // Half-close the HTTP/2 request body; let `send_task` drain response frames.
+                        to_sdk.take();
+                        break;
+                    }
+                    Some(Ok(WsMessage::Close(_))) | None | Some(Err(_)) => {
+                        to_sdk.take();
+                        break;
+                    }
+                    Some(Ok(_)) => continue,
+                }
+            }
+        }
+    }
+    drop(to_sdk);
+    if tokio::time::timeout(invoker::BIDI_CLOSE_GRACE, &mut send_task)
+        .await
+        .is_err()
+    {
+        send_task.abort();
+        let _ = send_task.await;
+    }
+}
+
+/// Helper for converting a `Full<Bytes>` response in tests.
+#[allow(dead_code)]
+fn _assert_full_body(_: Full<Bytes>) {}

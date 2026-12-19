@@ -18,6 +18,9 @@ pub mod endpoint;
 #[cfg(feature = "server")]
 pub mod lambda;
 
+#[cfg(feature = "pull")]
+pub mod pull;
+
 #[cfg(feature = "client")]
 pub mod client;
 
@@ -57,6 +60,8 @@ pub use service::{
 pub use endpoint::{ConfigError, Endpoint, EndpointBody, EndpointBuilder, HttpServer};
 #[cfg(feature = "server")]
 pub use lambda::{LambdaAdapter, LambdaHttpEvent, LambdaHttpResponse};
+#[cfg(feature = "pull")]
+pub use pull::{PullError, PullWorker, WorkerOptions, PULL_SUBPROTOCOL};
 
 #[cfg(feature = "client")]
 pub use client::{Client, ClientBuilder, ClientError, InvokeOptions};
@@ -73,20 +78,21 @@ pub mod prelude {
         ContextWriteState, DurablePromise, FromObjectContext, FromServiceContext, ObjectContext,
         RunContext, ScopedContext, SharedObjectContext, SharedWorkflowContext, WorkflowContext,
     };
+    #[cfg(feature = "server")]
+    pub use crate::endpoint::{Endpoint, HttpServer};
     pub use crate::future::{
         all2, race2, race3, wait_all, wait_first, CairnFuture, DurableFuture, Either, Either3,
     };
+    #[cfg(feature = "pull")]
+    pub use crate::pull::{PullWorker, WorkerOptions};
     pub use crate::select;
     pub use crate::service::{
         BindableService, HandlerOptions, ObjectBuilder, OnMaxAttempts, RetryPolicy, ServiceBuilder,
         WorkflowBuilder,
     };
-    pub use crate::{
-        HandlerError, HandlerResult, PauseError, RetryableError, SegmentedValueError,
-        TerminalError,
-    };
-    #[cfg(feature = "server")]
-    pub use crate::endpoint::{Endpoint, HttpServer};
     #[cfg(feature = "macros")]
     pub use crate::{object, service, workflow};
+    pub use crate::{
+        HandlerError, HandlerResult, PauseError, RetryableError, SegmentedValueError, TerminalError,
+    };
 }

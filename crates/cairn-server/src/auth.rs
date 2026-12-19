@@ -415,6 +415,9 @@ pub fn declared_caps(method: &Method, path: &str) -> Option<Need> {
         // The audit log: a tenant reads its own; the control plane reads any tenant's
         // (`?tenant=`) — who did what, no run data.
         ["audit"] if get => READ_OR_PROVISION,
+        // Pull-mode workers (RFC 0009): opening a worker tunnel registers/attaches a
+        // deployment for the caller's tenant — same permission as `POST /deployments`.
+        ["workers", "connect"] if get => OPERATE,
         // The archive holds the tenant's purged invocations — read like the journal.
         ["invocations", ..]
         | ["deployments", ..]
@@ -1213,6 +1216,24 @@ impl ClusterSecret {
     ) -> String {
         let msg = format!("{method}\n{path_and_query}\n{ts}\n{digest_hex}");
         hex(&hmac_sha256(&self.key, msg.as_bytes()))
+    }
+
+    /// Computes the three cluster-signature headers (`timestamp`, `signature`, `body-sha256`)
+    /// for a request with known `method`, `path_and_query`, and `body` bytes.
+    pub fn sign_headers(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        body: &[u8],
+    ) -> [(&'static str, String); 3] {
+        let ts = now_s();
+        let digest = hex(&Sha256::digest(body));
+        let sig = self.signature_of_digest(method, path_and_query, ts, &digest);
+        [
+            (TIMESTAMP_HEADER, ts.to_string()),
+            (SIGNATURE_HEADER, sig),
+            (DIGEST_HEADER, digest),
+        ]
     }
 
     /// Signs a built request (sets three headers: the timestamp, the signature, and the

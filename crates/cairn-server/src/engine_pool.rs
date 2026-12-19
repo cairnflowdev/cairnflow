@@ -339,6 +339,8 @@ pub struct EnginePool {
     identity: crate::identity::Identity,
     /// The issuer of segment read URLs for SDK v6.
     value_urls: Arc<crate::value_urls::ValueUrls>,
+    /// Pull-mode worker tunnel pool (RFC 0009), shared with ingress.
+    tunnels: crate::tunnel::TunnelPool,
     /// Node-wide shared SDK HTTP/h2c client pool — built lazily on first
     /// range spawn after all builder `.with_*` calls complete so every range
     /// shares one connection pool instead of one per range.
@@ -379,6 +381,7 @@ impl EnginePool {
             egress: Default::default(),
             identity: Default::default(),
             value_urls: Default::default(),
+            tunnels: crate::tunnel::TunnelPool::new(),
             clients: Arc::new(std::sync::OnceLock::new()),
         })
     }
@@ -402,6 +405,7 @@ impl EnginePool {
             egress: Default::default(),
             identity: Default::default(),
             value_urls: Default::default(),
+            tunnels: crate::tunnel::TunnelPool::new(),
             clients: Arc::new(std::sync::OnceLock::new()),
         }
     }
@@ -503,13 +507,21 @@ impl EnginePool {
         &self.value_urls
     }
 
+    /// Sets the node's pull-mode worker tunnel pool.
+    pub fn with_tunnels(mut self, tunnels: crate::tunnel::TunnelPool) -> Self {
+        self.tunnels = tunnels;
+        self.clients = Arc::new(std::sync::OnceLock::new());
+        self
+    }
+
     /// Returns the node-wide shared SDK HTTP/h2c client pool, building it on
-    /// first use from the final `egress`, `identity`, and `value_urls`.
+    /// first use from the final `egress`, `identity`, `value_urls`, and `tunnels`.
     pub fn clients(&self) -> Arc<crate::invoker::Clients> {
         Arc::clone(self.clients.get_or_init(|| {
             Arc::new(
                 crate::invoker::Clients::new(Arc::clone(&self.egress), self.identity.clone())
-                    .with_value_urls(Arc::clone(&self.value_urls)),
+                    .with_value_urls(Arc::clone(&self.value_urls))
+                    .with_tunnels(self.tunnels.clone()),
             )
         }))
     }

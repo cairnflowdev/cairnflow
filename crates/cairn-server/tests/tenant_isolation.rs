@@ -127,6 +127,7 @@ const MATRIX: &[(&str, &str, Rule)] = &[
     ("GET", "/identity", Tenant(OWN)),
     ("GET", "/tenant", Tenant(OWN)),
     ("POST", "/deployments", Tenant(&[400])),
+    ("GET", "/workers/connect", Tenant(&[400, 426])),
     ("GET", "/deployments", Tenant(OWN)),
     ("GET", "/deployments/{id}", Tenant(NF)),
     ("DELETE", "/deployments/{id}", Tenant(NF)),
@@ -1557,7 +1558,8 @@ const PROVISION_READS: &[(&str, &str)] = &[
 /// Whether the `view` role may call this `Tenant` row: read only — `GET`, and
 /// `POST /query` (a read-only query).
 fn view_reads(m: &str, p: &str) -> bool {
-    m == "GET" || (m == "POST" && p == "/query")
+    // `GET /workers/connect` is a WebSocket upgrade that registers a pull worker (`Operate`).
+    (m == "GET" && p != "/workers/connect") || (m == "POST" && p == "/query")
 }
 
 /// **`provision` and `view` keys across the whole matrix.**

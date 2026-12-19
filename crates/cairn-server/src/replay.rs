@@ -70,8 +70,10 @@ pub enum ReplayError {
 }
 
 /// Replay `rows` (the journal of `id`) on `deployment`.
+#[allow(clippy::too_many_arguments)]
 pub async fn replay(
     client: &crate::egress::TenantHttp,
+    tunnels: Option<&crate::tunnel::TunnelPool>,
     identity: Option<&crate::identity::Identity>,
     value_urls: &crate::value_urls::ValueUrls,
     deployment: &Deployment,
@@ -172,22 +174,51 @@ pub async fn replay(
     // A bounded wait (a security requirement): a hung SDK must not hold the ingress request
     // forever — the same default limit as a turn.
     let replay_tenant = cairn_store::TenantId::new(&deployment.tenant).ok();
+    let encoded = crate::invoker::encode_stream(&opening);
+    let compress = deployment.rr_compression.as_deref() == Some(crate::discovery::RR_GZIP);
     let frames = cairn_store::retry::deadline(
         &cairn_store::retry::ops::SDK_REPLAY,
         crate::actor::DEFAULT_SDK_TIMEOUT,
-        crate::invoker::call_detached(
-            client,
-            &deployment.endpoint,
-            &target.service,
-            &target.handler,
-            deployment.wire_version,
-            crate::invoker::encode_stream(&opening),
-            signing,
-            replay_tenant.as_ref(),
-            // The operator's trial replay: not added to the tenant's metering.
-            None,
-            deployment.rr_compression.as_deref() == Some(crate::discovery::RR_GZIP),
-        ),
+        async {
+            if let Some(pool_name) = crate::tunnel::pull_pool_name(&deployment.endpoint) {
+                let pool = tunnels.ok_or_else(|| {
+                    crate::invoker::InvokeError::Transport(
+                        "pull deployment cannot be replayed offline without --endpoint".into(),
+                    )
+                })?;
+                pool.call_rr(
+                    &deployment.tenant,
+                    &deployment.id,
+                    pool_name,
+                    &target.service,
+                    &target.handler,
+                    deployment.wire_version,
+                    encoded,
+                    signing,
+                    None,
+                    compress,
+                    &crate::invoker::Affinity::default(),
+                    true,
+                )
+                .await
+                .map(|reply| reply.frames)
+            } else {
+                crate::invoker::call_detached(
+                    client,
+                    &deployment.endpoint,
+                    &target.service,
+                    &target.handler,
+                    deployment.wire_version,
+                    encoded,
+                    signing,
+                    replay_tenant.as_ref(),
+                    // The operator's trial replay: not added to the tenant's metering.
+                    None,
+                    compress,
+                )
+                .await
+            }
+        },
     )
     .await
     .map_err(|e| ReplayError::Sdk(e.to_string()))?
@@ -269,6 +300,7 @@ pub async fn replay_bundle(
     let id = bundle.record.id;
     replay(
         client,
+        None,
         None,
         // A record outside the cluster: no segment read path — segmented values
         // ⇒ `Segmented` as before.

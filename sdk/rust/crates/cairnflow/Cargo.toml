@@ -12,11 +12,12 @@ repository.workspace = true
 homepage.workspace = true
 
 [features]
-default = ["server", "client", "macros"]
+default = ["server", "client", "macros", "pull"]
 server = ["dep:hyper", "dep:hyper-util", "dep:http", "dep:http-body", "dep:http-body-util", "dep:tower", "dep:flate2"]
 client = ["dep:reqwest", "dep:http", "dep:futures", "dep:url"]
 macros = ["dep:cairnflow-macros"]
 lambda = ["server"]
+pull = ["server", "dep:tokio-tungstenite", "dep:futures", "dep:url"]
 
 [dependencies]
 base64 = { workspace = true }
@@ -40,6 +41,7 @@ serde_json = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+tokio-tungstenite = { workspace = true, optional = true }
 tower = { workspace = true, optional = true }
 tracing = { workspace = true }
 url = { workspace = true, optional = true }
