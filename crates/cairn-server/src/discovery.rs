@@ -696,6 +696,21 @@ impl Deployment {
             _ => K::WorkflowShared,
         }
     }
+
+    /// Whether `self` and `other` represent the exact same pull-mode deployment revision
+    /// (same tenant, endpoint, negotiated wire version, mode, services/handlers/contracts,
+    /// identity, compression, and replay-cache flags). Matching pull workers reuse the
+    /// existing immutable `deployment.id` rather than minting duplicates.
+    pub fn same_pull_revision(&self, other: &Deployment) -> bool {
+        self.tenant == other.tenant
+            && self.endpoint == other.endpoint
+            && self.wire_version == other.wire_version
+            && self.protocol_mode == other.protocol_mode
+            && self.services == other.services
+            && self.request_identity == other.request_identity
+            && self.rr_compression == other.rr_compression
+            && self.replay_cache == other.replay_cache
+    }
 }
 
 /// A service/handler name usable as **one** path segment of the SDK call URL
@@ -890,6 +905,12 @@ pub async fn discover_for(
     tenant: Option<&cairn_store::TenantId>,
     signing: Option<(&crate::identity::Identity, &str)>,
 ) -> Result<Deployment, DiscoveryError> {
+    if crate::tunnel::is_pull_endpoint(endpoint) {
+        return Err(DiscoveryError::Malformed(
+            "pull:// deployments cannot be registered via POST /deployments — connect a worker to GET /workers/connect"
+                .into(),
+        ));
+    }
     let base = endpoint.trim_end_matches('/');
     let url = format!("{base}/discover");
     let mut req = client
@@ -947,10 +968,26 @@ pub async fn discover_for(
         }
         body.extend_from_slice(&chunk);
     }
+    accept_discovered(base, &content_type, &body, http_name(version))
+}
+
+/// Validates and constructs a [`Deployment`] from raw `/discover` response bytes and headers.
+/// Shared by HTTP push discovery ([`discover_for`]) and pull-mode worker discovery
+/// ([`crate::tunnel::TunnelPool::handshake_and_discover`]).
+pub fn accept_discovered(
+    endpoint: &str,
+    content_type: &str,
+    body: &[u8],
+    discovered_http: &str,
+) -> Result<Deployment, DiscoveryError> {
+    check_discovery_content_type(content_type)?;
+    if body.len() > DISCOVERY_BODY_MAX {
+        return Err(DiscoveryError::TooLarge);
+    }
     let manifest: EndpointManifest =
-        serde_json::from_slice(&body).map_err(|e| DiscoveryError::Malformed(e.to_string()))?;
-    let extras = serde_json::from_slice::<ManifestIdentity>(&body).ok();
-    let mut d = accept(base, manifest)?;
+        serde_json::from_slice(body).map_err(|e| DiscoveryError::Malformed(e.to_string()))?;
+    let extras = serde_json::from_slice::<ManifestIdentity>(body).ok();
+    let mut d = accept(endpoint, manifest)?;
     d.request_identity = extras.as_ref().and_then(|m| m.request_identity.clone());
     d.replay_cache = d.wire_version >= WIRE_REPLAY_DELTA
         && extras
@@ -963,7 +1000,7 @@ pub async fn discover_for(
     d.transport = Some(Transport {
         policy: TransportPolicy::Declared,
         declared: d.protocol_mode,
-        discovered_http: http_name(version).to_string(),
+        discovered_http: discovered_http.to_string(),
         bidi_probe: None,
     });
     Ok(d)

@@ -386,6 +386,7 @@ pub(super) async fn replay_one(
         .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("no deployment {want:?}")))?;
     crate::replay::replay(
         &st.tenant_http,
+        Some(&st.tunnels),
         Some(&st.identity),
         &st.value_urls,
         d,

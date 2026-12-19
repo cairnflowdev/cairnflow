@@ -454,7 +454,17 @@ pub async fn start(cfg: NodeConfig) -> Result<RunningNode, Error> {
     )?;
     tracing::info!(read_path = value_urls.name(), "value read path");
     let value_urls = Arc::new(value_urls);
-    let pool = pool.with_value_urls(Arc::clone(&value_urls));
+    let tunnels = crate::tunnel::TunnelPool::new();
+    tunnels.attach_cluster(
+        node_id.clone(),
+        ports.advertised.clone(),
+        routing.clone(),
+        session.clone(),
+        cluster_secret.clone(),
+    );
+    let pool = pool
+        .with_value_urls(Arc::clone(&value_urls))
+        .with_tunnels(tunnels.clone());
     // The node's shared LRU segment/artifact/queue caches: sized from `--memory-budget`
     // when active, otherwise each cache keeps its standalone default cap.
     let (value_cap, artifact_cap, queue_cap) = match memory_budget {
@@ -786,6 +796,7 @@ pub async fn start(cfg: NodeConfig) -> Result<RunningNode, Error> {
     }))
     .with_cluster_secret(cluster_secret.clone())
     .with_value_urls(value_urls)
+    .with_tunnels(tunnels.clone())
     .with_registry_sync(Some(registry_sync.clone()))
     .with_control(Some(control))
     .with_scrub_last(Some(scrub_last))
@@ -938,6 +949,7 @@ pub async fn start(cfg: NodeConfig) -> Result<RunningNode, Error> {
         _local_lock: local_lock,
         extensions,
         ext_shutdown: ext_shutdown_tx,
+        tunnels,
     })
 }
 

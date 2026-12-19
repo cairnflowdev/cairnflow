@@ -897,12 +897,11 @@ pub(super) async fn drive_rr(
                 return None;
             }
             Some(
-                invoker::call(
-                    &ctx.clients.http,
-                    &deployment.endpoint,
+                invoker::call_deployment(
+                    ctx.clients,
+                    deployment,
                     &inv.target.service,
                     &inv.target.handler,
-                    deployment.wire_version,
                     this,
                     signing,
                     Some(&inv.target.tenant),
@@ -1160,12 +1159,11 @@ pub(super) async fn drive_bidi(
             return None;
         }
         Some(
-            invoker::open_bidi(
-                &ctx.clients.bidi,
-                &deployment.endpoint,
+            invoker::open_bidi_deployment(
+                ctx.clients,
+                deployment,
                 &inv.target.service,
                 &inv.target.handler,
-                deployment.wire_version,
                 body,
                 signing,
                 Some(&inv.target.tenant),

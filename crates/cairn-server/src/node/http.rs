@@ -39,12 +39,18 @@
 use {
     axum::{extract::ConnectInfo, Router},
     hyper::{body::Incoming, server::conn::http1},
-    hyper_util::{
-        rt::{TokioIo, TokioTimer},
-        server::graceful::GracefulShutdown,
+    hyper_util::rt::{TokioIo, TokioTimer},
+    std::{
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+        time::Duration,
     },
-    std::time::Duration,
-    tokio::{net::TcpListener, sync::watch},
+    tokio::{
+        net::TcpListener,
+        sync::{watch, Notify},
+    },
 };
 
 /// Limit on waiting for open connections to close after a shutdown. SSE and
@@ -64,7 +70,8 @@ pub(super) async fn serve(
     builder
         .timer(TokioTimer::new())
         .header_read_timeout(header_timeout);
-    let graceful = GracefulShutdown::new();
+    let open = Arc::new(AtomicUsize::new(0));
+    let drained = Arc::new(Notify::new());
     loop {
         let accepted = tokio::select! {
             r = listener.accept() => r,
@@ -93,20 +100,54 @@ pub(super) async fn serve(
                 tower_service::Service::call(&mut app, req).await
             }
         });
-        let conn = graceful.watch(builder.serve_connection(TokioIo::new(tcp), svc));
+        let conn = builder
+            .serve_connection(TokioIo::new(tcp), svc)
+            .with_upgrades();
+        let mut conn_stop = stop.clone();
+        let open_c = Arc::clone(&open);
+        let drained_c = Arc::clone(&drained);
+        open_c.fetch_add(1, Ordering::AcqRel);
         tokio::spawn(async move {
+            struct ConnGuard(Arc<AtomicUsize>, Arc<Notify>);
+            impl Drop for ConnGuard {
+                fn drop(&mut self) {
+                    if self.0.fetch_sub(1, Ordering::AcqRel) == 1 {
+                        self.1.notify_waiters();
+                    }
+                }
+            }
+            let _guard = ConnGuard(open_c, drained_c);
+            tokio::pin!(conn);
+            let stop_wait = async {
+                let _ = conn_stop.wait_for(|v| *v).await;
+            };
+            let res = tokio::select! {
+                r = &mut conn => r,
+                () = stop_wait => {
+                    conn.as_mut().graceful_shutdown();
+                    conn.await
+                }
+            };
             // An error on one connection (client hung up, header limit hit,
             // malformed request) is that connection's business.
-            if let Err(e) = conn.await {
+            if let Err(e) = res {
                 tracing::trace!(peer = %peer, error = %e, "HTTP connection closed");
             }
         });
     }
     drop(listener);
-    if tokio::time::timeout(DRAIN, graceful.shutdown())
-        .await
-        .is_err()
-    {
+    let drain_fut = async {
+        loop {
+            let notified = drained.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if open.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            notified.await;
+        }
+    };
+    if tokio::time::timeout(DRAIN, drain_fut).await.is_err() {
         tracing::warn!(
             drain_s = DRAIN.as_secs(),
             "HTTP connections still open after the drain limit — dropping"

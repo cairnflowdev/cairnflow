@@ -3,7 +3,8 @@
 The Rust SDK for Cairnflow (Apache-2.0 workspace at `sdk/rust/`). It implements
 [`docs/protocol-v1.md`](../../docs/protocol-v1.md) across wire versions 1 to 6 and passes all 45
 language-neutral traces in [`conformance/`](../../conformance) byte-for-byte over HTTP/1.1
-(`REQUEST_RESPONSE`), HTTP/2 h2c (`BIDI_STREAM`), and AWS Lambda.
+(`REQUEST_RESPONSE`), HTTP/2 h2c (`BIDI_STREAM`), AWS Lambda, and outbound Pull Mode
+(`cairnflow.pull.v1` HTTP/2-over-WebSocket).
 
 ## Crates
 
@@ -80,6 +81,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
     Ok(())
 }
+```
+
+### Pull mode (outbound worker)
+
+Run workers behind NAT or firewalls without exposing an inbound port (`pull` feature, enabled by default):
+
+```rust
+let worker = endpoint.connect(
+    "https://cairnflow.example.com",
+    WorkerOptions::new("orders-pool")
+        .api_key(std::env::var("CAIRNFLOW_API_KEY")?)
+        .max_concurrency(256),
+);
+worker.run().await?; // auto-reconnects; drains cleanly on SIGINT/SIGTERM
 ```
 
 ## Testing

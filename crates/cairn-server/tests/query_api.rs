@@ -1053,6 +1053,10 @@ const QUERY_ENDPOINTS: &[(&str, &str)] = &[
         "— GC operations, not customer data",
     ),
     ("/admin/failpoints", "— tests only"),
+    (
+        "/workers/connect",
+        "— WebSocket upgrade for pull-mode workers, not a read endpoint",
+    ),
 ];
 
 /// **Every read endpoint has a query table or a reason**: a new

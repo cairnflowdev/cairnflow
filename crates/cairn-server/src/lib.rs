@@ -87,6 +87,7 @@ pub mod tenant_purge;
 pub mod tenant_usage;
 pub mod tenants;
 pub mod transport;
+pub mod tunnel;
 pub mod turn;
 pub mod ui;
 pub mod value_output;

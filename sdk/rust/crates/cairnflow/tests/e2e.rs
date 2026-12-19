@@ -120,7 +120,10 @@ async fn start_runtime(bin: &PathBuf) -> RunningNode {
                 break;
             }
         }
-        assert!(Instant::now() < deadline, "runtime /health did not become ready");
+        assert!(
+            Instant::now() < deadline,
+            "runtime /health did not become ready"
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
@@ -216,12 +219,17 @@ async fn run_e2e_mode(bin: &PathBuf, bidi: bool) {
         .expect("identity keys array")
         .iter()
         .filter_map(|v| {
-            v.as_str()
-                .map(ToString::to_string)
-                .or_else(|| v.get("kid").and_then(|k| k.as_str()).map(ToString::to_string))
+            v.as_str().map(ToString::to_string).or_else(|| {
+                v.get("kid")
+                    .and_then(|k| k.as_str())
+                    .map(ToString::to_string)
+            })
         })
         .collect();
-    assert!(!kids.is_empty(), "expected at least one identity kid in {id_resp}");
+    assert!(
+        !kids.is_empty(),
+        "expected at least one identity kid in {id_resp}"
+    );
 
     let charges = Arc::new(AtomicUsize::new(0));
     let ep = Endpoint::builder()
@@ -269,7 +277,11 @@ async fn run_e2e_mode(bin: &PathBuf, bidi: bool) {
 
     let r1: Receipt = client
         .object("OrderService", "order-1")
-        .call_with("submit", &Order { amount: 40 }, cairnflow::InvokeOptions::new().timeout(Duration::from_secs(10)))
+        .call_with(
+            "submit",
+            &Order { amount: 40 },
+            cairnflow::InvokeOptions::new().timeout(Duration::from_secs(10)),
+        )
         .await
         .expect("first submit");
     eprintln!("e2e(bidi={bidi}): r1 ok");
@@ -340,4 +352,182 @@ async fn e2e_real_runtime_rr_and_bidi() {
     };
     run_e2e_mode(&bin, false).await;
     run_e2e_mode(&bin, true).await;
+}
+
+async fn run_pull_e2e_mode(bin: &PathBuf, bidi: bool) {
+    let node = start_runtime(bin).await;
+    let http = reqwest::Client::new();
+
+    // Fetch tenant Ed25519 request-identity public keys (verified inside the pull tunnel too!).
+    let id_resp: serde_json::Value = http
+        .get(format!("{}/identity", node.url))
+        .header("authorization", format!("Bearer {}", node.admin_key))
+        .send()
+        .await
+        .expect("GET /identity")
+        .json()
+        .await
+        .expect("identity JSON");
+    let kids: Vec<String> = id_resp["keys"]
+        .as_array()
+        .expect("keys array")
+        .iter()
+        .filter_map(|v| {
+            v.as_str().map(ToString::to_string).or_else(|| {
+                v.get("kid")
+                    .and_then(|k| k.as_str())
+                    .map(ToString::to_string)
+            })
+        })
+        .collect();
+    assert!(
+        !kids.is_empty(),
+        "runtime published no identity keys: {id_resp}"
+    );
+
+    let charges = Arc::new(AtomicUsize::new(0));
+    let ep = Endpoint::builder()
+        .bind(E2eOrders {
+            charges: charges.clone(),
+        })
+        .bind(E2eSignup)
+        .bidi(bidi)
+        .identity_keys(kids)
+        .build()
+        .expect("build verified pull endpoint");
+
+    // Bad API key must fail fast with PullError::Rejected(401) instead of spinning.
+    let bad_err = ep
+        .connect(
+            &node.url,
+            cairnflow::WorkerOptions::new("bad-pool").api_key("cf_wrong_key"),
+        )
+        .run_until(std::future::pending())
+        .await
+        .unwrap_err();
+    match bad_err {
+        cairnflow::PullError::Rejected { status, .. } => assert_eq!(status, 401),
+        other => panic!("expected PullError::Rejected(401), got {other:?}"),
+    }
+
+    // Connect pull worker outbound — NO inbound TCP listener opened by the SDK!
+    let pool = if bidi {
+        "orders-pull-bidi"
+    } else {
+        "orders-pull-rr"
+    };
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let worker_ep = ep.clone();
+    let worker_url = node.url.clone();
+    let worker_key = node.admin_key.clone();
+    let pool_str = pool.to_string();
+    let worker_task = tokio::spawn(async move {
+        worker_ep
+            .connect(
+                worker_url,
+                cairnflow::WorkerOptions::new(pool_str)
+                    .api_key(worker_key)
+                    .max_concurrency(32),
+            )
+            .run_until(async move {
+                let _ = stop_rx.await;
+            })
+            .await
+            .expect("pull worker clean exit");
+    });
+
+    // Wait until auto-discovery registers `pull://<pool>`.
+    let want_ep = format!("pull://{pool}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let deps: Vec<serde_json::Value> = http
+            .get(format!("{}/deployments", node.url))
+            .header("authorization", format!("Bearer {}", node.admin_key))
+            .send()
+            .await
+            .expect("GET /deployments")
+            .json()
+            .await
+            .expect("deployments JSON");
+        if deps
+            .iter()
+            .any(|d| d["endpoint"].as_str() == Some(want_ep.as_str()))
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "pull deployment {want_ep} did not register within 10s (got {deps:?})"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let client = Client::builder(&node.url)
+        .api_key(&node.admin_key)
+        .timeout(Duration::from_secs(15))
+        .build();
+
+    let r1: Receipt = client
+        .object("OrderService", "pull-order-1")
+        .call("submit", &Order { amount: 45 })
+        .await
+        .expect("pull first submit");
+    assert_eq!(
+        r1,
+        Receipt {
+            receipt: "rcpt-45".into(),
+            total: 45,
+        }
+    );
+
+    let r2: Receipt = client
+        .object("OrderService", "pull-order-1")
+        .call("submit", &Order { amount: 55 })
+        .await
+        .expect("pull second submit");
+    assert_eq!(
+        r2,
+        Receipt {
+            receipt: "rcpt-55".into(),
+            total: 100,
+        }
+    );
+    assert_eq!(charges.load(Ordering::SeqCst), 2);
+
+    let total: i64 = client
+        .object("OrderService", "pull-order-1")
+        .call("total", &())
+        .await
+        .expect("pull shared total");
+    assert_eq!(total, 100);
+
+    let wf = client.workflow("Signup", "pull-user-7");
+    let handle = wf
+        .send("run", &"bob@example.com".to_string())
+        .await
+        .expect("start pull workflow");
+    wf.call::<_, ()>("verify", &"123456".to_string())
+        .await
+        .expect("verify pull promise");
+    let wf_out: String = handle
+        .attach(Some(Duration::from_secs(10)))
+        .await
+        .expect("attach pull workflow");
+    assert_eq!(wf_out, "bob@example.com:123456");
+
+    let _ = stop_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), worker_task)
+        .await
+        .expect("pull worker graceful shutdown timed out")
+        .expect("pull worker join");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_real_runtime_pull_rr_and_bidi() {
+    let Some(bin) = runtime_binary() else {
+        eprintln!("skipping e2e_real_runtime_pull_rr_and_bidi: target/debug/cairnflow not built");
+        return;
+    };
+    run_pull_e2e_mode(&bin, false).await;
+    run_pull_e2e_mode(&bin, true).await;
 }
