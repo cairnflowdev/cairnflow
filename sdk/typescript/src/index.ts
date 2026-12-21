@@ -79,6 +79,15 @@ export {
   type ServiceType,
   workflow,
 } from "./serve.ts";
+export {
+  buildWorkerWsUrl,
+  connectWorker,
+  PULL_SUBPROTOCOL,
+  type PullWorker,
+  PullWorkerError,
+  type PullWorkerErrorCode,
+  type PullWorkerOptions,
+} from "./pull.ts";
 
 export { ReplayCache, type ReplayCacheOptions } from "./replay.ts";
 export {
