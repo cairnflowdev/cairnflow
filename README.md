@@ -13,7 +13,7 @@ https://github.com/user-attachments/assets/5cfbe808-5384-40f6-a80c-a8533bc7b04f
 > **48-second tour** — durable replay across `kill -9`, human approvals suspended to bytes, and stateless nodes over S3. Also on [cairnflow.dev](https://cairnflow.dev/#film).
 
 > **Status: beta.** The on-bucket format is frozen and upgrades migrate data in place, but APIs
-> may still change between minor versions. There are three SDKs: TypeScript, Python and Go. Read
+> may still change between minor versions. There are four SDKs: TypeScript, Python, Go and Rust. Read
 > [`docs/self-hosting-security.md`](docs/self-hosting-security.md) before exposing a cluster to
 > tenants you do not trust.
 
@@ -176,10 +176,10 @@ They differ in where that record lives and what you have to operate.
 |---|---|---|---|---|
 | Where state lives | Object storage only (S3-compatible) | A database you run (Cassandra, PostgreSQL or MySQL; optional Elasticsearch for visibility) | Its own replicated log and RocksDB partitions on local disks, with snapshots to object storage | PostgreSQL |
 | What you operate | Stateless `cairnflow` processes and a bucket | Temporal services plus the database | Restate server nodes with persistent volumes | Your application plus PostgreSQL |
-| How code runs | The engine calls your service over HTTP (push), replaying the journal | Workers poll task queues; workflow code is replayed deterministically | The server calls your service over HTTP (push), replaying the journal | A library inside your process checkpoints steps to PostgreSQL |
+| How code runs | The engine calls your service over HTTP (push) or over outbound pull-mode WebSocket tunnels (`cairnflow.pull.v1`), replaying the journal | Workers poll task queues; workflow code is replayed deterministically | The server calls your service over HTTP (push), replaying the journal | A library inside your process checkpoints steps to PostgreSQL |
 | Commit latency is bounded by | One object-store PUT (tens of milliseconds on S3 Standard; lower on low-latency object stores) | Database write | Replicated log append on local disks (low milliseconds) | PostgreSQL commit |
 | Tenants | Built in (tenants, per-tenant keys, limits, audit, purge) | Namespaces | No tenant concept in the server | Not provided by the library |
-| SDKs | TypeScript, Python, Go | Many languages | Many languages | Several languages |
+| SDKs | TypeScript, Python, Go, Rust | Many languages | Many languages | Several languages |
 | Maturity | Beta | Mature, widely deployed | Production releases | Production releases |
 
 When cairnflow fits: you want durable agents and workflows without operating a stateful
@@ -203,6 +203,7 @@ other.
 | TypeScript SDK, AI SDK integration | [`sdk/typescript/README.md`](sdk/typescript/README.md), [`docs/ai-sdk.md`](docs/ai-sdk.md) |
 | Python SDK | [`sdk/python/README.md`](sdk/python/README.md) |
 | Go SDK | [`sdk/go/README.md`](sdk/go/README.md) |
+| Rust SDK | [`sdk/rust/README.md`](sdk/rust/README.md) |
 | Wire protocol and conformance | [`docs/protocol-v1.md`](docs/protocol-v1.md), [`conformance/README.md`](conformance/README.md) |
 | Architecture and invariants | [`docs/architecture.md`](docs/architecture.md), [`docs/design/decisions.md`](docs/design/decisions.md), [`docs/reliability/irreversible.md`](docs/reliability/irreversible.md) |
 | Subsystem guides | [`docs/guides/`](docs/guides/) |
@@ -229,6 +230,7 @@ exact terms are in each license file.
 | `sdk/typescript/` | Apache-2.0 — [`sdk/typescript/LICENSE`](sdk/typescript/LICENSE) |
 | `sdk/python/` | Apache-2.0 — [`sdk/python/LICENSE`](sdk/python/LICENSE) |
 | `sdk/go/` | Apache-2.0 — [`sdk/go/LICENSE`](sdk/go/LICENSE) |
+| `sdk/rust/` | Apache-2.0 — [`sdk/rust/LICENSE`](sdk/rust/LICENSE) |
 | `conformance/` | Apache-2.0 — [`conformance/LICENSE`](conformance/LICENSE) |
 | `crates/cairn-protocol/proto/protocol.proto` | MIT, derived from Restate's service protocol — see the file header and [`NOTICE`](NOTICE) |
 | `vendor/slatedb` (git submodule, fork of SlateDB) | Apache-2.0, as upstream |
