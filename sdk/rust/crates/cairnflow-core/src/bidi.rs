@@ -227,7 +227,10 @@ pub async fn serve_bidi(
 
         // Process any frames that arrived while the turn was running.
         for f in buffered_during_turn {
-            if !journal.take_with_proposed(f, &turn_out.proposed, &out_tx).await {
+            if !journal
+                .take_with_proposed(f, &turn_out.proposed, &out_tx)
+                .await
+            {
                 return Ok(());
             }
         }
@@ -269,7 +272,10 @@ pub async fn serve_bidi(
                 }
                 None => return Ok(()),
             };
-            if !journal.take_with_proposed(f, &turn_out.proposed, &out_tx).await {
+            if !journal
+                .take_with_proposed(f, &turn_out.proposed, &out_tx)
+                .await
+            {
                 return Ok(());
             }
             if journal.satisfies(&tree) && journal.all_proposed_durable(&turn_out.proposed) {
@@ -382,7 +388,9 @@ fn is_cancel_signal(frame: &Frame) -> bool {
         .is_some_and(|s| {
             matches!(
                 s.signal_id,
-                Some(pb::signal_notification_message::SignalId::Idx(CANCEL_SIGNAL_INDEX))
+                Some(pb::signal_notification_message::SignalId::Idx(
+                    CANCEL_SIGNAL_INDEX
+                ))
             )
         })
 }

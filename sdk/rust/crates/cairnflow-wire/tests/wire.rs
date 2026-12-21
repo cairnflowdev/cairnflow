@@ -10,8 +10,8 @@ use cairnflow_wire::{
     Frame, FrameError, FrameSplitter, Message, MessageType, SuspensionTree, FLAG_REQUESTED_ACK,
     MAX_FRAME_LEN,
 };
-use prost::Message as ProstMessage;
 use proptest::prelude::*;
+use prost::Message as ProstMessage;
 use serde::Deserialize;
 
 fn repo_root() -> PathBuf {
@@ -150,8 +150,14 @@ fn frame_roundtrip_and_splitter_arbitrary_chunks() {
     let decoded = decode_frames(Bytes::from(stream.clone())).expect("decode_frames");
     assert_eq!(decoded.len(), 2);
     assert!(decoded[0].requested_ack());
-    assert_eq!(decode_message(&decoded[0]).unwrap(), Message::Sleep(sleep.clone()));
-    assert_eq!(decode_message(&decoded[1]).unwrap(), Message::GetState(get.clone()));
+    assert_eq!(
+        decode_message(&decoded[0]).unwrap(),
+        Message::Sleep(sleep.clone())
+    );
+    assert_eq!(
+        decode_message(&decoded[1]).unwrap(),
+        Message::GetState(get.clone())
+    );
 
     // Feed 1 byte at a time into FrameSplitter.
     let mut splitter = FrameSplitter::new();
@@ -216,7 +222,7 @@ fn command_diff_ignores_replay_exempt_fields() {
 fn suspension_merge_sorts_utf16() {
     let t1 = SuspensionTree::first_named_signal("\u{1F600}"); // surrogate pair: 0xD83D ...
     let t2 = SuspensionTree::first_named_signal("\u{E000}"); // BMP private use: 0xE000
-    // In UTF-8, U+E000 < U+1F600, but in UTF-16, 0xD83D < 0xE000!
+                                                             // In UTF-8, U+E000 < U+1F600, but in UTF-16, 0xD83D < 0xE000!
     let merged = SuspensionTree::merge(vec![t2, t1]);
     assert_eq!(merged.names, vec!["\u{1F600}", "\u{E000}"]);
 }

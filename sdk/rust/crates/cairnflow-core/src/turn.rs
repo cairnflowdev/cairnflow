@@ -15,16 +15,18 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use cairnflow_wire::{
-    command_diff, decode_frames, decode_message, encode_frames, entry_name_of, pb,
-    Frame, Message, MessageType, SuspensionTree, CANCEL_SIGNAL_INDEX, FIRST_AWAKEABLE_INDEX,
-    FLAG_REQUESTED_ACK, JOURNAL_MISMATCH, MAX_FRAME_LEN, PROTOCOL_VIOLATION,
+    command_diff, decode_frames, decode_message, encode_frames, entry_name_of, pb, Frame, Message,
+    MessageType, SuspensionTree, CANCEL_SIGNAL_INDEX, FIRST_AWAKEABLE_INDEX, FLAG_REQUESTED_ACK,
+    JOURNAL_MISMATCH, MAX_FRAME_LEN, PROTOCOL_VIOLATION,
 };
 use futures::FutureExt;
 use prost::Message as ProstMessage;
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, Notify};
 
-use crate::error::{Failure, FailureKind, HandlerError, HandlerResult, SegmentedValueError, TerminalError};
+use crate::error::{
+    Failure, FailureKind, HandlerError, HandlerResult, SegmentedValueError, TerminalError,
+};
 use crate::rand::CairnRng;
 use crate::values::{
     build_segmented_value, is_segmented, reusable_prefix, AssembledValue, ValuesSession,
@@ -480,7 +482,8 @@ impl TurnHandle {
                     if let Some(ref sid) = sig.signal_id {
                         match sid {
                             pb::signal_notification_message::SignalId::Idx(idx) => {
-                                last_at = inner.record_seen(Leaf::SignalIndex(*idx), stored, at, last_at);
+                                last_at =
+                                    inner.record_seen(Leaf::SignalIndex(*idx), stored, at, last_at);
                                 if *idx == CANCEL_SIGNAL_INDEX {
                                     cancelled = true;
                                 }
@@ -503,8 +506,7 @@ impl TurnHandle {
                     if let Some((cid, stored)) =
                         stored_from_notification(&msg, frame, inner.cfg.values.as_deref())
                     {
-                        last_at =
-                            inner.record_seen(Leaf::Completion(cid), stored, at, last_at);
+                        last_at = inner.record_seen(Leaf::Completion(cid), stored, at, last_at);
                     }
                 }
             }
@@ -603,25 +605,21 @@ impl TurnHandle {
             let key_bytes = Bytes::copy_from_slice(key.as_bytes());
             let key_str = key.to_string();
             let snapshot_for_build = snapshot.clone();
-            let journaled = inner.command(
-                MessageType::GET_EAGER_STATE,
-                None,
-                move || {
-                    let result = match snapshot_for_build {
-                        Some(val) => pb::get_eager_state_command_message::Result::Value(pb::Value {
-                            content: val,
-                            ..pb::Value::default()
-                        }),
-                        None => pb::get_eager_state_command_message::Result::Void(pb::Void {}),
-                    };
-                    pb::GetEagerStateCommandMessage {
-                        key: key_bytes,
-                        name: key_str,
-                        result: Some(result),
-                    }
-                    .encode_to_vec()
-                },
-            )?;
+            let journaled = inner.command(MessageType::GET_EAGER_STATE, None, move || {
+                let result = match snapshot_for_build {
+                    Some(val) => pb::get_eager_state_command_message::Result::Value(pb::Value {
+                        content: val,
+                        ..pb::Value::default()
+                    }),
+                    None => pb::get_eager_state_command_message::Result::Void(pb::Void {}),
+                };
+                pb::GetEagerStateCommandMessage {
+                    key: key_bytes,
+                    name: key_str,
+                    result: Some(result),
+                }
+                .encode_to_vec()
+            })?;
 
             let Some(j) = journaled else {
                 return Ok(CommandTicket::Immediate(match snapshot {
@@ -631,8 +629,9 @@ impl TurnHandle {
             };
 
             inner.known_segmented.remove(key);
-            let m = pb::GetEagerStateCommandMessage::decode(j.payload.clone())
-                .map_err(|e| HandlerError::retryable(500, format!("decode GetEagerState: {e}"), None))?;
+            let m = pb::GetEagerStateCommandMessage::decode(j.payload.clone()).map_err(|e| {
+                HandlerError::retryable(500, format!("decode GetEagerState: {e}"), None)
+            })?;
             return match m.result {
                 Some(pb::get_eager_state_command_message::Result::Value(v)) => {
                     let (bytes, _) = resolve_value(&v, &j, inner.cfg.values.as_deref())?;
@@ -771,8 +770,11 @@ impl TurnHandle {
                 .encode_to_vec()
             })?;
             if let Some(j) = journaled {
-                let m = pb::GetEagerStateKeysCommandMessage::decode(j.payload.clone())
-                    .map_err(|e| HandlerError::retryable(500, format!("decode GetEagerStateKeys: {e}"), None))?;
+                let m = pb::GetEagerStateKeysCommandMessage::decode(j.payload.clone()).map_err(
+                    |e| {
+                        HandlerError::retryable(500, format!("decode GetEagerStateKeys: {e}"), None)
+                    },
+                )?;
                 keys = m
                     .value
                     .map(|sk| {
@@ -797,7 +799,11 @@ impl TurnHandle {
         Ok(CommandTicket::Leaf(Leaf::Completion(id)))
     }
 
-    pub fn sleep(&self, duration: Duration, name: Option<&str>) -> Result<CommandTicket, HandlerError> {
+    pub fn sleep(
+        &self,
+        duration: Duration,
+        name: Option<&str>,
+    ) -> Result<CommandTicket, HandlerError> {
         let now = self.now_ms();
         let mut inner = self.state.inner.lock().unwrap();
         let id = inner.alloc_id();
@@ -1029,7 +1035,11 @@ impl TurnHandle {
         Ok(CommandTicket::Leaf(Leaf::Completion(id)))
     }
 
-    pub fn attach(&self, invocation_id: &str, name: Option<&str>) -> Result<CommandTicket, HandlerError> {
+    pub fn attach(
+        &self,
+        invocation_id: &str,
+        name: Option<&str>,
+    ) -> Result<CommandTicket, HandlerError> {
         let mut inner = self.state.inner.lock().unwrap();
         let id = inner.alloc_id();
         let inv_id = invocation_id.to_string();
@@ -2364,7 +2374,10 @@ impl TurnInner {
                 let satisfiable = w.tree.is_satisfied(
                     |c| self.positions.contains_key(&Leaf::Completion(c)),
                     |s| self.positions.contains_key(&Leaf::SignalIndex(s)),
-                    |n| self.positions.contains_key(&Leaf::SignalName(n.to_string())),
+                    |n| {
+                        self.positions
+                            .contains_key(&Leaf::SignalName(n.to_string()))
+                    },
                 );
                 let has_own_run = w
                     .tree
@@ -3045,23 +3058,21 @@ fn stored_from_notification(
         Message::AttachInvocationCompletion(m) => (
             m.completion_id,
             match m.result {
-                Some(
-                    pb::attach_invocation_completion_notification_message::Result::Value(ref v),
-                ) => stored_from_value(v, frame, session),
-                Some(
-                    pb::attach_invocation_completion_notification_message::Result::Failure(ref f),
-                ) => stored_from_failure(f),
+                Some(pb::attach_invocation_completion_notification_message::Result::Value(
+                    ref v,
+                )) => stored_from_value(v, frame, session),
+                Some(pb::attach_invocation_completion_notification_message::Result::Failure(
+                    ref f,
+                )) => stored_from_failure(f),
                 None => stored_void(),
             },
         ),
         Message::GetInvocationOutputCompletion(m) => (
             m.completion_id,
             match m.result {
-                Some(
-                    pb::get_invocation_output_completion_notification_message::Result::Value(
-                        ref v,
-                    ),
-                ) => stored_from_value(v, frame, session),
+                Some(pb::get_invocation_output_completion_notification_message::Result::Value(
+                    ref v,
+                )) => stored_from_value(v, frame, session),
                 Some(
                     pb::get_invocation_output_completion_notification_message::Result::Failure(
                         ref f,

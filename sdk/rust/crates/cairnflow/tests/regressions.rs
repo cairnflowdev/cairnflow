@@ -79,7 +79,9 @@ async fn p0_1_cancel_replays_completed_steps_before_cancelling_pending_step() {
                 Err(e) if e.is_terminal() && e.code() == cairnflow::CANCELLED_CODE => {
                     Ok("caught-cancel-at-step-2".to_string())
                 }
-                other => Err(TerminalError::with_code(500, format!("unexpected: {other:?}")).into()),
+                other => {
+                    Err(TerminalError::with_code(500, format!("unexpected: {other:?}")).into())
+                }
             }
         })
         .build();
@@ -275,7 +277,11 @@ fn p0_6_suspension_tree_recurses_nested_under_first() {
     assert_eq!(root_all.nested_futures.len(), 1);
     let mid = &root_all.nested_futures[0];
     assert_eq!(mid.waiting_completions, vec![1]);
-    assert_eq!(mid.nested_futures.len(), 1, "nested ALL under FIRST must not be dropped");
+    assert_eq!(
+        mid.nested_futures.len(),
+        1,
+        "nested ALL under FIRST must not be dropped"
+    );
     assert_eq!(mid.nested_futures[0].waiting_completions, vec![2, 3]);
 }
 
@@ -331,7 +337,10 @@ async fn p0_6_partial_all2_emits_flat_single_completion_suspension() {
         })
         .expect("expected Suspension");
     assert_eq!(susp.waiting_completions, vec![2]);
-    assert!(susp.nested_futures.is_empty(), "single remaining leaf must be flat");
+    assert!(
+        susp.nested_futures.is_empty(),
+        "single remaining leaf must be flat"
+    );
 }
 
 #[tokio::test]
@@ -456,7 +465,11 @@ async fn p0_5_fail_closed_endpoint_config_and_multi_member_gzip() {
         .is_err());
 
     // Lambda rejects bidi(true) and returns 400 on invalid base64.
-    let bidi_ep = Endpoint::builder().bind(svc.clone()).bidi(true).build().unwrap();
+    let bidi_ep = Endpoint::builder()
+        .bind(svc.clone())
+        .bidi(true)
+        .build()
+        .unwrap();
     assert!(LambdaAdapter::try_new(bidi_ep).is_err());
 
     let rr_ep = Endpoint::builder().bind(svc).build().unwrap();
@@ -496,7 +509,12 @@ async fn p0_5_fail_closed_endpoint_config_and_multi_member_gzip() {
     );
     hdrs.insert(CONTENT_ENCODING, "gzip".parse().unwrap());
     let resp = rr_ep
-        .handle_buffered(&Method::POST, "/invoke/Sec/ping", &hdrs, Bytes::from(multi_gz))
+        .handle_buffered(
+            &Method::POST,
+            "/invoke/Sec/ping",
+            &hdrs,
+            Bytes::from(multi_gz),
+        )
         .await;
     assert_eq!(resp.status(), StatusCode::OK);
 }
@@ -546,8 +564,8 @@ async fn p1_values_session_rejects_mismatched_len_duplicate_sha_and_parses_origi
         0,
         &pb::GetStateCompletionNotificationMessage {
             completion_id: 1,
-            result: Some(pb::get_state_completion_notification_message::Result::Value(
-                pb::Value {
+            result: Some(
+                pb::get_state_completion_notification_message::Result::Value(pb::Value {
                     content: Bytes::new(),
                     segments: vec![
                         pb::SegmentRef {
@@ -562,8 +580,8 @@ async fn p1_values_session_rejects_mismatched_len_duplicate_sha_and_parses_origi
                         },
                     ],
                     len: 11,
-                },
-            )),
+                }),
+            ),
         },
     );
     assert!(
@@ -683,7 +701,11 @@ fn p1_1_replay_and_segment_caches_handle_churn_cleanly() {
         );
         let body = encode_frames(&[start, make_input(b"1")]);
         let t = rejoin(Some(&rc), body);
-        let kept = keep(Some(&rc), t, &Frame::new(MessageType::SUSPENSION, 0, Bytes::new()).encode());
+        let kept = keep(
+            Some(&rc),
+            t,
+            &Frame::new(MessageType::SUSPENSION, 0, Bytes::new()).encode(),
+        );
         assert_eq!(kept, Some(1));
         rc.delete(&id);
     }
@@ -748,9 +770,7 @@ async fn p1_5_generic_macro_service_and_three_arm_select() {
             MessageType::SIGNAL,
             0,
             &pb::SignalNotificationMessage {
-                signal_id: Some(pb::signal_notification_message::SignalId::Name(
-                    "go".into(),
-                )),
+                signal_id: Some(pb::signal_notification_message::SignalId::Name("go".into())),
                 result: Some(pb::signal_notification_message::Result::Value(pb::Value {
                     content: Bytes::from_static(br#""winner""#),
                     ..pb::Value::default()
@@ -758,7 +778,12 @@ async fn p1_5_generic_macro_service_and_three_arm_select() {
             },
         ),
     ]);
-    let resp = request_response(sel.find_handler("h").unwrap().body.clone(), req, TurnConfig::default()).await;
+    let resp = request_response(
+        sel.find_handler("h").unwrap().body.clone(),
+        req,
+        TurnConfig::default(),
+    )
+    .await;
     let frames = decode_frames(resp).unwrap();
     let out = frames
         .iter()
@@ -843,7 +868,11 @@ async fn p1_6_client_retries_504_handles_429_throttled_and_decodes_crlf_utf8_sse
         .build();
     let out: String = client
         .service("Demo")
-        .call_with("flaky", &(), InvokeOptions::new().timeout(Duration::from_secs(5)))
+        .call_with(
+            "flaky",
+            &(),
+            InvokeOptions::new().timeout(Duration::from_secs(5)),
+        )
         .await
         .expect("504 retry + 429 throttled attach");
     assert_eq!(out, "ok");
@@ -897,13 +926,21 @@ async fn p0_5_rr_rejects_unauthenticated_before_gunzip_and_bidi_supports_gzip_st
             Bytes::from_static(&[0xffu8; 64]),
         )
         .await;
-    assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "auth must run before gunzip");
+    assert_eq!(
+        res.status(),
+        StatusCode::UNAUTHORIZED,
+        "auth must run before gunzip"
+    );
 
     // 2. BIDI_STREAM endpoint accepts a gzip-compressed request stream over h2c.
     let svc_bidi = ServiceBuilder::new("BidiGz")
         .handler_no_input("h", |_ctx| async { Ok("bidi-ok".to_string()) })
         .build();
-    let ep_bidi = Endpoint::builder().bind(svc_bidi).bidi(true).build().unwrap();
+    let ep_bidi = Endpoint::builder()
+        .bind(svc_bidi)
+        .bidi(true)
+        .build()
+        .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr_bidi = listener.local_addr().unwrap();
     let (stop_tx, stop_rx) = oneshot::channel::<()>();
@@ -921,12 +958,10 @@ async fn p0_5_rr_rejects_unauthenticated_before_gunzip_and_bidi_supports_gzip_st
     let gz_req = enc.finish().unwrap();
 
     let stream = tokio::net::TcpStream::connect(addr_bidi).await.unwrap();
-    let (mut sender, conn) = hyper::client::conn::http2::handshake(
-        TokioExecutor::new(),
-        TokioIo::new(stream),
-    )
-    .await
-    .unwrap();
+    let (mut sender, conn) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+            .await
+            .unwrap();
     tokio::spawn(async move {
         let _ = conn.await;
     });
@@ -1030,14 +1065,20 @@ async fn r2_p0_1_sse_clean_eof_terminates_bounded_and_handles_split_utf8_chunks(
         }
     })
     .await;
-    assert!(drained.is_ok(), "SSE clean EOF must terminate cleanly instead of looping forever");
+    assert!(
+        drained.is_ok(),
+        "SSE clean EOF must terminate cleanly instead of looping forever"
+    );
     assert_eq!(events.len(), 1);
     assert_eq!(
         events[0].data.as_ref().and_then(|v| v.as_str()),
         Some("caf\u{00e9} \u{1F680}"),
         "split 4-byte UTF-8 emoji must decode intact"
     );
-    assert!(saw_from.load(Ordering::SeqCst) >= 1, "reconnect must pass ?from=1");
+    assert!(
+        saw_from.load(Ordering::SeqCst) >= 1,
+        "reconnect must pass ?from=1"
+    );
     assert!(
         requests.load(Ordering::SeqCst) <= 4,
         "reconnect attempts must be bounded (got {})",
@@ -1058,16 +1099,29 @@ async fn r2_p0_2_handler_named_discover_works_in_http_and_lambda() {
 
     // 1. GET /invoke/Catalog/discover must NOT return the discovery manifest.
     let get_resp = ep
-        .handle_buffered(&Method::GET, "/invoke/Catalog/discover", &HeaderMap::new(), Bytes::new())
+        .handle_buffered(
+            &Method::GET,
+            "/invoke/Catalog/discover",
+            &HeaderMap::new(),
+            Bytes::new(),
+        )
         .await;
     assert_eq!(get_resp.status(), StatusCode::NOT_FOUND);
 
     // 2. POST /invoke/Catalog/discover must invoke the handler.
     let req_bytes = encode_frames(&[make_start(1, false), make_input(b"null")]);
     let mut headers = HeaderMap::new();
-    headers.insert(CONTENT_TYPE, "application/vnd.cairnflow.invocation.v5".parse().unwrap());
+    headers.insert(
+        CONTENT_TYPE,
+        "application/vnd.cairnflow.invocation.v5".parse().unwrap(),
+    );
     let post_resp = ep
-        .handle_buffered(&Method::POST, "/invoke/Catalog/discover", &headers, req_bytes.clone())
+        .handle_buffered(
+            &Method::POST,
+            "/invoke/Catalog/discover",
+            &headers,
+            req_bytes.clone(),
+        )
         .await;
     assert_eq!(post_resp.status(), StatusCode::OK);
     let body = post_resp.into_body().collect().await.unwrap().to_bytes();
@@ -1106,7 +1160,10 @@ async fn r2_p0_2_handler_named_discover_works_in_http_and_lambda() {
         })
         .await;
     assert_eq!(lresp.status_code, 200);
-    assert!(lresp.is_base64_encoded, "binary invocation response must be base64-encoded");
+    assert!(
+        lresp.is_base64_encoded,
+        "binary invocation response must be base64-encoded"
+    );
     let decoded = STANDARD.decode(&lresp.body).unwrap();
     let lframes = decode_frames(Bytes::from(decoded)).unwrap();
     assert!(lframes.iter().any(|f| f.ty == MessageType::OUTPUT));

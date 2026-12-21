@@ -237,7 +237,11 @@ impl ServiceBuilder {
         F: Fn(Context<'static>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = HandlerResult<O>> + Send + 'static,
     {
-        self.handler_with(name, HandlerOptions::default(), move |ctx, _: serde_json::Value| f(ctx))
+        self.handler_with(
+            name,
+            HandlerOptions::default(),
+            move |ctx, _: serde_json::Value| f(ctx),
+        )
     }
 
     pub fn build(self) -> ServiceDef {
@@ -360,7 +364,11 @@ impl ObjectBuilder {
         F: Fn(ObjectContext<'static>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = HandlerResult<O>> + Send + 'static,
     {
-        self.exclusive_with(name, HandlerOptions::default(), move |ctx, _: serde_json::Value| f(ctx))
+        self.exclusive_with(
+            name,
+            HandlerOptions::default(),
+            move |ctx, _: serde_json::Value| f(ctx),
+        )
     }
 
     pub fn shared_no_input<O, F, Fut>(self, name: impl Into<String>, f: F) -> Self
@@ -369,7 +377,11 @@ impl ObjectBuilder {
         F: Fn(SharedObjectContext<'static>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = HandlerResult<O>> + Send + 'static,
     {
-        self.shared_with(name, HandlerOptions::default(), move |ctx, _: serde_json::Value| f(ctx))
+        self.shared_with(
+            name,
+            HandlerOptions::default(),
+            move |ctx, _: serde_json::Value| f(ctx),
+        )
     }
 
     pub fn build(self) -> ServiceDef {
@@ -492,7 +504,11 @@ impl WorkflowBuilder {
         F: Fn(WorkflowContext<'static>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = HandlerResult<O>> + Send + 'static,
     {
-        self.main_with(name, HandlerOptions::default(), move |ctx, _: serde_json::Value| f(ctx))
+        self.main_with(
+            name,
+            HandlerOptions::default(),
+            move |ctx, _: serde_json::Value| f(ctx),
+        )
     }
 
     pub fn shared_no_input<O, F, Fut>(self, name: impl Into<String>, f: F) -> Self
@@ -501,7 +517,11 @@ impl WorkflowBuilder {
         F: Fn(SharedWorkflowContext<'static>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = HandlerResult<O>> + Send + 'static,
     {
-        self.shared_with(name, HandlerOptions::default(), move |ctx, _: serde_json::Value| f(ctx))
+        self.shared_with(
+            name,
+            HandlerOptions::default(),
+            move |ctx, _: serde_json::Value| f(ctx),
+        )
     }
 
     pub fn build(self) -> ServiceDef {

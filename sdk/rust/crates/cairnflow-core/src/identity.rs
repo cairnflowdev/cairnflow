@@ -91,7 +91,12 @@ impl IdentityVerifier {
     }
 
     /// Verifies scheme, JWT structure, kid, Ed25519 signature, `aud`, and `nbf..=exp`.
-    pub fn verify<'a, F>(&self, header: F, path: &str, now_secs: i64) -> Result<IdentityClaims, IdentityError>
+    pub fn verify<'a, F>(
+        &self,
+        header: F,
+        path: &str,
+        now_secs: i64,
+    ) -> Result<IdentityClaims, IdentityError>
     where
         F: Fn(&str) -> Option<&'a str>,
     {
@@ -100,9 +105,9 @@ impl IdentityVerifier {
                 "missing {SCHEME_HEADER}: {SCHEME_V1}"
             )));
         }
-        let token = header(JWT_HEADER).filter(|s| !s.is_empty()).ok_or_else(|| {
-            IdentityError::new(format!("missing {JWT_HEADER}"))
-        })?;
+        let token = header(JWT_HEADER)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| IdentityError::new(format!("missing {JWT_HEADER}")))?;
         let parts: Vec<&str> = token.split('.').collect();
         if parts.len() != 3 {
             return Err(IdentityError::new("JWT does not have three parts"));
@@ -230,9 +235,7 @@ impl IdentityVerifier {
         }
         if let (Some(ref signed_bsh), Some(body)) = (&claims.bsh, bound.body) {
             if body_hash(body) != *signed_bsh {
-                return Err(IdentityError::new(
-                    "body does not match the signed hash",
-                ));
+                return Err(IdentityError::new("body does not match the signed hash"));
             }
         }
         Ok(claims)
@@ -383,17 +386,17 @@ mod tests {
 
     #[test]
     fn base58_roundtrip_and_invalid_chars() {
-        assert_eq!(base58_decode("StV1DL6CwTryKyV").as_deref(), Some(b"hello world".as_slice()));
-        assert_eq!(base58_decode("112").as_deref(), Some([0u8, 0, 1].as_slice()));
+        assert_eq!(
+            base58_decode("StV1DL6CwTryKyV").as_deref(),
+            Some(b"hello world".as_slice())
+        );
+        assert_eq!(
+            base58_decode("112").as_deref(),
+            Some([0u8, 0, 1].as_slice())
+        );
         assert_eq!(base58_decode("0OIl"), None);
         assert_eq!(base58_encode(b"hello world"), "StV1DL6CwTryKyV");
-        for sample in [
-            &[][..],
-            &[0],
-            &[0, 0, 1],
-            b"hello world",
-            &[0xff; 32],
-        ] {
+        for sample in [&[][..], &[0], &[0, 0, 1], b"hello world", &[0xff; 32]] {
             let encoded = base58_encode(sample);
             let decoded = base58_decode(&encoded).unwrap();
             assert_eq!(decoded, sample);
@@ -426,7 +429,10 @@ mod tests {
         assert_eq!(claims.jti, "ab:0");
         assert_eq!(claims.kid, GOLDEN_KID);
         assert_eq!(claims.host.as_deref(), Some("sdk.example:8080"));
-        assert_eq!(claims.bsh.as_deref(), Some(body_hash(b"golden-body").as_str()));
+        assert_eq!(
+            claims.bsh.as_deref(),
+            Some(body_hash(b"golden-body").as_str())
+        );
 
         // Wrong body hash rejected
         assert!(v

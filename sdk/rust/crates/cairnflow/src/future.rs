@@ -396,9 +396,10 @@ impl<T> Future for WaitAll<T> {
         let cancellable = this.futs.iter().any(|f| f.cancellable());
         if !leaves.is_empty() {
             let mut wid = this.waiter_id;
-            let poll = this.futs[0]
-                .turn()
-                .poll_combinator(&leaves, true, cancellable, &mut wid, cx);
+            let poll =
+                this.futs[0]
+                    .turn()
+                    .poll_combinator(&leaves, true, cancellable, &mut wid, cx);
             this.waiter_id = wid;
             match poll {
                 Poll::Pending => return Poll::Pending,
@@ -478,7 +479,11 @@ impl<T> Future for WaitFirst<T> {
                 };
             }
         }
-        let leaves: Vec<Leaf> = this.futs.iter().map(|f| f.leaf().unwrap().clone()).collect();
+        let leaves: Vec<Leaf> = this
+            .futs
+            .iter()
+            .map(|f| f.leaf().unwrap().clone())
+            .collect();
         let cancellable = this.futs.iter().any(|f| f.cancellable());
         let mut wid = this.waiter_id;
         let poll = this.futs[0]
@@ -541,13 +546,9 @@ impl Future for SelectIndex {
     fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
         let this = self.as_mut().get_mut();
         let mut wid = this.waiter_id;
-        let poll = this.turn.poll_combinator(
-            &this.leaves,
-            false,
-            this.cancellable,
-            &mut wid,
-            cx,
-        );
+        let poll = this
+            .turn
+            .poll_combinator(&this.leaves, false, this.cancellable, &mut wid, cx);
         this.waiter_id = wid;
         match poll {
             Poll::Pending => Poll::Pending,

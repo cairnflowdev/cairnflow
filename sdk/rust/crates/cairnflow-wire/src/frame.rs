@@ -111,8 +111,7 @@ impl Frame {
     }
 
     pub fn encode_into(&self, dst: &mut BytesMut) {
-        let len = u32::try_from(self.payload.len())
-            .expect("frame payload length exceeds u32::MAX");
+        let len = u32::try_from(self.payload.len()).expect("frame payload length exceeds u32::MAX");
         let hdr = FrameHeader {
             ty: self.ty,
             flags: self.flags,

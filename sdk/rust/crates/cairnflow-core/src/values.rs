@@ -140,8 +140,7 @@ impl SegmentCache {
 /// using the WHATWG URL parser (`url::Url`) to match `reqwest` exactly.
 pub fn normalize_origin(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
-    let parsed = Url::parse(trimmed)
-        .map_err(|e| format!("segment origin {raw:?}: {e}"))?;
+    let parsed = Url::parse(trimmed).map_err(|e| format!("segment origin {raw:?}: {e}"))?;
     let scheme = parsed.scheme();
     if scheme != "http" && scheme != "https" {
         return Err(format!("segment origin {raw:?} is not an http(s) origin"));
@@ -355,9 +354,7 @@ impl ValuesSession {
     pub fn add_urls(&self, urls: &[pb::SegmentUrl]) {
         let mut inner = self.inner.lock().unwrap();
         for u in urls {
-            inner
-                .urls
-                .insert((u.sha256.clone(), u.gen), u.url.clone());
+            inner.urls.insert((u.sha256.clone(), u.gen), u.url.clone());
         }
     }
 
@@ -497,9 +494,7 @@ impl ValuesSession {
                 .get(&(r.sha256.clone(), r.gen))
                 .cloned()
                 .ok_or_else(|| {
-                    SegmentedValueError::new(format!(
-                        "{what} is not cached and has no read URL"
-                    ))
+                    SegmentedValueError::new(format!("{what} is not cached and has no read URL"))
                 })?;
             if !url_allowed(&url, &self.allowed_origins) {
                 return Err(SegmentedValueError::new(format!(
@@ -535,12 +530,9 @@ impl ValuesSession {
                         .acquire()
                         .await
                         .map_err(|_| SegmentedValueError::fetch_failed("fetch semaphore closed"))?;
-                    let data = transport
-                        .fetch(job.url, job.len)
-                        .await
-                        .map_err(|detail| {
-                            SegmentedValueError::fetch_failed(format!("{what}: {detail}"))
-                        })?;
+                    let data = transport.fetch(job.url, job.len).await.map_err(|detail| {
+                        SegmentedValueError::fetch_failed(format!("{what}: {detail}"))
+                    })?;
                     if data.len() as u64 != job.len {
                         return Err(SegmentedValueError::fetch_failed(format!(
                             "{what}: got {} bytes, the ref says {}",
