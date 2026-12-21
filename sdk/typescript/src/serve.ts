@@ -453,6 +453,162 @@ class JtiGate implements FrameStream {
   }
 }
 
+/** An h2 stream request body, capped at [`MAX_REQUEST_BODY`]: over ⇒ `BodyTooLarge`. */
+function readH2Body(stream: ServerHttp2Stream): Promise<Uint8Array> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    stream.on("data", (c: Buffer) => {
+      total += c.length;
+      if (total > MAX_REQUEST_BODY) {
+        stream.pause();
+        reject(new BodyTooLarge(`body exceeds ${MAX_REQUEST_BODY} bytes`));
+        return;
+      }
+      chunks.push(c);
+    });
+    stream.on("end", () => resolve(new Uint8Array(Buffer.concat(chunks))));
+    stream.on("error", reject);
+  });
+}
+
+/** Reads an h2 header, falling back from `host` to `:authority`. */
+function h2HeaderOf(h: IncomingHttpHeaders): (name: string) => string | undefined {
+  return (name) => {
+    const v = name === "host" ? (h.host ?? h[":authority"]) : h[name];
+    return Array.isArray(v) ? v[0] : v;
+  };
+}
+
+/**
+ * Attaches `/discover` and `/invoke` handlers to an `Http2Server`, supporting both
+ * `BIDI_STREAM` and `REQUEST_RESPONSE` modes (used by `serve()` and outbound pull workers).
+ */
+export function attachH2(
+  h2: Http2Server,
+  core: EndpointCore,
+  mode: ProtocolMode,
+  usedTokens: UsedTokens,
+): void {
+  const verifier = core.verifier;
+
+  /** h2 has no `Host`: the stream's authority. */
+  function h2Bound(headers: IncomingHttpHeaders): Bound {
+    const authority = headers[":authority"] ?? headers.host;
+    return { host: typeof authority === "string" ? authority : undefined, hosts: core.identityHosts };
+  }
+
+  function openBidi(
+    stream: ServerHttp2Stream,
+    headers: IncomingHttpHeaders,
+    handler: AnyHandler,
+    gate: { jti: string; bsh: string | undefined } | undefined,
+  ): void {
+    // Send headers **immediately**, before reading any byte of the request body.
+    //
+    // On the runtime side, `send()` only returns when the response headers arrive.
+    // Waiting to read all of `Start` before `respond` means both sides wait for each
+    // other — and that hang only shows under load, never in a one-turn test.
+    const enc = String(headers["content-encoding"] ?? "").trim().toLowerCase();
+    const gzipped = enc === "gzip";
+    if (enc !== "" && enc !== "identity" && !(gzipped && core.compression)) {
+      if (!respondIfOpen(stream, { ":status": 415, "content-type": "application/json" })) return;
+      stream.end(JSON.stringify({ error: `content-encoding ${enc} is not enabled (requestCompression)` }));
+      return;
+    }
+    const tooNew = core.tooNew(headers["content-type"] as string | undefined);
+    if (tooNew !== undefined) {
+      if (!respondIfOpen(stream, { ":status": 415, "content-type": "application/json" })) return;
+      stream.end(JSON.stringify({ error: tooNew }));
+      return;
+    }
+    if (!respondIfOpen(stream, { ":status": 200, "content-type": INVOCATION_V1 })) return;
+    const wire = core.wireOf(headers["content-type"] as string | undefined);
+    const frames = new Http2Frames(stream, gzipped);
+    const io =
+      gate === undefined
+        ? frames
+        : new JtiGate(frames, gate.jti, gate.bsh, () => stream.close(http2constants.NGHTTP2_REFUSED_STREAM));
+    void runBidi(handler, io, wire, { cache: core.values, origins: core.segmentOrigins, ...core.valueLimits }).catch((e: unknown) => {
+      // An exception here is an SDK bug, not user code — the turn loop already wraps
+      // the handler. There is no channel left to report on: close and say it loudly.
+      process.emitWarning(`runBidi failed: ${e instanceof Error ? e.stack ?? e.message : String(e)}`);
+      if (!stream.closed) stream.destroy();
+    });
+  }
+
+  h2.on("stream", (stream: ServerHttp2Stream, headers: IncomingHttpHeaders) => {
+    // If the runtime dies (`kill -9`) midway, the stream errors before the turn loop
+    // gets to attach a listener — an unheard `error` crashes the whole SDK process.
+    stream.on("error", () => {});
+    const method = String(headers[":method"] ?? "GET");
+    const path = String(headers[":path"] ?? "/");
+    const bare = path.split("?")[0]!;
+
+    if (mode === "REQUEST_RESPONSE") {
+      void core
+        .answer(method, bare, bare, h2HeaderOf(headers), () => readH2Body(stream))
+        .then((a) => {
+          if (
+            !respondIfOpen(stream, {
+              ":status": a.status,
+              "content-type": a.contentType,
+              ...(a.contentEncoding !== undefined ? { "content-encoding": a.contentEncoding } : {}),
+              ...a.headers,
+            })
+          ) {
+            return;
+          }
+          stream.end(a.body);
+        })
+        .catch((e: unknown) => {
+          if (respondIfOpen(stream, { ":status": 500, "content-type": "application/json" })) {
+            stream.end(JSON.stringify({ error: e instanceof Error ? e.message : String(e) }));
+          }
+        });
+      return;
+    }
+
+    if (method === "GET" && bare === "/discover") {
+      void checkIdentity(verifier, headerOf(headers), bare, DISCOVER_JTI, h2Bound(headers)).then((id) => {
+        if (!id.ok) {
+          if (!respondIfOpen(stream, { ":status": 401, "content-type": "application/json" })) return;
+          stream.end(JSON.stringify({ error: id.why }));
+          return;
+        }
+        if (!respondIfOpen(stream, { ":status": 200, "content-type": DISCOVERY_V1 })) return;
+        stream.end(JSON.stringify(core.manifest()));
+      });
+      return;
+    }
+
+    const handler = core.route(bare, method);
+    if (handler === undefined) {
+      if (!respondIfOpen(stream, { ":status": 404, "content-type": "application/json" })) return;
+      stream.end(JSON.stringify({ error: `no route for ${method} ${path}` }));
+      return;
+    }
+
+    // Identity headers are verified at once (signature, path, expiry); `jti` is compared
+    // with `Start` when the first frame arrives — see [`JtiGate`].
+    void checkIdentity(verifier, headerOf(headers), bare, () => true, h2Bound(headers)).then((id) => {
+      if (!id.ok) {
+        if (!respondIfOpen(stream, { ":status": 401, "content-type": "application/json" })) return;
+        stream.end(JSON.stringify({ error: id.why }));
+        return;
+      }
+      // One JWT, one stream: keyed by its signature (the third part).
+      const jwt = headerOf(headers)(JWT_HEADER);
+      if (verifier !== undefined && !usedTokens.claim(jwt?.split(".")[2] ?? "", id.exp ?? 0)) {
+        if (!respondIfOpen(stream, { ":status": 401, "content-type": "application/json" })) return;
+        stream.end(JSON.stringify({ error: "this request identity token has already opened a stream" }));
+        return;
+      }
+      openBidi(stream, headers, handler, verifier === undefined ? undefined : { jti: id.jti, bsh: id.bsh });
+    });
+  });
+}
+
 export function serve(opts: ServeOptions): Promise<Endpoint> {
   const mode: ProtocolMode = opts.protocolMode ?? "BIDI_STREAM";
   const core = new EndpointCore(
@@ -522,98 +678,7 @@ export function serve(opts: ServeOptions): Promise<Endpoint> {
   // ── HTTP/2 h2c: `/invoke` in BIDI_STREAM mode.
   const h2: Http2Server | undefined =
     mode === "BIDI_STREAM" ? createHttp2Server() : undefined;
-
-  h2?.on("stream", (stream: ServerHttp2Stream, headers: IncomingHttpHeaders) => {
-    // If the runtime dies (`kill -9`) midway, the stream errors before the turn loop
-    // gets to attach a listener — an unheard `error` crashes the whole SDK process.
-    stream.on("error", () => {});
-    const method = String(headers[":method"] ?? "GET");
-    const path = String(headers[":path"] ?? "/");
-
-    const bare = path.split("?")[0]!;
-    if (method === "GET" && bare === "/discover") {
-      void checkIdentity(verifier, headerOf(headers), bare, DISCOVER_JTI, h2Bound(headers)).then((id) => {
-        if (!id.ok) {
-          if (!respondIfOpen(stream, { ":status": 401, "content-type": "application/json" })) return;
-          stream.end(JSON.stringify({ error: id.why }));
-          return;
-        }
-        if (!respondIfOpen(stream, { ":status": 200, "content-type": DISCOVERY_V1 })) return;
-        stream.end(JSON.stringify(core.manifest()));
-      });
-      return;
-    }
-
-    const handler = core.route(bare, method);
-    if (handler === undefined) {
-      if (!respondIfOpen(stream, { ":status": 404, "content-type": "application/json" })) return;
-      stream.end(JSON.stringify({ error: `no route for ${method} ${path}` }));
-      return;
-    }
-
-    // Identity headers are verified at once (signature, path, expiry); `jti` is compared
-    // with `Start` when the first frame arrives — see [`JtiGate`].
-    void checkIdentity(verifier, headerOf(headers), bare, () => true, h2Bound(headers)).then((id) => {
-      if (!id.ok) {
-        if (!respondIfOpen(stream, { ":status": 401, "content-type": "application/json" })) return;
-        stream.end(JSON.stringify({ error: id.why }));
-        return;
-      }
-      // One JWT, one stream: keyed by its signature (the third part).
-      const jwt = headerOf(headers)(JWT_HEADER);
-      if (verifier !== undefined && !usedTokens.claim(jwt?.split(".")[2] ?? "", id.exp ?? 0)) {
-        if (!respondIfOpen(stream, { ":status": 401, "content-type": "application/json" })) return;
-        stream.end(JSON.stringify({ error: "this request identity token has already opened a stream" }));
-        return;
-      }
-      openBidi(stream, headers, handler, verifier === undefined ? undefined : { jti: id.jti, bsh: id.bsh });
-    });
-  });
-
-  /** h2 has no `Host`: the stream's authority. */
-  function h2Bound(headers: IncomingHttpHeaders): Bound {
-    const authority = headers[":authority"];
-    return { host: typeof authority === "string" ? authority : undefined, hosts: core.identityHosts };
-  }
-
-  function openBidi(
-    stream: ServerHttp2Stream,
-    headers: IncomingHttpHeaders,
-    handler: AnyHandler,
-    gate: { jti: string; bsh: string | undefined } | undefined,
-  ): void {
-    // Send headers **immediately**, before reading any byte of the request body.
-    //
-    // On the runtime side, `send()` only returns when the response headers arrive.
-    // Waiting to read all of `Start` before `respond` means both sides wait for each
-    // other — and that hang only shows under load, never in a one-turn test.
-    const enc = String(headers["content-encoding"] ?? "").trim().toLowerCase();
-    const gzipped = enc === "gzip";
-    if (enc !== "" && enc !== "identity" && !(gzipped && core.compression)) {
-      if (!respondIfOpen(stream, { ":status": 415, "content-type": "application/json" })) return;
-      stream.end(JSON.stringify({ error: `content-encoding ${enc} is not enabled (requestCompression)` }));
-      return;
-    }
-    const tooNew = core.tooNew(headers["content-type"] as string | undefined);
-    if (tooNew !== undefined) {
-      if (!respondIfOpen(stream, { ":status": 415, "content-type": "application/json" })) return;
-      stream.end(JSON.stringify({ error: tooNew }));
-      return;
-    }
-    if (!respondIfOpen(stream, { ":status": 200, "content-type": INVOCATION_V1 })) return;
-    const wire = core.wireOf(headers["content-type"] as string | undefined);
-    const frames = new Http2Frames(stream, gzipped);
-    const io =
-      gate === undefined
-        ? frames
-        : new JtiGate(frames, gate.jti, gate.bsh, () => stream.close(http2constants.NGHTTP2_REFUSED_STREAM));
-    void runBidi(handler, io, wire, { cache: core.values, origins: core.segmentOrigins, ...core.valueLimits }).catch((e: unknown) => {
-      // An exception here is an SDK bug, not user code — the turn loop already wraps
-      // the handler. There is no channel left to report on: close and say it loudly.
-      process.emitWarning(`runBidi failed: ${e instanceof Error ? e.stack ?? e.message : String(e)}`);
-      if (!stream.closed) stream.destroy();
-    });
-  }
+  if (h2 !== undefined) attachH2(h2, core, mode, usedTokens);
 
   // ── The port: sniff the preface, then hand the socket to the right server.
   const front = h2 === undefined ? h1 : createNetServer((socket) => sniff(socket, h1, h2));

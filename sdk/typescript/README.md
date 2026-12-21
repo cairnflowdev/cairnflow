@@ -114,6 +114,25 @@ const orders = service("OrderService", {
 await serve({ services: [orders], port: 9080 });
 ```
 
+### Pull mode (outbound worker)
+
+Run workers behind NAT or firewalls without exposing an inbound port (`GET /workers/connect`, RFC 0009):
+
+```ts
+import { connectWorker } from "@cairnflow/sdk";
+
+const worker = connectWorker({
+  url: "https://cairnflow.example.com",
+  pool: "orders-pool",
+  apiKey: process.env.CAIRN_KEY!,
+  services: [orders],
+  identityKeys: [process.env.CAIRN_IDENTITY_KID!],
+  maxConcurrency: 100,
+});
+await worker.ready;
+// Call `await worker.close()` on SIGINT/SIGTERM for graceful HTTP/2 GOAWAY drain.
+```
+
 `serve()` listens on `127.0.0.1` by default — only processes on the same machine can call it. For a
 runtime on another machine or container (Docker, Kubernetes, Fly…), set `hostname`:
 
