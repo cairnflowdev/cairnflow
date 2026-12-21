@@ -9,9 +9,11 @@
 #           runner are left out, see .config/nextest.toml), doctests.
 #   model — the protocol models (cairn-model): about half of the workspace's test
 #           time, so they run beside `rust` instead of inside it.
-#   ts    — SDK typecheck, SDK unit tests (including the binary-backed suites), the
-#           npm tarball smoke test, and the end-to-end matrix
-#           {single node, 4-range cluster on memory://} × {BIDI_STREAM, REQUEST_RESPONSE}.
+#   ts       — TypeScript SDK typecheck, unit/conformance/pull tests, tarball smoke,
+#              and the end-to-end matrix {single node, 4-range cluster} × {BIDI, RR}.
+#   python   — Python SDK unit/conformance tests (with h2 + hypercorn) and pyright.
+#   go       — Go SDK gofmt, go vet, staticcheck and race-enabled unit/conformance tests.
+#   rust-sdk — Rust SDK (`sdk/rust/`) fmt, clippy and unit/wire/conformance tests.
 #   licenses — cargo audit, cargo deny, npm audit and the npm license gate.
 #
 # The full local gate is scripts/check.sh (see CONTRIBUTING.md); nightly.yml runs
@@ -222,3 +224,79 @@ jobs:
           (cd harness && npm audit --audit-level=high)
       - name: npm license gate
         run: node scripts/npm-licenses.ts ui/package-lock.json sdk/typescript/package-lock.json harness/package-lock.json
+
+  python:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: taiki-e/install-action@86f7a0ffb25f40114606501a311ebcfaf882ea32 # v2.88.0
+        with:
+          tool: uv
+      - name: unit and conformance tests (Python 3.11 + h2 + hypercorn)
+        working-directory: sdk/python
+        run: |
+          uv run --no-project --python 3.11 --with 'h2>=4.1,<5' \
+            --with 'hypercorn>=0.17,<0.19' python -m unittest discover -s tests -v
+      - name: typecheck (pyright)
+        working-directory: sdk/python
+        run: |
+          env_dir="$(mktemp -d)"
+          uv venv --quiet --python 3.11 "$env_dir/venv"
+          uv pip install --quiet --python "$env_dir/venv/bin/python" 'h2>=4.1,<5' \
+            'hypercorn>=0.17,<0.19' 'cryptography>=42'
+          uvx --python 3.11 pyright@1.1.407 --pythonpath "$env_dir/venv/bin/python" src example tests
+          rm -rf "$env_dir"
+
+  go:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: sdk/go/go.mod
+      - name: gofmt, go vet and staticcheck
+        working-directory: sdk/go
+        env:
+          GOMEMLIMIT: 1GiB
+          GOWORK: "off"
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "gofmt: not formatted: $unformatted" >&2
+            exit 1
+          fi
+          go vet ./...
+          go vet -tags e2e ./e2e/...
+          go run honnef.co/go/tools/cmd/staticcheck@2026.2.2 ./...
+          go run honnef.co/go/tools/cmd/staticcheck@2026.2.2 -tags e2e ./e2e/...
+      - name: go test -race
+        working-directory: sdk/go
+        env:
+          GOMEMLIMIT: 1GiB
+          GOWORK: "off"
+        run: go test -race -p 1 -count=1 ./...
+
+  rust-sdk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: System tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler
+      - name: Rust toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: sdk/rust -> target
+          key: rust-sdk
+      - name: cargo fmt --check
+        working-directory: sdk/rust
+        run: cargo fmt --all --check
+      - name: cargo clippy
+        working-directory: sdk/rust
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: cargo test
+        working-directory: sdk/rust
+        run: cargo test --workspace
