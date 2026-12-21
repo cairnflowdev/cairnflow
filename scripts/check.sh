@@ -545,15 +545,17 @@ rust_tests() {
   if [ "$NEXTEST" = 1 ]; then cargo nextest run "$@"; else cargo test "$@"; fi
 }
 # Nextest does not run doctests: `cargo test --doc` runs afterwards, and both run even
-# when the first one fails.
+# when the first one fails. `cairn-model` runs in its own step right after (as in `ci.yml`):
+# M3's matrix alone takes >10 min on a shared CI runner and otherwise pushes the combined
+# workspace step past `CHECK_STEP_S`.
 workspace_tests() {
   if [ "$NEXTEST" = 1 ]; then
     local rc=0
-    cargo nextest run --workspace --no-fail-fast || rc=$?
-    cargo test --workspace --doc --no-fail-fast || rc=$?
+    cargo nextest run --workspace --exclude cairn-model --no-fail-fast || rc=$?
+    cargo test --workspace --exclude cairn-model --doc --no-fail-fast || rc=$?
     return "$rc"
   fi
-  cargo test --workspace --no-fail-fast
+  cargo test --workspace --exclude cairn-model --no-fail-fast
 }
 # `--no-fail-fast`: without it cargo stops at the first failing test binary, and the
 # table could only say "at least one failed".
@@ -564,6 +566,7 @@ if [ "$QUICK" = 0 ] && [ "$BILLING_ROW" = 1 ] && [ "$(status_of "cargo test --wo
   [ -x target/debug/cairnflow ] && [ -x target/debug/cairn-ctl ]; then
   billing_start
 fi
+step "cargo test -p cairn-model" fatal "$STEP_S" rust_tests -p cairn-model --no-fail-fast
 # Ambiguous store results (rule 7 of AGENTS.md): each (write or delete, path) pair
 # of an object cairn manages itself — the lease layer and `cluster.conf`, rule book,
 # catalog, deployments, keys, … — first reaches the store and then receives the

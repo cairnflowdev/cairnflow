@@ -10,6 +10,10 @@ import { expect, test } from "./fixtures";
 const INP_BUDGET_MS = 200;
 
 test("INP of a 250-row list ≤ 200 ms", async ({ page }) => {
+  test.skip(
+    process.env.CAIRN_E2E_SKIP_PERF === "1",
+    "wall-clock INP budget is skipped on shared CI runners with unbounded CPU contention",
+  );
   await page.addInitScript(() => {
     const w = window as unknown as { __inp: Map<number, number> };
     w.__inp = new Map();
