@@ -188,7 +188,9 @@ fn build_conformance_service(slow_gate: SlowGate) -> cairnflow::ServiceDef {
         .exclusive("sleepRunSleep", |ctx, _: serde_json::Value| async move {
             let a = ctx.after(Duration::from_secs(1))?;
             let b = ctx.after(Duration::from_secs(2))?;
-            let _: String = ctx.run("pay", |_| async { Ok("result".to_string()) }).await?;
+            let _: String = ctx
+                .run("pay", |_| async { Ok("result".to_string()) })
+                .await?;
             a.await?;
             b.await?;
             Ok("done".to_string())
@@ -202,7 +204,9 @@ fn build_conformance_service(slow_gate: SlowGate) -> cairnflow::ServiceDef {
             ctx.state_keys()?.await
         })
         .exclusive("promise", |ctx, _: serde_json::Value| async move {
-            ctx.promise::<String>("approve").resolve(&"ok".to_string()).await?;
+            ctx.promise::<String>("approve")
+                .resolve(&"ok".to_string())
+                .await?;
             ctx.promise::<String>("approve").get().await
         })
         .exclusive("allOf", |ctx, _: serde_json::Value| async move {
@@ -234,7 +238,10 @@ fn build_conformance_service(slow_gate: SlowGate) -> cairnflow::ServiceDef {
             Ok(s)
         })
         .exclusive("scopedCall", |ctx, _: serde_json::Value| async move {
-            let res: i64 = ctx.scoped("tenant-a", "k1").call("Callee", "work", &1i64)?.await?;
+            let res: i64 = ctx
+                .scoped("tenant-a", "k1")
+                .call("Callee", "work", &1i64)?
+                .await?;
             Ok(res)
         })
         .exclusive("spreadCall", |ctx, _: serde_json::Value| async move {
@@ -268,17 +275,23 @@ fn build_conformance_service(slow_gate: SlowGate) -> cairnflow::ServiceDef {
             let h: String = ctx.get::<String>("history")?.await?.unwrap_or_default();
             Ok(h)
         })
-        .exclusive("segmentedSetReuseTail", |ctx, _: serde_json::Value| async move {
-            let h: String = ctx.get::<String>("history")?.await?.unwrap_or_default();
-            ctx.set("history", &format!("{h}b"))?;
-            Ok("ok".to_string())
-        })
-        .exclusive("segmentedRunResult", |ctx, _: serde_json::Value| async move {
-            let h: String = ctx.get::<String>("history")?.await?.unwrap_or_default();
-            let next = format!("{h}c");
-            let _: String = ctx.run("extend", move |_| async move { Ok(next) }).await?;
-            Ok("ok".to_string())
-        })
+        .exclusive(
+            "segmentedSetReuseTail",
+            |ctx, _: serde_json::Value| async move {
+                let h: String = ctx.get::<String>("history")?.await?.unwrap_or_default();
+                ctx.set("history", &format!("{h}b"))?;
+                Ok("ok".to_string())
+            },
+        )
+        .exclusive(
+            "segmentedRunResult",
+            |ctx, _: serde_json::Value| async move {
+                let h: String = ctx.get::<String>("history")?.await?.unwrap_or_default();
+                let next = format!("{h}c");
+                let _: String = ctx.run("extend", move |_| async move { Ok(next) }).await?;
+                Ok("ok".to_string())
+            },
+        )
         .exclusive("slowRun", move |ctx, _: serde_json::Value| {
             let gate = slow_for_handler.clone();
             async move {
@@ -407,7 +420,10 @@ async fn http1_request(
         let _ = conn.await;
     });
 
-    let mut req = Request::builder().method(method).uri(path).header("host", addr.to_string());
+    let mut req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", addr.to_string());
     for (k, v) in headers {
         req = req.header(k, v);
     }
@@ -420,7 +436,12 @@ async fn http1_request(
             hdrs.insert(k.as_str().to_ascii_lowercase(), s.to_string());
         }
     }
-    let collected = resp.into_body().collect().await.expect("read body").to_bytes();
+    let collected = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("read body")
+        .to_bytes();
     (status, hdrs, collected)
 }
 
@@ -452,7 +473,13 @@ fn check_discover(trace: &Trace, status: u16, headers: &HashMap<String, String>,
     }
 }
 
-fn assert_frame_matches(trace_name: &str, conn_idx: usize, frame_idx: usize, expected: &TraceFrame, actual: &Frame) {
+fn assert_frame_matches(
+    trace_name: &str,
+    conn_idx: usize,
+    frame_idx: usize,
+    expected: &TraceFrame,
+    actual: &Frame,
+) {
     let actual_bytes = actual.encode();
     let expected_bytes = hex_decode(&expected.hex);
 
@@ -480,7 +507,8 @@ fn assert_frame_matches(trace_name: &str, conn_idx: usize, frame_idx: usize, exp
                 "{trace_name} conn #{conn_idx} frame #{frame_idx} ({}): type+flags mismatch",
                 expected.name
             );
-            let err_msg = pb::ErrorMessage::decode(actual.payload.clone()).expect("decode ErrorMessage");
+            let err_msg =
+                pb::ErrorMessage::decode(actual.payload.clone()).expect("decode ErrorMessage");
             if let Some(code) = expected.error_code {
                 assert_eq!(
                     err_msg.code, code,
@@ -558,7 +586,10 @@ async fn run_rr_trace(trace: &Trace, pinned_max: Option<u32>, via_lambda: bool) 
 
     let mut emitted_commands: Vec<Frame> = Vec::new();
     let path = format!("/invoke/{}/{}", trace.handler.service, trace.handler.name);
-    let ct = format!("application/vnd.cairnflow.invocation.v{}", trace.wire_version);
+    let ct = format!(
+        "application/vnd.cairnflow.invocation.v{}",
+        trace.wire_version
+    );
 
     for (ci, conn) in trace.connections.iter().enumerate() {
         if let Some(ref rep) = conn.replay {
@@ -581,7 +612,10 @@ async fn run_rr_trace(trace: &Trace, pinned_max: Option<u32>, via_lambda: bool) 
                         let _ = LambdaAdapter::new(s_ep.clone())
                             .handle(LambdaHttpEvent {
                                 raw_path: p.clone(),
-                                headers: hs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(),
+                                headers: hs
+                                    .iter()
+                                    .map(|(k, v)| (k.to_string(), v.clone()))
+                                    .collect(),
                                 body: Some(STANDARD.encode(b)),
                                 is_base64_encoded: true,
                                 request_context: LambdaRequestContext {
@@ -649,12 +683,23 @@ async fn run_rr_trace(trace: &Trace, pinned_max: Option<u32>, via_lambda: bool) 
             } else {
                 srv.as_ref().unwrap().addr
             };
-            http1_request(addr, Method::POST, &path, req_headers.clone(), req_bytes.clone()).await
+            http1_request(
+                addr,
+                Method::POST,
+                &path,
+                req_headers.clone(),
+                req_bytes.clone(),
+            )
+            .await
         };
 
         if let Some(expected_status) = conn.status {
             assert_eq!(status, expected_status, "{}: conn #{ci} status", trace.name);
-            assert!(resp_body.is_empty(), "{}: conn #{ci} expected empty body", trace.name);
+            assert!(
+                resp_body.is_empty(),
+                "{}: conn #{ci} expected empty body",
+                trace.name
+            );
             continue;
         }
 
@@ -783,7 +828,10 @@ async fn run_bidi_trace(trace: &Trace, pinned_max: Option<u32>) {
     check_discover(trace, st, &hdrs, &body);
 
     let path = format!("/invoke/{}/{}", trace.handler.service, trace.handler.name);
-    let ct = format!("application/vnd.cairnflow.invocation.v{}", trace.wire_version);
+    let ct = format!(
+        "application/vnd.cairnflow.invocation.v{}",
+        trace.wire_version
+    );
     let mut emitted_commands: Vec<Frame> = Vec::new();
 
     for (ci, conn) in trace.connections.iter().enumerate() {
@@ -811,8 +859,18 @@ async fn run_bidi_trace(trace: &Trace, pinned_max: Option<u32>) {
         if let Some(expected_status) = conn.status {
             drop(req_tx);
             let resp = resp_fut.await.expect("h2c send");
-            assert_eq!(resp.status().as_u16(), expected_status, "{}: conn #{ci} status", trace.name);
-            let body = resp.into_body().collect().await.expect("read body").to_bytes();
+            assert_eq!(
+                resp.status().as_u16(),
+                expected_status,
+                "{}: conn #{ci} status",
+                trace.name
+            );
+            let body = resp
+                .into_body()
+                .collect()
+                .await
+                .expect("read body")
+                .to_bytes();
             assert!(body.is_empty());
             continue;
         }
@@ -825,7 +883,12 @@ async fn run_bidi_trace(trace: &Trace, pinned_max: Option<u32>) {
             .await
             .expect("h2c response headers timeout")
             .expect("h2c response");
-        assert_eq!(resp.status().as_u16(), 200, "{}: conn #{ci} status", trace.name);
+        assert_eq!(
+            resp.status().as_u16(),
+            200,
+            "{}: conn #{ci} status",
+            trace.name
+        );
         let mut resp_hdrs = HashMap::new();
         for (k, v) in resp.headers() {
             if let Ok(s) = v.to_str() {
@@ -906,7 +969,9 @@ async fn run_bidi_trace(trace: &Trace, pinned_max: Option<u32>) {
             req_tx_opt.take();
         }
         // Drain until SDK closes its response stream; no extra journal frame may arrive.
-        while let Some(extra) = read_next_frame(&mut resp_body, &mut splitter, &mut pending_rx).await {
+        while let Some(extra) =
+            read_next_frame(&mut resp_body, &mut splitter, &mut pending_rx).await
+        {
             assert!(
                 extra.ty.is_side_channel(),
                 "{}: conn #{ci} SDK sent unexpected journal frame {} after trace end",
@@ -943,7 +1008,11 @@ fn verify_journal(trace: &Trace, emitted_commands: &[Frame]) {
         emitted_commands.len(),
         expected_cmds.len()
     );
-    for (i, (act, exp)) in emitted_commands.iter().zip(expected_cmds.iter()).enumerate() {
+    for (i, (act, exp)) in emitted_commands
+        .iter()
+        .zip(expected_cmds.iter())
+        .enumerate()
+    {
         let exp_ty = MessageType(u16::from_str_radix(exp.ty.trim_start_matches("0x"), 16).unwrap());
         assert_eq!(
             act.ty, exp_ty,
@@ -975,15 +1044,16 @@ async fn conformance_suite_all_traces() {
     let mut total_runs = 0usize;
     for file in &files {
         let raw = std::fs::read_to_string(file).expect("read trace");
-        let trace: Trace = serde_json::from_str(&raw)
-            .unwrap_or_else(|e| panic!("parse {}: {e}", file.display()));
+        let trace: Trace =
+            serde_json::from_str(&raw).unwrap_or_else(|e| panic!("parse {}: {e}", file.display()));
 
         if trace.mode == "REQUEST_RESPONSE" {
             run_rr_trace(&trace, None, false).await;
             total_runs += 1;
 
             // Also test pinned to older wire version when applicable.
-            if trace.sdk_max_protocol_version.is_none() && trace.wire_version < MAX_PROTOCOL_VERSION {
+            if trace.sdk_max_protocol_version.is_none() && trace.wire_version < MAX_PROTOCOL_VERSION
+            {
                 run_rr_trace(&trace, Some(trace.wire_version), false).await;
                 total_runs += 1;
             }
@@ -998,7 +1068,8 @@ async fn conformance_suite_all_traces() {
             run_bidi_trace(&trace, None).await;
             total_runs += 1;
 
-            if trace.sdk_max_protocol_version.is_none() && trace.wire_version < MAX_PROTOCOL_VERSION {
+            if trace.sdk_max_protocol_version.is_none() && trace.wire_version < MAX_PROTOCOL_VERSION
+            {
                 run_bidi_trace(&trace, Some(trace.wire_version)).await;
                 total_runs += 1;
             }

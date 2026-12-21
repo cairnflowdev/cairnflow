@@ -414,7 +414,9 @@ impl EndpointBuilder {
 
 fn validate_services(services: &[ServiceDef]) -> Result<(), ConfigError> {
     if services.is_empty() {
-        return Err(ConfigError("endpoint must bind at least one service".into()));
+        return Err(ConfigError(
+            "endpoint must bind at least one service".into(),
+        ));
     }
     let mut svc_names = HashSet::new();
     for s in services {
@@ -645,10 +647,7 @@ impl Endpoint {
                 .map(|part| part.split(';').next().unwrap_or("").trim())
                 .any(|mt| mt == DISCOVERY_V1 || mt == "*/*" || mt == "application/*");
             if !ok {
-                return text_response(
-                    StatusCode::NOT_ACCEPTABLE,
-                    "unsupported discovery version",
-                );
+                return text_response(StatusCode::NOT_ACCEPTABLE, "unsupported discovery version");
             }
         }
         Response::builder()
@@ -967,7 +966,10 @@ impl Endpoint {
         }
 
         tokio::spawn(async move {
-            if serve_bidi(handler_fn, in_rx, out_tx, bidi_cfg).await.is_err() {
+            if serve_bidi(handler_fn, in_rx, out_tx, bidi_cfg)
+                .await
+                .is_err()
+            {
                 let _ = bytes_tx.send(Err(StreamAbort)).await;
             }
         });

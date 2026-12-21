@@ -56,7 +56,6 @@ pub fn decode_json<T: DeserializeOwned>(bytes: &[u8]) -> HandlerResult<T> {
 
 /// Decodes handler input JSON bytes into `T`. Invalid input is a terminal 400 error.
 pub fn decode_input<T: DeserializeOwned>(bytes: &[u8]) -> HandlerResult<T> {
-    decode_json(bytes).map_err(|e| {
-        HandlerError::terminal(400, format!("invalid handler input: {}", e.message()))
-    })
+    decode_json(bytes)
+        .map_err(|e| HandlerError::terminal(400, format!("invalid handler input: {}", e.message())))
 }

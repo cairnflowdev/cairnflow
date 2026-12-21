@@ -63,10 +63,7 @@ impl OrderService {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let endpoint = Endpoint::builder()
-        .bind(OrderService)
-        .bidi(true)
-        .build()?;
+    let endpoint = Endpoint::builder().bind(OrderService).bidi(true).build()?;
 
     let addr: SocketAddr = "127.0.0.1:9080".parse()?;
     eprintln!("OrderService listening on http://{addr}");

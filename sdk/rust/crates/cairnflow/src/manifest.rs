@@ -45,7 +45,10 @@ pub fn manifest_json(opts: &ManifestOptions, services: &[ServiceDef]) -> Vec<u8>
             "REQUEST_RESPONSE".into()
         }),
     );
-    root.insert("minProtocolVersion".into(), Value::from(MIN_PROTOCOL_VERSION));
+    root.insert(
+        "minProtocolVersion".into(),
+        Value::from(MIN_PROTOCOL_VERSION),
+    );
     root.insert("maxProtocolVersion".into(), Value::from(max_wire));
     if opts.request_identity {
         root.insert("requestIdentity".into(), Value::String("v1".into()));
@@ -99,7 +102,10 @@ pub fn manifest_json(opts: &ManifestOptions, services: &[ServiceDef]) -> Vec<u8>
 fn write_contract(obj: &mut Map<String, Value>, opts: &HandlerOptions, skip_inactivity: bool) {
     if !skip_inactivity {
         if let Some(d) = opts.inactivity_timeout.filter(|d| !d.is_zero()) {
-            obj.insert("inactivityTimeout".into(), Value::from(d.as_millis() as u64));
+            obj.insert(
+                "inactivityTimeout".into(),
+                Value::from(d.as_millis() as u64),
+            );
         }
     }
     if let Some(d) = opts.journal_retention.filter(|d| !d.is_zero()) {

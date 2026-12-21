@@ -39,7 +39,8 @@ impl OrderService {
         let receipt: String = ctx
             .run("charge", move |rc| async move {
                 charges.fetch_add(1, Ordering::SeqCst);
-                rc.stream("events").append(&serde_json::json!({"charged": amount}))?;
+                rc.stream("events")
+                    .append(&serde_json::json!({"charged": amount}))?;
                 Ok(format!("receipt-{amount}"))
             })
             .await?;
@@ -91,7 +92,11 @@ async fn macro_object_runs_side_effect_once_across_replays() {
 
     let status = inv.run().await.expect("run");
     assert_eq!(status, RunStatus::Completed);
-    assert_eq!(charges.load(Ordering::SeqCst), 1, "charge closure must execute exactly once");
+    assert_eq!(
+        charges.load(Ordering::SeqCst),
+        1,
+        "charge closure must execute exactly once"
+    );
 
     let receipt: Receipt = inv.output().expect("output");
     assert_eq!(
@@ -166,17 +171,19 @@ impl CombinedWorkflow {
         let dup_err = p.resolve(&"second".to_string()).await.unwrap_err();
         assert_eq!(dup_err.code(), 409);
 
-        let (sig, ()) =
-            cairnflow::all2(ctx.signal::<String>("go"), ctx.after(Duration::from_secs(10))?)
-                .await?;
+        let (sig, ()) = cairnflow::all2(
+            ctx.signal::<String>("go"),
+            ctx.after(Duration::from_secs(10))?,
+        )
+        .await?;
         Ok(sig)
     }
 }
 
 #[tokio::test]
 async fn harness_handles_nested_suspension_send_signal_and_duplicate_promise() {
-    let mut inv = TestInvocation::new(CombinedWorkflow, "run", &"other-inv".to_string())
-        .key("wf-1");
+    let mut inv =
+        TestInvocation::new(CombinedWorkflow, "run", &"other-inv".to_string()).key("wf-1");
     // Must stop at Waiting because `all2(signal, timer)` waits for an external signal inside a nested tree.
     assert_eq!(inv.run().await.unwrap(), RunStatus::Waiting);
     inv.signal("go", &"done!".to_string());

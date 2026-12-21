@@ -142,7 +142,13 @@ impl LambdaAdapter {
 
         let content_type = resp_headers
             .get("content-type")
-            .map(|s| s.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
+            .map(|s| {
+                s.split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase()
+            })
             .unwrap_or_default();
         let is_encoded = resp_headers
             .get("content-encoding")

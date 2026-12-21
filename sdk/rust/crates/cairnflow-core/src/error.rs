@@ -219,11 +219,7 @@ impl Failure {
         }
     }
 
-    pub fn retryable(
-        code: u32,
-        message: impl Into<String>,
-        retry_after: Option<Duration>,
-    ) -> Self {
+    pub fn retryable(code: u32, message: impl Into<String>, retry_after: Option<Duration>) -> Self {
         Self {
             kind: FailureKind::Retryable,
             code: if code == 0 { 500 } else { code },

@@ -433,7 +433,9 @@ pub trait ContextSideEffects: private::Sealed {
         Fut: Future<Output = HandlerResult<T>> + Send + 'static,
     {
         let ticket = self.turn().run_async(name, cancellable, |scope| {
-            let rc = RunContext { scope: scope.clone() };
+            let rc = RunContext {
+                scope: scope.clone(),
+            };
             let fut = f(rc);
             async move {
                 match fut.await {
@@ -611,7 +613,11 @@ pub trait ContextCalls: private::Sealed {
     }
 
     /// Returns a scoped view whose calls all carry `scope` and `limit_key` (wire v2).
-    fn scoped<'a>(&'a self, scope: impl Into<String>, limit_key: impl Into<String>) -> ScopedContext<'a> {
+    fn scoped<'a>(
+        &'a self,
+        scope: impl Into<String>,
+        limit_key: impl Into<String>,
+    ) -> ScopedContext<'a> {
         ScopedContext {
             turn: self.turn().clone(),
             scope: scope.into(),
@@ -753,8 +759,11 @@ pub trait ContextSignals: private::Sealed {
         value: &T,
     ) -> HandlerResult<()> {
         let bytes = encode_json(value)?;
-        self.turn()
-            .send_signal(target_invocation_id, SignalId::Name(name.to_string()), Some(bytes))
+        self.turn().send_signal(
+            target_invocation_id,
+            SignalId::Name(name.to_string()),
+            Some(bytes),
+        )
     }
 
     fn send_signal_by_index<T: Serialize>(
@@ -836,13 +845,7 @@ impl<T: Serialize + DeserializeOwned> DurablePromise<T> {
 
     pub async fn peek(&self) -> HandlerResult<Option<T>> {
         let ticket = self.turn.peek_promise(&self.name)?;
-        CairnFuture::new(
-            self.turn.clone(),
-            ticket,
-            false,
-            decode_optional_json::<T>,
-        )
-        .await
+        CairnFuture::new(self.turn.clone(), ticket, false, decode_optional_json::<T>).await
     }
 
     pub async fn resolve(&self, value: &T) -> HandlerResult<()> {
@@ -908,7 +911,9 @@ impl StreamHandle {
         let payload = payload.into();
         let builder: Box<dyn FnOnce(StreamRecordIdent) -> Bytes> = Box::new(move |_| payload);
         match &self.target {
-            HandleTarget::Run(scope) => scope.append_stream(&self.name, self.durable, Some(builder)),
+            HandleTarget::Run(scope) => {
+                scope.append_stream(&self.name, self.durable, Some(builder))
+            }
             HandleTarget::Turn(turn) => {
                 turn.append_stream(&self.name, self.durable, None, Some(builder))
             }
@@ -1063,7 +1068,9 @@ impl ContextStreams for SharedWorkflowContext<'_> {}
 
 fn decode_void(res: JournalResult) -> HandlerResult<()> {
     match res {
-        JournalResult::Failure { code, message } => Err(TerminalError::with_code(code, message).into()),
+        JournalResult::Failure { code, message } => {
+            Err(TerminalError::with_code(code, message).into())
+        }
         _ => Ok(()),
     }
 }
@@ -1072,7 +1079,9 @@ fn decode_optional_raw(res: JournalResult) -> HandlerResult<Option<Bytes>> {
     match res {
         JournalResult::Void => Ok(None),
         JournalResult::Value(b) => Ok(Some(b)),
-        JournalResult::Failure { code, message } => Err(TerminalError::with_code(code, message).into()),
+        JournalResult::Failure { code, message } => {
+            Err(TerminalError::with_code(code, message).into())
+        }
         JournalResult::StateKeys(_) => Ok(None),
     }
 }
@@ -1081,7 +1090,9 @@ fn decode_optional_json<T: DeserializeOwned>(res: JournalResult) -> HandlerResul
     match res {
         JournalResult::Void => Ok(None),
         JournalResult::Value(b) => decode_json::<T>(&b).map(Some),
-        JournalResult::Failure { code, message } => Err(TerminalError::with_code(code, message).into()),
+        JournalResult::Failure { code, message } => {
+            Err(TerminalError::with_code(code, message).into())
+        }
         JournalResult::StateKeys(_) => Ok(None),
     }
 }
@@ -1090,7 +1101,9 @@ fn decode_required_json<T: DeserializeOwned>(res: JournalResult) -> HandlerResul
     match res {
         JournalResult::Value(b) => decode_json::<T>(&b),
         JournalResult::Void => decode_json::<T>(b"null"),
-        JournalResult::Failure { code, message } => Err(TerminalError::with_code(code, message).into()),
+        JournalResult::Failure { code, message } => {
+            Err(TerminalError::with_code(code, message).into())
+        }
         JournalResult::StateKeys(keys) => {
             let bytes = encode_json(&keys)?;
             decode_json::<T>(&bytes)
@@ -1102,7 +1115,9 @@ fn decode_state_keys(res: JournalResult) -> HandlerResult<Vec<String>> {
     match res {
         JournalResult::StateKeys(keys) => Ok(keys),
         JournalResult::Void => Ok(Vec::new()),
-        JournalResult::Failure { code, message } => Err(TerminalError::with_code(code, message).into()),
+        JournalResult::Failure { code, message } => {
+            Err(TerminalError::with_code(code, message).into())
+        }
         JournalResult::Value(b) => decode_json::<Vec<String>>(&b),
     }
 }

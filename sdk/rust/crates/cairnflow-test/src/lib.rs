@@ -99,11 +99,7 @@ pub struct TestInvocation {
 
 impl TestInvocation {
     /// Creates a new test invocation for `handler` on `service` with JSON `input`.
-    pub fn new<I: Serialize>(
-        service: impl BindableService,
-        handler: &str,
-        input: &I,
-    ) -> Self {
+    pub fn new<I: Serialize>(service: impl BindableService, handler: &str, input: &I) -> Self {
         let def = service.into_service_def();
         assert!(
             def.find_handler(handler).is_some(),
@@ -243,7 +239,10 @@ impl TestInvocation {
                     }
                     Message::GetState(m) => {
                         self.journal.push(frame);
-                        let result = match self.state.get(&String::from_utf8_lossy(&m.key).into_owned()) {
+                        let result = match self
+                            .state
+                            .get(&String::from_utf8_lossy(&m.key).into_owned())
+                        {
                             Some(v) => Some(
                                 pb::get_state_completion_notification_message::Result::Value(
                                     pb::Value {
@@ -252,11 +251,11 @@ impl TestInvocation {
                                     },
                                 ),
                             ),
-                            None => Some(
-                                pb::get_state_completion_notification_message::Result::Void(
+                            None => {
+                                Some(pb::get_state_completion_notification_message::Result::Void(
                                     pb::Void {},
-                                ),
-                            ),
+                                ))
+                            }
                         };
                         self.push_completion(
                             m.result_completion_id,
@@ -310,7 +309,8 @@ impl TestInvocation {
                     }
                     Message::Sleep(m) => {
                         self.journal.push(frame);
-                        self.pending_timers.insert(m.result_completion_id, m.wake_up_time);
+                        self.pending_timers
+                            .insert(m.result_completion_id, m.wake_up_time);
                     }
                     Message::Run(_) => {
                         self.journal.push(frame);
@@ -326,9 +326,9 @@ impl TestInvocation {
                             Some(pb::propose_run_completion_message::Result::SegmentedValue(v)) => {
                                 Some(pb::run_completion_notification_message::Result::Value(v))
                             }
-                            Some(pb::propose_run_completion_message::Result::Failure(f)) => Some(
-                                pb::run_completion_notification_message::Result::Failure(f),
-                            ),
+                            Some(pb::propose_run_completion_message::Result::Failure(f)) => {
+                                Some(pb::run_completion_notification_message::Result::Failure(f))
+                            }
                             None => None,
                         };
                         self.push_completion(
@@ -349,23 +349,23 @@ impl TestInvocation {
                         let stub_key = (m.service_name.clone(), m.handler_name.clone());
                         if let Some(stub) = self.stubs.get(&stub_key).cloned() {
                             let result = match stub(&m.key, m.parameter) {
-                                Ok(bytes) => Some(
-                                    pb::call_completion_notification_message::Result::Value(
+                                Ok(bytes) => {
+                                    Some(pb::call_completion_notification_message::Result::Value(
                                         pb::Value {
                                             content: bytes,
                                             ..pb::Value::default()
                                         },
-                                    ),
-                                ),
-                                Err(e) => Some(
-                                    pb::call_completion_notification_message::Result::Failure(
+                                    ))
+                                }
+                                Err(e) => {
+                                    Some(pb::call_completion_notification_message::Result::Failure(
                                         pb::Failure {
                                             code: e.code(),
                                             message: e.message().to_string(),
                                             metadata: Vec::new(),
                                         },
-                                    ),
-                                ),
+                                    ))
+                                }
                             };
                             self.push_completion(
                                 m.result_completion_id,
@@ -690,9 +690,7 @@ impl TestInvocation {
             MessageType::SIGNAL,
             0,
             &pb::SignalNotificationMessage {
-                signal_id: Some(pb::signal_notification_message::SignalId::Idx(
-                    signal_index,
-                )),
+                signal_id: Some(pb::signal_notification_message::SignalId::Idx(signal_index)),
                 result: Some(pb::signal_notification_message::Result::Value(pb::Value {
                     content: bytes,
                     ..pb::Value::default()
@@ -707,9 +705,7 @@ impl TestInvocation {
             MessageType::SIGNAL,
             0,
             &pb::SignalNotificationMessage {
-                signal_id: Some(pb::signal_notification_message::SignalId::Idx(
-                    signal_index,
-                )),
+                signal_id: Some(pb::signal_notification_message::SignalId::Idx(signal_index)),
                 result: Some(pb::signal_notification_message::Result::Failure(
                     pb::Failure {
                         code,
@@ -724,12 +720,8 @@ impl TestInvocation {
     /// Resolves a durable promise externally (for handlers waiting on `ctx.promise(name).get()`).
     pub fn resolve_promise<T: Serialize>(&mut self, name: &str, value: &T) {
         let bytes = encode_json(value).expect("serialize promise");
-        self.promises
-            .insert(name.to_string(), Ok(bytes.clone()));
-        let waiters: Vec<u32> = self
-            .pending_promises
-            .remove(name)
-            .unwrap_or_default();
+        self.promises.insert(name.to_string(), Ok(bytes.clone()));
+        let waiters: Vec<u32> = self.pending_promises.remove(name).unwrap_or_default();
         for cid in waiters {
             self.push_completion(
                 cid,
@@ -757,10 +749,7 @@ impl TestInvocation {
         let msg = message.into();
         self.promises
             .insert(name.to_string(), Err((code, msg.clone())));
-        let waiters: Vec<u32> = self
-            .pending_promises
-            .remove(name)
-            .unwrap_or_default();
+        let waiters: Vec<u32> = self.pending_promises.remove(name).unwrap_or_default();
         for cid in waiters {
             self.push_completion(
                 cid,
@@ -881,9 +870,7 @@ impl TestInvocation {
     }
 
     pub fn get_state<T: DeserializeOwned>(&self, key: &str) -> Option<T> {
-        self.state
-            .get(key)
-            .and_then(|b| decode_json::<T>(b).ok())
+        self.state.get(key).and_then(|b| decode_json::<T>(b).ok())
     }
 
     pub fn state_keys(&self) -> Vec<String> {

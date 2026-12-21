@@ -365,8 +365,8 @@ impl Client {
                     .and_then(|o| o.get("code").and_then(|s| s.as_str()))
                     == Some("queue_bytes_limit");
                 if !carries_id && !is_queue_bytes_limit {
-                    let delay = parse_retry_after(&resp_headers)
-                        .unwrap_or_else(|| backoff(attempt));
+                    let delay =
+                        parse_retry_after(&resp_headers).unwrap_or_else(|| backoff(attempt));
                     let rem = self.max_elapsed.saturating_sub(started.elapsed());
                     if !rem.is_zero() {
                         resent = true;
@@ -496,7 +496,9 @@ fn settle(res: &RawResponse) -> Result<Settled, ClientError> {
                     .to_string();
                 return Ok(Settled::Done(out));
             }
-            Ok(Settled::Done(String::from_utf8_lossy(&res.body).into_owned()))
+            Ok(Settled::Done(
+                String::from_utf8_lossy(&res.body).into_owned(),
+            ))
         }
         202 => Ok(Settled::Pending(id)),
         429 if status_str == "throttled" && !id.is_empty() => Ok(Settled::Pending(id)),
@@ -971,8 +973,7 @@ impl InvocationHandle {
                         if st.client.follow_leader {
                             if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) {
                                 if let Some(leader) = v.get("leader").and_then(|l| l.as_str()) {
-                                    if let Some(safe) =
-                                        safe_leader_url(&st.client.base_url, leader)
+                                    if let Some(safe) = safe_leader_url(&st.client.base_url, leader)
                                     {
                                         st.base = safe;
                                     }
@@ -995,10 +996,7 @@ impl InvocationHandle {
                         let code = status.as_u16();
                         let body = resp.text().await.unwrap_or_default();
                         st.done = true;
-                        return Some((
-                            Err(ClientError::Http { status: code, body }),
-                            st,
-                        ));
+                        return Some((Err(ClientError::Http { status: code, body }), st));
                     }
                     st.buf.clear();
                     st.active = Some(Box::pin(resp.bytes_stream()));
@@ -1232,7 +1230,11 @@ impl PromiseHandle {
     pub async fn resolve<T: Serialize>(&self, value: &T) -> Result<PromiseAck, ClientError> {
         let body = serde_json::to_vec(value).map_err(|e| ClientError::Codec(e.to_string()))?;
         self.client
-            .do_json(Method::POST, &format!("{}/resolve", self.base()), Some(body))
+            .do_json(
+                Method::POST,
+                &format!("{}/resolve", self.base()),
+                Some(body),
+            )
             .await
     }
 
@@ -1326,8 +1328,8 @@ impl SchedulesClient {
             return Ok(None);
         }
         if (200..300).contains(&res.status) {
-            let v = serde_json::from_slice(&res.body)
-                .map_err(|e| ClientError::Codec(e.to_string()))?;
+            let v =
+                serde_json::from_slice(&res.body).map_err(|e| ClientError::Codec(e.to_string()))?;
             Ok(Some(v))
         } else {
             Err(ClientError::Http {
@@ -1637,7 +1639,10 @@ mod tests {
             Some("http://node-b.local:8080".to_string())
         );
         assert_eq!(safe_leader_url("https://node-a.example", "not-a-url"), None);
-        assert_eq!(safe_leader_url("http://node-a.local:8080", "not-a-url"), None);
+        assert_eq!(
+            safe_leader_url("http://node-a.local:8080", "not-a-url"),
+            None
+        );
         assert_eq!(
             safe_leader_url("https://node-a.example", "https://user:pw@node-b.example"),
             None
