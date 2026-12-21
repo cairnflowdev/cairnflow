@@ -13,11 +13,11 @@ import asyncio
 import json
 import logging
 import zlib
-from typing import Any
+from typing import Any, Protocol
 
 from ._bidi import FrameSplitter, QueueStream, run_bidi
 from ._wire import FrameError
-from .endpoint import DISCOVERY_V1, INVOCATION_V1, MAX_REQUEST_BODY, Endpoint
+from .endpoint import DISCOVERY_V1, INVOCATION_V1, MAX_REQUEST_BODY, BodyTooLarge, Endpoint
 from .identity import DISCOVER_JTI
 
 try:
@@ -33,11 +33,29 @@ try:
         WindowUpdated,
     )
     from h2.exceptions import ProtocolError, StreamClosedError
+    from h2.settings import SettingCodes
 except ImportError as e:  # pragma: no cover - exercised only without the extra
     raise ImportError(
-        "BIDI_STREAM needs the optional dependency h2: pip install 'cairnflow[bidi]' "
+        "BIDI_STREAM and pull mode need the optional dependency h2: pip install 'cairnflow[bidi]' "
         "(or serve with protocol_mode='REQUEST_RESPONSE')"
     ) from e
+
+
+class _ByteWriter(Protocol):
+    def write(self, data: bytes) -> Any: ...
+    async def drain(self) -> None: ...
+    def is_closing(self) -> bool: ...
+    def close(self) -> None: ...
+
+
+class _RrStream:
+    def __init__(self, sid: int, method: str, path: str, headers: dict[str, str]) -> None:
+        self.sid = sid
+        self.method = method
+        self.path = path
+        self.headers = headers
+        self.buf = bytearray()
+        self.too_large = False
 
 log = logging.getLogger("cairnflow")
 
@@ -82,16 +100,49 @@ class _Stream:
 
 
 class _Session:
-    def __init__(self, endpoint: Endpoint, writer: asyncio.StreamWriter) -> None:
+    def __init__(
+        self,
+        endpoint: Endpoint,
+        writer: _ByteWriter,
+        *,
+        max_concurrency: int | None = None,
+    ) -> None:
         self.endpoint = endpoint
         self.writer = writer
+        self._max_concurrency = max_concurrency
         self.conn = H2Connection(H2Configuration(client_side=False, header_encoding="utf-8"))
         self.streams: dict[int, _Stream] = {}
+        self._rr: dict[int, _RrStream] = {}
+        self._tasks: set[asyncio.Task[None]] = set()
+        self._draining = False
 
     def flush(self) -> None:
         data = self.conn.data_to_send()
         if data and not self.writer.is_closing():
             self.writer.write(data)
+
+    async def drain(self, timeout: float) -> None:
+        """Stops accepting new streams, waits up to ``timeout`` for active turns, then sends GOAWAY."""
+        if self._draining:
+            return
+        self._draining = True
+        if self._tasks:
+            await asyncio.wait(list(self._tasks), timeout=max(0.05, timeout))
+        try:
+            self.conn.close_connection()
+            self.flush()
+            if not self.writer.is_closing():
+                await self.writer.drain()
+        except (ConnectionError, ProtocolError):
+            pass
+        if not self.writer.is_closing():
+            self.writer.close()
+
+    def _spawn(self, coro: Any) -> asyncio.Task[None]:
+        task: asyncio.Task[None] = asyncio.get_running_loop().create_task(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
 
     def pump(self, s: _Stream) -> None:
         """Sends what flow control allows; ends the stream once everything is out."""
@@ -117,9 +168,13 @@ class _Session:
         if s.closed and s.remote_ended:
             self.streams.pop(s.sid, None)
 
-    async def run(self, reader: asyncio.StreamReader, prefix: bytes) -> None:
+    async def run(self, reader: asyncio.StreamReader, prefix: bytes = b"") -> None:
         self.conn.initiate_connection()
+        if self._max_concurrency is not None:
+            self.conn.update_settings({SettingCodes.MAX_CONCURRENT_STREAMS: self._max_concurrency})
         self.flush()
+        if not self.writer.is_closing():
+            await self.writer.drain()
         data = prefix
         try:
             while True:
@@ -132,27 +187,80 @@ class _Session:
                     for ev in events:
                         self.handle(ev)
                     self.flush()
-                    await self.writer.drain()
+                    if not self.writer.is_closing():
+                        await self.writer.drain()
                 data = await reader.read(65536)
                 if not data:
                     return
         except (ConnectionError, asyncio.IncompleteReadError):
             return
         finally:
+            self._rr.clear()
             for s in self.streams.values():
                 s.closed = True
                 s.io.finish()
-            self.writer.close()
+            if not self.writer.is_closing():
+                self.writer.close()
 
-    def respond(self, sid: int, status: int, content_type: str, body: bytes) -> None:
-        self.conn.send_headers(sid, [(":status", str(status)), ("content-type", content_type)])
-        self.conn.send_data(sid, body, end_stream=True)
+    def respond(
+        self,
+        sid: int,
+        status: int,
+        content_type: str,
+        body: bytes,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        hdrs: list[tuple[str, str]] = [(":status", str(status)), ("content-type", content_type)]
+        if extra_headers:
+            for k, v in extra_headers.items():
+                lk = k.lower()
+                if lk not in (":status", "content-type", "content-length"):
+                    hdrs.append((lk, v))
+        try:
+            self.conn.send_headers(sid, hdrs, end_stream=(len(body) == 0))
+        except (StreamClosedError, ProtocolError):
+            return
+        if not body:
+            self.flush()
+            return
+        s = _Stream(self, sid, False)
+        s.remote_ended = True
+        self.streams[sid] = s
+        s.out += body
+        s.want_end = True
+        self.pump(s)
+
+    def _finish_rr(self, rr: _RrStream) -> None:
+        async def run_rr() -> None:
+            async def read_body() -> bytes:
+                if rr.too_large:
+                    raise BodyTooLarge()
+                return bytes(rr.buf)
+
+            try:
+                ans = await self.endpoint.answer(rr.method, rr.path, rr.headers, read_body)
+            except Exception as e:  # noqa: BLE001 - isolate one turn failure
+                log.exception("cairnflow: request %s %s failed", rr.method, rr.path)
+                self.respond(rr.sid, 500, "application/json", json.dumps({"error": type(e).__name__}).encode())
+                return
+            self.respond(rr.sid, ans.status, ans.content_type, ans.body, ans.headers)
+
+        self._spawn(run_rr())
 
     def handle(self, ev: Any) -> None:
         if isinstance(ev, RequestReceived):
             self.request(ev)
         elif isinstance(ev, DataReceived):
             self.conn.acknowledge_received_data(ev.flow_controlled_length, ev.stream_id)
+            rr = self._rr.get(ev.stream_id)
+            if rr is not None:
+                if not rr.too_large:
+                    if len(rr.buf) + len(ev.data) > MAX_REQUEST_BODY:
+                        rr.too_large = True
+                        rr.buf.clear()
+                    else:
+                        rr.buf += ev.data
+                return
             s = self.streams.get(ev.stream_id)
             if s is not None and not s.closed:
                 try:
@@ -163,6 +271,10 @@ class _Session:
                     s.io.finish()
                     self.conn.reset_stream(ev.stream_id, ErrorCodes.PROTOCOL_ERROR)
         elif isinstance(ev, StreamEnded):
+            rr = self._rr.pop(ev.stream_id, None)
+            if rr is not None:
+                self._finish_rr(rr)
+                return
             s = self.streams.get(ev.stream_id)
             if s is not None:
                 s.remote_ended = True
@@ -170,6 +282,7 @@ class _Session:
                 self.forget(s)
         elif isinstance(ev, StreamReset):
             # The runtime closing the stream is how it says "turn over"; not an error.
+            self._rr.pop(ev.stream_id, None)
             s = self.streams.pop(ev.stream_id, None)
             if s is not None:
                 s.closed = True
@@ -181,18 +294,32 @@ class _Session:
                 if s is not None and (s.out or s.want_end):
                     self.pump(s)
         elif isinstance(ev, ConnectionTerminated):
+            self._rr.clear()
             for s in self.streams.values():
                 s.closed = True
                 s.io.finish()
 
     def request(self, ev: RequestReceived) -> None:
+        sid = ev.stream_id
+        if self._draining:
+            try:
+                self.conn.reset_stream(sid, ErrorCodes.REFUSED_STREAM)
+            except (StreamClosedError, ProtocolError):
+                pass
+            return
         headers: dict[str, str] = {}
         for k, v in ev.headers:
             headers[str(k).lower()] = str(v)
-        sid = ev.stream_id
         method = headers.get(":method", "GET")
         path = headers.get(":path", "/").split("?", 1)[0]
         ep = self.endpoint
+        if ep.mode == "REQUEST_RESPONSE":
+            rr = _RrStream(sid, method, path, headers)
+            if ev.stream_ended is not None:
+                self._finish_rr(rr)
+            else:
+                self._rr[sid] = rr
+            return
         if method == "GET" and path == "/discover":
             who = ep.identify(headers, path, DISCOVER_JTI)
             if isinstance(who, str):
@@ -239,7 +366,7 @@ class _Session:
             finally:
                 self.forget(s)
 
-        s.task = asyncio.get_running_loop().create_task(go())
+        s.task = self._spawn(go())
 
     def refuse(self, s: _Stream) -> None:
         if s.closed:

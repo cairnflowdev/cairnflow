@@ -87,6 +87,14 @@ from .errors import (
     TerminalError,
     TurnFailed,
 )
+from .pull import (
+    PULL_SUBPROTOCOL,
+    PullWorker,
+    PullWorkerError,
+    build_worker_ws_url,
+    connect_worker,
+    run_worker,
+)
 from .serve import serve, start
 from .service import HandlerOptions, RetryPolicy, Service, VirtualObject, Workflow
 
@@ -160,6 +168,12 @@ __all__ = [
     "Workflow",
     "app",
     "configure_artifacts",
+    "PULL_SUBPROTOCOL",
+    "PullWorker",
+    "PullWorkerError",
+    "build_worker_ws_url",
+    "connect_worker",
+    "run_worker",
     "run_once",
     "run_turn",
     "serve",
