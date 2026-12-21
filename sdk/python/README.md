@@ -115,6 +115,10 @@ exactly the same path. A `ctx.run` result is proposed, then waited for until dur
 
 - `await serve(services, port=9080, protocol_mode="REQUEST_RESPONSE")`: the built-in server.
   `protocol_mode="BIDI_STREAM"` (with the `bidi` extra) serves h2c and HTTP/1.1 discovery on one port.
+- `await connect_worker(services, url="https://cairnflow.example.com", pool="orders-pool", api_key=..., identity_keys=[...])`
+  (or `await run_worker(...)`): outbound pull-mode worker over HTTP/2-over-WebSocket (`GET /workers/connect`,
+  RFC 0009; needs the `bidi` extra). Reconnects with exponential backoff and drains in-flight turns via
+  HTTP/2 `GOAWAY` on `close()`.
 - `app(services)`: an ASGI application for uvicorn, hypercorn or any ASGI server (`REQUEST_RESPONSE`).
 - `cairnflow.aws_lambda.lambda_handler(services)`: AWS Lambda (Function URL / API Gateway HTTP API,
   payload v2).
