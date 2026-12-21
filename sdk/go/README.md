@@ -120,6 +120,21 @@ This is [`example/orderservice/main.go`](example/orderservice/main.go). It liste
 address only and sets no `IdentityKeys`, which is fine on your own machine; anywhere else, see
 [Serving](#serving).
 
+### Pull mode (outbound worker)
+
+Run workers behind NAT or firewalls without exposing an inbound port (`GET /workers/connect`, RFC 0009):
+
+```go
+err := cairn.ConnectWorker(ctx, cairn.PullConfig{
+	URL:            "https://cairnflow.example.com",
+	Pool:           "orders-pool",
+	APIKey:         os.Getenv("CAIRNFLOW_API_KEY"),
+	MaxConcurrency: 100,
+}, orders, cairn.Bidi(), cairn.IdentityKeys(os.Getenv("CAIRNFLOW_IDENTITY_KID")))
+```
+
+`ConnectWorker` reconnects automatically on transient disconnects and drains in-flight turns with HTTP/2 `GOAWAY` when `ctx` is cancelled.
+
 Every durable step is a function of the package that takes the context (`cairn.Get(ctx, …)`,
 `cairn.Run(ctx, …)`), so it can be generic in the type of its value. A step that can fail returns
 an `error`: return it from the handler as it is. When the step has to wait (a timer, a call, a
