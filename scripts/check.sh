@@ -771,6 +771,29 @@ else
   fi
 fi
 
+# ───────────────────────────────────────────── Rust SDK
+#
+# Separate Apache-2.0 workspace at `sdk/rust/`: fmt, clippy (`-D warnings`), wire/conformance
+# /unit tests, and real-binary E2E (`CAIRNFLOW_E2E_REQUIRE=1` against `target/debug/cairnflow`).
+if [ "$QUICK" = 1 ]; then
+  skip "rust sdk clippy + test" "--quick: engine workspace only"
+else
+  rust_sdk() {
+    (cd "$ROOT/sdk/rust" && "$@")
+  }
+  rust_sdk_static() {
+    rust_sdk cargo fmt --all --check &&
+      rust_sdk cargo clippy --workspace --all-targets -- -D warnings
+  }
+  step "rust sdk fmt + clippy" fatal "$STEP_S" rust_sdk_static
+  if [ "$(status_of "cargo build --bin cairnflow --bin cairn-query-worker --bin cairn --bin cairn-ctl")" = PASS ]; then
+    step "rust sdk test + e2e" fatal "$STEP_S" \
+      rust_sdk env CAIRNFLOW_E2E_REQUIRE=1 CAIRNFLOW_BINARY="$ROOT/target/debug/cairnflow" cargo test --workspace
+  else
+    record "rust sdk test + e2e" FAIL 0 "the binaries did not build"
+  fi
+fi
+
 # ───────────────────────────────────────────── TypeScript
 
 if [ "$QUICK" = 1 ]; then
