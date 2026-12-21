@@ -1758,6 +1758,16 @@ async fn concurrent_output_assembly_is_capped_per_tenant() -> Result<()> {
         ensure!(tokio::time::Instant::now() < deadline, "make not done yet");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    // Restart the node so the shared node-wide segment cache is cold — otherwise `GET /invocations`
+    // hits the segment populated by `seal_output` in RAM and never reaches the store gate.
+    n.node.shutdown().await;
+    let n = start(
+        &bucket,
+        Duration::from_secs(86_400),
+        Duration::from_secs(3600),
+    )
+    .await?;
+    let url = n.node.url();
     let gate = Gate::closed();
     n.store.add_rule(Rule::new(
         OpSet::GET,
