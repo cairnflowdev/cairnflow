@@ -61,12 +61,13 @@ release on.
   SDK works with an older engine down to the oldest version both speak.
 - The engine continues to support every wire version it has shipped within the
   same major release.
-- Three SDKs ship from this repository: TypeScript (`sdk/typescript`, `@cairnflow/sdk`),
-  Python (`sdk/python`, `cairnflow`, Python ≥ 3.11) and Go (`sdk/go`, module
-  `github.com/cairnflowdev/cairnflow/sdk/go`, Go ≥ 1.25). All three speak versions 1–6, and each
-  has a client for calling services through the HTTP ingress (`@cairnflow/sdk/client`,
-  `cairnflow.connect`, the Go package `client`). Go releases of the module take tags
-  `sdk/go/vX.Y.Z` (Go's rule for a module in a subdirectory); none has been tagged yet.
+- Four SDKs ship from this repository: TypeScript (`sdk/typescript`, `@cairnflow/sdk`),
+  Python (`sdk/python`, `cairnflow`, Python ≥ 3.11), Go (`sdk/go`, module
+  `github.com/cairnflowdev/cairnflow/sdk/go`, Go ≥ 1.25), and Rust (`sdk/rust`, `cairnflow`,
+  Rust ≥ 1.80). All four speak versions 1–6, and each has a client for calling services through
+  the HTTP ingress (`@cairnflow/sdk/client`, `cairnflow.connect`, the Go package `client`,
+  `cairnflow::Client`). Go releases of the module take tags `sdk/go/vX.Y.Z` (Go's rule for a
+  module in a subdirectory).
 - The conformance suite (`conformance/`) pins the behaviour on the wire; every
   SDK runs it. A change to wire behaviour regenerates the traces and is called
   out in the release notes.
