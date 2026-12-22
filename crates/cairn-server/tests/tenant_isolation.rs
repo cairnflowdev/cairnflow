@@ -1936,8 +1936,8 @@ async fn metrics_key_reaches_only_metrics() -> Result<()> {
 /// 3. Node two comes up on the same bucket: it leads no range yet, so every
 ///    per-range path to it is **forwarded** to node one
 ///    (`x-cairn-forward: leader`, like the console behind a load balancer).
-///    Wait until `GET /invocations/<alpha's>` through node two comes back with
-///    `x-cairn-forwarded-by`.
+///    Wait until a leader-only route (`GET /invocations/<alpha's>/logs`) through
+///    node two comes back with `x-cairn-forwarded-by`.
 /// 4. The REST matrix (step 3b) with `alpha`'s five identities through node
 ///    one, then through node two asking to be forwarded.
 ///
@@ -2008,12 +2008,14 @@ async fn sse_and_forwarding_keep_tenants_apart() -> Result<()> {
         let a2 = via2(&w.a);
         // Bounded by its own deadline (not `within`) so a timeout says what node two
         // last answered: forwarding refused, the registry not loaded yet, or the range
-        // already served locally.
+        // already served locally. Probe `/logs` (leader-only, never served by a
+        // follower reader) so a caught-up follower cannot answer `200` locally without
+        // `x-cairn-forwarded-by`.
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
         loop {
             let last = match a2
                 .http
-                .get(format!("{}/invocations/{a_own}", a2.url))
+                .get(format!("{}/invocations/{a_own}/logs", a2.url))
                 .bearer_auth(&a2.key)
                 .header("x-cairn-forward", "leader")
                 .send()
