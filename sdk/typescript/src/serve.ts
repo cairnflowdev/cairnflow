@@ -240,6 +240,10 @@ class Http2Frames implements FrameStream {
     let total = 0;
     const broken = (): void => {
       this.finish();
+      if (src !== stream) {
+        stream.unpipe(src);
+        src.destroy();
+      }
       stream.destroy();
     };
     if (src !== stream) src.on("error", broken);
@@ -458,24 +462,52 @@ function readH2Body(stream: ServerHttp2Stream): Promise<Uint8Array> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let total = 0;
-    stream.on("data", (c: Buffer) => {
+    let settled = false;
+    const cleanup = (): void => {
+      stream.off("data", onData);
+      stream.off("end", onEnd);
+      stream.off("error", onError);
+      stream.off("aborted", onAborted);
+    };
+    const fail = (err: unknown): void => {
+      if (settled) return;
+      settled = true;
+      chunks.length = 0;
+      cleanup();
+      reject(err);
+    };
+    const onData = (c: Buffer): void => {
       total += c.length;
       if (total > MAX_REQUEST_BODY) {
         stream.pause();
-        reject(new BodyTooLarge(`body exceeds ${MAX_REQUEST_BODY} bytes`));
+        fail(new BodyTooLarge(`body exceeds ${MAX_REQUEST_BODY} bytes`));
         return;
       }
       chunks.push(c);
-    });
-    stream.on("end", () => resolve(new Uint8Array(Buffer.concat(chunks))));
-    stream.on("error", reject);
+    };
+    const onEnd = (): void => {
+      if (settled) return;
+      if (stream.aborted || stream.destroyed) {
+        fail(new Error("HTTP/2 stream aborted before body completed"));
+        return;
+      }
+      settled = true;
+      cleanup();
+      resolve(new Uint8Array(Buffer.concat(chunks)));
+    };
+    const onError = (err: Error): void => fail(err);
+    const onAborted = (): void => fail(new Error("HTTP/2 stream aborted"));
+    stream.on("data", onData);
+    stream.on("end", onEnd);
+    stream.on("error", onError);
+    stream.on("aborted", onAborted);
   });
 }
 
-/** Reads an h2 header, falling back from `host` to `:authority`. */
+/** Reads an h2 header, preferring `:authority` over `host` (RFC 9113 §8.3.1). */
 function h2HeaderOf(h: IncomingHttpHeaders): (name: string) => string | undefined {
   return (name) => {
-    const v = name === "host" ? (h.host ?? h[":authority"]) : h[name];
+    const v = name === "host" ? (h[":authority"] ?? h.host) : h[name];
     return Array.isArray(v) ? v[0] : v;
   };
 }

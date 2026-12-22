@@ -338,7 +338,7 @@ test("pull worker rejects fatally on 401 unauthorized instead of retrying foreve
   }
 });
 
-test("pull worker reconnects after transient disconnect and respects activate=false", async (t) => {
+test("pull worker registers non-activated revision with activate=false", async (t) => {
   if (!existsSync(BINARY)) {
     t.skip(`runtime binary not built at ${BINARY}`);
     return;
@@ -452,6 +452,115 @@ test("pull worker automatically reconnects with backoff after a dropped tunnel",
     await waitUntil(async () => connects >= 2 && disconnects >= 1, 5_000, "worker reconnect");
     await w.close();
     assert.ok(upgrades >= 2, `expected >= 2 upgrades, got ${upgrades}`);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+});
+
+test("pull worker handles bad WebSocket frame in upgrade head without crashing and rejects masked server frames", async () => {
+  const reasons: string[] = [];
+  let upgrades = 0;
+  const server = createServer((_req, res) => {
+    res.writeHead(426);
+    res.end();
+  });
+  server.on("upgrade", (req, socket) => {
+    upgrades += 1;
+    const key = String(req.headers["sec-websocket-key"] ?? "");
+    const accept = createHash("sha1")
+      .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+      .digest("base64");
+    const hdr = Buffer.from(
+      `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\nSec-WebSocket-Protocol: cairnflow.pull.v1\r\n\r\n`,
+    );
+    if (upgrades === 1) {
+      // Append a masked server binary frame directly to the 101 response (`head` buffer):
+      // RFC 6455 §5.1 forbids masked server frames; must NOT crash Node via uncaught 'error'.
+      const maskedFrame = Buffer.from([0x82, 0x81, 0x11, 0x22, 0x33, 0x44, 0x55]);
+      socket.write(Buffer.concat([hdr, maskedFrame]));
+    } else if (upgrades === 2) {
+      // 1-byte Close frame (RFC 6455 §5.5.1 forbids len === 1).
+      const badClose = Buffer.from([0x88, 0x01, 0x00]);
+      socket.write(Buffer.concat([hdr, badClose]));
+    } else {
+      socket.write(hdr);
+    }
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const port = (server.address() as AddressInfo).port;
+
+  try {
+    const svc = service("Dummy", { async ok() { return 1; } });
+    const w = connectWorker({
+      url: `http://127.0.0.1:${port}`,
+      pool: "ws-proto-unit",
+      services: [svc],
+      reconnectMinBackoffMs: 25,
+      reconnectMaxBackoffMs: 50,
+      onDisconnect: ({ reason }) => reasons.push(reason),
+    });
+    await w.ready;
+    await waitUntil(async () => upgrades >= 3 && reasons.length >= 2, 5_000, "reconnect after bad frames");
+    await w.close();
+    assert.ok(
+      reasons.some((r) => r.includes("masked")),
+      `expected masked frame rejection reason, got ${JSON.stringify(reasons)}`,
+    );
+    assert.ok(
+      reasons.some((r) => r.includes("1-byte")),
+      `expected 1-byte close rejection reason, got ${JSON.stringify(reasons)}`,
+    );
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+});
+
+test("pull worker close() called inside onConnect exits promptly and IPv6 loopback URLs connect", async () => {
+  const server = createServer((_req, res) => {
+    res.writeHead(426);
+    res.end();
+  });
+  server.on("upgrade", (req, socket) => {
+    const key = String(req.headers["sec-websocket-key"] ?? "");
+    const accept = createHash("sha1")
+      .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+      .digest("base64");
+    socket.write(
+      `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\nSec-WebSocket-Protocol: cairnflow.pull.v1\r\n\r\n`,
+    );
+  });
+
+  // Try IPv6 loopback first; fall back to IPv4 if the host has no IPv6 loopback.
+  let hostUrl: string;
+  try {
+    await new Promise<void>((res, rej) => {
+      server.once("error", rej);
+      server.listen(0, "::1", () => {
+        server.off("error", rej);
+        res();
+      });
+    });
+    hostUrl = `http://[::1]:${(server.address() as AddressInfo).port}`;
+  } catch {
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    hostUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  }
+
+  try {
+    const svc = service("Dummy", { async ok() { return 1; } });
+    let w!: ReturnType<typeof connectWorker>;
+    w = connectWorker({
+      url: hostUrl,
+      pool: "close-in-cb",
+      services: [svc],
+      onConnect: () => {
+        void w.close();
+      },
+    });
+    await w.ready;
+    await w.done;
   } finally {
     server.closeAllConnections();
     server.close();

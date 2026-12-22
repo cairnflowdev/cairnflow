@@ -192,28 +192,77 @@ function encodeClientFrame(opcode: number, payload: Uint8Array): Buffer {
  */
 class ClientWsByteStream extends Duplex {
   private readonly socket: Socket;
-  private buf: Buffer = Buffer.alloc(0);
+  private chunks: Buffer[] = [];
+  private buffered = 0;
+  private initialHead: Buffer | null;
+  private started = false;
+  private preStartClosed = false;
+  private preStartError: Error | null = null;
   private fragKind: "none" | "binary" | "text" = "none";
   private fragBytes = 0;
   private closeSent = false;
   private ended = false;
+  private readPaused = false;
+  private writePaused = false;
 
   constructor(socket: Socket, head: Buffer) {
     super();
     this.socket = socket;
+    this.initialHead = head.length > 0 ? head : null;
     socket.setNoDelay(true);
+    // Pause the underlying socket until the caller has attached `error`/`close` listeners
+    // and invoked `start()`, preventing `process.nextTick` uncaught `'error'` crashes or
+    // missed `'close'` events when `head` contains a bad frame or immediate Close/FIN.
+    socket.pause();
 
-    socket.on("data", (chunk: Buffer) => this.onSocketData(chunk));
-    socket.on("end", () => this.finishReadable());
+    socket.on("end", () => {
+      if (!this.started) {
+        this.preStartClosed = true;
+        return;
+      }
+      this.finishReadable();
+    });
     socket.on("close", () => {
+      if (!this.started) {
+        this.preStartClosed = true;
+        return;
+      }
       this.finishReadable();
       if (!this.destroyed) this.destroy();
     });
     socket.on("error", (err: Error) => {
+      if (!this.started) {
+        this.preStartError = err;
+        return;
+      }
       if (!this.destroyed) this.destroy(err);
     });
+  }
 
-    if (head.length > 0) this.onSocketData(head);
+  /** Begins reading WebSocket frames from the underlying socket (call after wiring listeners). */
+  start(): void {
+    if (this.started) return;
+    this.started = true;
+    this.socket.on("data", (chunk: Buffer) => this.onSocketData(chunk));
+    const head = this.initialHead;
+    this.initialHead = null;
+    if (head !== null && head.length > 0) {
+      this.onSocketData(head);
+    }
+    if (this.preStartError !== null) {
+      const err = this.preStartError;
+      this.preStartError = null;
+      if (!this.destroyed) this.destroy(err);
+      return;
+    }
+    if (this.preStartClosed || this.socket.destroyed) {
+      this.finishReadable();
+      if (!this.destroyed) this.destroy();
+      return;
+    }
+    if (!this.readPaused && !this.writePaused && !this.destroyed) {
+      this.socket.resume();
+    }
   }
 
   private finishReadable(): void {
@@ -237,14 +286,46 @@ class ClientWsByteStream extends Duplex {
     if (!this.destroyed) this.destroy(new Error(msg));
   }
 
+  private byteAt(index: number): number {
+    let rem = index;
+    for (const c of this.chunks) {
+      if (rem < c.length) return c[rem]!;
+      rem -= c.length;
+    }
+    return 0;
+  }
+
+  private takeBytes(count: number): Buffer {
+    if (this.chunks.length === 1) {
+      const only = this.chunks[0]!;
+      const out = only.subarray(0, count);
+      if (count === only.length) {
+        this.chunks = [];
+      } else {
+        this.chunks[0] = only.subarray(count);
+      }
+      this.buffered -= count;
+      return out;
+    }
+    const merged = Buffer.concat(this.chunks, this.buffered);
+    const out = merged.subarray(0, count);
+    this.chunks = count === merged.length ? [] : [merged.subarray(count)];
+    this.buffered -= count;
+    return out;
+  }
+
   private onSocketData(chunk: Buffer): void {
     if (this.ended || this.destroyed) return;
-    this.buf = this.buf.length === 0 ? chunk : Buffer.concat([this.buf, chunk]);
+    if (chunk.length > 0) {
+      this.chunks.push(chunk);
+      this.buffered += chunk.length;
+    }
 
     for (;;) {
-      if (this.buf.length < 2) return;
-      const b0 = this.buf[0]!;
-      const b1 = this.buf[1]!;
+      if (this.ended || this.destroyed) return;
+      if (this.buffered < 2) return;
+      const b0 = this.byteAt(0);
+      const b1 = this.byteAt(1);
       const fin = (b0 & 0x80) !== 0;
       const rsv = b0 & 0x70;
       const opcode = b0 & 0x0f;
@@ -253,16 +334,23 @@ class ClientWsByteStream extends Duplex {
         this.failProtocol(1002, "unexpected RSV bits in WebSocket frame");
         return;
       }
+      if (masked) {
+        // RFC 6455 §5.1: a server MUST NOT mask frames sent to a client.
+        this.failProtocol(1002, "server sent masked WebSocket frame");
+        return;
+      }
 
       let len = b1 & 0x7f;
       let offset = 2;
       if (len === 126) {
-        if (this.buf.length < 4) return;
-        len = this.buf.readUInt16BE(2);
+        if (this.buffered < 4) return;
+        len = (this.byteAt(2) << 8) | this.byteAt(3);
         offset = 4;
       } else if (len === 127) {
-        if (this.buf.length < 10) return;
-        const big = this.buf.readBigUInt64BE(2);
+        if (this.buffered < 10) return;
+        const hdr = Buffer.allocUnsafe(8);
+        for (let i = 0; i < 8; i++) hdr[i] = this.byteAt(2 + i);
+        const big = hdr.readBigUInt64BE(0);
         if (big > BigInt(WS_MAX_FRAME_SIZE)) {
           this.failProtocol(1009, "WebSocket frame exceeds max frame size");
           return;
@@ -274,20 +362,11 @@ class ClientWsByteStream extends Duplex {
         this.failProtocol(1009, "WebSocket frame exceeds max frame size");
         return;
       }
-      const maskLen = masked ? 4 : 0;
-      const total = offset + maskLen + len;
-      if (this.buf.length < total) return;
+      const total = offset + len;
+      if (this.buffered < total) return;
 
-      let payload: Buffer;
-      if (masked) {
-        const mask = this.buf.subarray(offset, offset + 4);
-        const raw = this.buf.subarray(offset + 4, total);
-        payload = Buffer.allocUnsafe(len);
-        for (let i = 0; i < len; i++) payload[i] = raw[i]! ^ mask[i & 3]!;
-      } else {
-        payload = Buffer.from(this.buf.subarray(offset, total));
-      }
-      this.buf = total === this.buf.length ? Buffer.alloc(0) : this.buf.subarray(total);
+      const frame = this.takeBytes(total);
+      const payload = Buffer.from(frame.subarray(offset, total));
 
       // Control frames (0x8..0xF) must not be fragmented and have payload ≤ 125 bytes.
       if (opcode >= 0x8) {
@@ -296,16 +375,27 @@ class ClientWsByteStream extends Duplex {
           return;
         }
         if (opcode === 0x8) {
-          // Close
+          // RFC 6455 §5.5.1: Close body is either empty or ≥ 2 bytes (status code + reason).
+          if (len === 1) {
+            this.failProtocol(1002, "invalid 1-byte WebSocket close frame");
+            return;
+          }
           this.sendClose(1000);
           this.finishReadable();
           this.socket.end();
           return;
         }
         if (opcode === 0x9) {
-          // Ping -> Pong
-          if (!this.socket.destroyed && this.socket.writable) {
-            this.socket.write(encodeClientFrame(0xa, payload));
+          // Ping -> Pong (backpressure-aware so a Ping flood cannot grow write buffers unboundedly).
+          if (!this.closeSent && !this.socket.destroyed && this.socket.writable) {
+            if (!this.socket.write(encodeClientFrame(0xa, payload)) && !this.writePaused) {
+              this.writePaused = true;
+              this.socket.pause();
+              this.socket.once("drain", () => {
+                this.writePaused = false;
+                if (!this.readPaused && !this.socket.destroyed) this.socket.resume();
+              });
+            }
           }
           continue;
         }
@@ -324,6 +414,7 @@ class ClientWsByteStream extends Duplex {
           return;
         }
         if (payload.length > 0 && !this.push(payload)) {
+          this.readPaused = true;
           this.socket.pause();
         }
         if (!fin) {
@@ -350,6 +441,7 @@ class ClientWsByteStream extends Duplex {
           return;
         }
         if (this.fragKind === "binary" && payload.length > 0 && !this.push(payload)) {
+          this.readPaused = true;
           this.socket.pause();
         }
         if (fin) {
@@ -364,27 +456,46 @@ class ClientWsByteStream extends Duplex {
   }
 
   override _read(): void {
-    if (!this.socket.destroyed) this.socket.resume();
+    this.readPaused = false;
+    if (this.started && !this.writePaused && !this.socket.destroyed) this.socket.resume();
   }
 
   override _write(chunk: Buffer | Uint8Array, _encoding: BufferEncoding, cb: (err?: Error | null) => void): void {
-    if (this.socket.destroyed || !this.socket.writable) {
+    if (this.closeSent || this.socket.destroyed || !this.socket.writable) {
       cb(new Error("WebSocket tunnel is closed"));
       return;
     }
     const bytes = chunk instanceof Uint8Array ? chunk : Buffer.from(chunk);
     let offset = 0;
+    let done = false;
+    const finish = (err?: Error | null): void => {
+      if (done) return;
+      done = true;
+      this.socket.off("drain", writeNext);
+      this.socket.off("close", onClosed);
+      this.socket.off("error", onError);
+      cb(err);
+    };
+    const onClosed = (): void => finish(new Error("WebSocket tunnel closed while draining"));
+    const onError = (err: Error): void => finish(err);
     const writeNext = (): void => {
+      if (done) return;
+      if (this.closeSent || this.socket.destroyed || !this.socket.writable) {
+        finish(new Error("WebSocket tunnel is closed"));
+        return;
+      }
       while (offset < bytes.length) {
         const end = Math.min(offset + WS_WRITE_CHUNK, bytes.length);
         const frame = encodeClientFrame(0x2, bytes.subarray(offset, end));
         offset = end;
         if (!this.socket.write(frame)) {
           this.socket.once("drain", writeNext);
+          this.socket.once("close", onClosed);
+          this.socket.once("error", onError);
           return;
         }
       }
-      cb();
+      finish();
     };
     writeNext();
   }
@@ -396,6 +507,9 @@ class ClientWsByteStream extends Duplex {
   }
 
   override _destroy(err: Error | null, cb: (err?: Error | null) => void): void {
+    this.chunks = [];
+    this.buffered = 0;
+    this.initialHead = null;
     if (!err) this.sendClose(1000);
     if (!this.socket.destroyed) this.socket.destroy();
     cb(err);
@@ -416,6 +530,12 @@ function readHttpBody(res: IncomingMessage, limit = 64 << 10): Promise<string> {
   return new Promise((resolve) => {
     const chunks: Buffer[] = [];
     let total = 0;
+    let done = false;
+    const settle = (): void => {
+      if (done) return;
+      done = true;
+      resolve(Buffer.concat(chunks).toString("utf8"));
+    };
     res.on("data", (c: Buffer) => {
       if (total < limit) {
         const take = c.subarray(0, limit - total);
@@ -423,8 +543,9 @@ function readHttpBody(res: IncomingMessage, limit = 64 << 10): Promise<string> {
         total += take.length;
       }
     });
-    res.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
-    res.on("error", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    res.on("end", settle);
+    res.on("error", settle);
+    res.on("close", settle);
   });
 }
 
@@ -475,7 +596,8 @@ function dialWebSocket(
     const reqFn = isTls ? httpsRequest : httpRequest;
     const req = reqFn({
       protocol: isTls ? "https:" : "http:",
-      hostname: u.hostname,
+      // `URL.hostname` keeps `[...]` around IPv6 literals, which Node's `net.connect` rejects.
+      hostname: u.hostname.replace(/^\[|\]$/g, ""),
       port: u.port !== "" ? Number(u.port) : isTls ? 443 : 80,
       path: `${u.pathname}${u.search}`,
       method: "GET",
@@ -495,6 +617,10 @@ function dialWebSocket(
     timer.unref?.();
 
     req.on("upgrade", (res: IncomingMessage, socket: Socket, head: Buffer) => {
+      if (settled) {
+        socket.destroy();
+        return;
+      }
       const accept = String(res.headers["sec-websocket-accept"] ?? "").trim();
       if (accept !== expectedAccept) {
         socket.destroy();
@@ -581,6 +707,11 @@ function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
+function finiteInt(value: number | undefined, fallback: number, min: number): number {
+  const v = value !== undefined && Number.isFinite(value) ? Math.floor(value) : fallback;
+  return Math.max(min, v);
+}
+
 /**
  * Connects services outbound to a Cairnflow runtime over HTTP/2-over-WebSocket
  * (`GET /workers/connect?pool=<pool>`, RFC 0009).
@@ -591,11 +722,11 @@ function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
 export function connectWorker(opts: PullWorkerOptions): PullWorker {
   const wsUrl = buildWorkerWsUrl(opts.url, opts);
   const mode: ProtocolMode = opts.protocolMode ?? "BIDI_STREAM";
-  const maxConcurrency = Math.max(1, Math.floor(opts.maxConcurrency ?? 100));
-  const minBackoffMs = Math.max(10, Math.floor(opts.reconnectMinBackoffMs ?? 250));
-  const maxBackoffMs = Math.max(minBackoffMs, Math.floor(opts.reconnectMaxBackoffMs ?? 15_000));
-  const drainTimeoutMs = Math.max(100, Math.floor(opts.drainTimeoutMs ?? 30_000));
-  const connectTimeoutMs = Math.max(500, Math.floor(opts.connectTimeoutMs ?? 20_000));
+  const maxConcurrency = finiteInt(opts.maxConcurrency, 100, 1);
+  const minBackoffMs = finiteInt(opts.reconnectMinBackoffMs, 250, 10);
+  const maxBackoffMs = finiteInt(opts.reconnectMaxBackoffMs, 15_000, minBackoffMs);
+  const drainTimeoutMs = finiteInt(opts.drainTimeoutMs, 30_000, 100);
+  const connectTimeoutMs = finiteInt(opts.connectTimeoutMs, 20_000, 500);
 
   const core = new EndpointCore(
     opts.services,
@@ -613,9 +744,10 @@ export function connectWorker(opts: PullWorkerOptions): PullWorker {
   const usedTokens = new UsedTokens();
 
   const stop = new AbortController();
+  const onExternalAbort = (): void => stop.abort();
   if (opts.signal !== undefined) {
     if (opts.signal.aborted) stop.abort();
-    else opts.signal.addEventListener("abort", () => stop.abort(), { once: true });
+    else opts.signal.addEventListener("abort", onExternalAbort, { once: true });
   }
 
   let readySettled = false;
@@ -644,159 +776,225 @@ export function connectWorker(opts: PullWorkerOptions): PullWorker {
   const done = (async (): Promise<void> => {
     let attempt = 0;
 
-    while (!stop.signal.aborted) {
-      const dialed = await dialWebSocket(wsUrl, {
-        ...(opts.apiKey !== undefined ? { apiKey: opts.apiKey } : {}),
-        maxConcurrency,
-        connectTimeoutMs,
-        signal: stop.signal,
-      });
+    try {
+      while (!stop.signal.aborted) {
+        const dialed = await dialWebSocket(wsUrl, {
+          ...(opts.apiKey !== undefined ? { apiKey: opts.apiKey } : {}),
+          maxConcurrency,
+          connectTimeoutMs,
+          signal: stop.signal,
+        });
 
-      if (!dialed.ok) {
-        if (dialed.fatal) {
-          failReady(dialed.error);
-          throw dialed.error;
+        if (!dialed.ok) {
+          if (dialed.fatal) {
+            failReady(dialed.error);
+            throw dialed.error;
+          }
+          if (stop.signal.aborted) {
+            markReady();
+            return;
+          }
+          attempt += 1;
+          const retryMs = reconnectDelayMs(attempt, minBackoffMs, maxBackoffMs);
+          opts.onDisconnect?.({ reason: dialed.reason, retryMs });
+          await sleepAbortable(retryMs, stop.signal);
+          continue;
         }
+
+        const wsStream = dialed.stream;
+        const connectedAt = Date.now();
+        try {
+          opts.onConnect?.({ url: wsUrl, attempt });
+        } catch (err) {
+          wsStream.destroy();
+          failReady(err);
+          throw err;
+        }
+        markReady();
+
         if (stop.signal.aborted) {
-          markReady();
+          wsStream.destroy();
+          opts.onDisconnect?.({ reason: "aborted" });
           return;
         }
-        attempt += 1;
-        const retryMs = reconnectDelayMs(attempt, minBackoffMs, maxBackoffMs);
-        opts.onDisconnect?.({ reason: dialed.reason, retryMs });
-        await sleepAbortable(retryMs, stop.signal);
-        continue;
-      }
 
-      const wsStream = dialed.stream;
-      const connectedAt = Date.now();
-      opts.onConnect?.({ url: wsUrl, attempt });
-      markReady();
+        const h2 = createHttp2Server({
+          settings: { maxConcurrentStreams: maxConcurrency },
+        });
+        attachH2(h2, core, mode, usedTokens);
 
-      const h2 = createHttp2Server({
-        settings: { maxConcurrentStreams: maxConcurrency },
-      });
-      attachH2(h2, core, mode, usedTokens);
+        let activeSession: ServerHttp2Session | undefined;
+        let pingTimer: ReturnType<typeof setInterval> | undefined;
+        let drainTimer: ReturnType<typeof setTimeout> | undefined;
+        let flushTimer: ReturnType<typeof setTimeout> | undefined;
+        let openStreams = 0;
+        let draining = false;
 
-      let activeSession: ServerHttp2Session | undefined;
-      let pingTimer: ReturnType<typeof setInterval> | undefined;
-      let openStreams = 0;
-      let draining = false;
-
-      const finishDrain = (): void => {
-        if (activeSession !== undefined && !activeSession.destroyed) {
-          if (!activeSession.closed) {
-            activeSession.close(() => {
-              if (!wsStream.destroyed) wsStream.end();
-            });
-          }
-          // Once all in-flight streams are done and GOAWAY is queued, bound waiting on
-          // peer FIN so a half-open or unresponsive peer cannot stall shutdown.
-          const flush = setTimeout(() => {
+        const armFlushGrace = (ms = 150): void => {
+          if (flushTimer !== undefined) return;
+          flushTimer = setTimeout(() => {
             if (activeSession !== undefined && !activeSession.destroyed) activeSession.destroy();
             if (!wsStream.destroyed) wsStream.destroy();
-          }, 150);
-          flush.unref?.();
-        } else if (!wsStream.destroyed) {
-          wsStream.destroy();
-        }
-      };
-
-      h2.on("stream", (stream) => {
-        openStreams += 1;
-        stream.once("close", () => {
-          openStreams = Math.max(0, openStreams - 1);
-          if (draining && openStreams === 0) finishDrain();
-        });
-      });
-
-      const sessionEnded = new Promise<string>((resolve) => {
-        let resolved = false;
-        const endWith = (reason: string): void => {
-          if (resolved) return;
-          resolved = true;
-          if (pingTimer !== undefined) {
-            clearInterval(pingTimer);
-            pingTimer = undefined;
-          }
-          resolve(reason);
+          }, ms);
+          flushTimer.unref?.();
         };
 
-        h2.on("session", (sess: ServerHttp2Session) => {
-          activeSession = sess;
-          sess.on("error", (err: Error) => endWith(err.message));
-          sess.on("close", () => endWith("session closed"));
+        const endWsBounded = (): void => {
+          if (wsStream.destroyed) return;
+          const onFinish = (): void => armFlushGrace(150);
+          if (wsStream.writableFinished) {
+            armFlushGrace(150);
+          } else {
+            wsStream.once("finish", onFinish);
+            wsStream.end();
+          }
+        };
 
-          pingTimer = setInterval(() => {
-            if (sess.closed || sess.destroyed) return;
-            const timeout = setTimeout(() => {
-              if (!sess.destroyed) sess.destroy(new Error("HTTP/2 PING timeout"));
-            }, H2_PING_TIMEOUT_MS);
-            timeout.unref?.();
-            try {
-              sess.ping((err) => {
-                clearTimeout(timeout);
-                if (err && !sess.destroyed) sess.destroy(err);
-              });
-            } catch {
-              clearTimeout(timeout);
+        const armGraceAfterWritableFlushed = (): void => {
+          if (wsStream.destroyed) return;
+          if (!wsStream.writableNeedDrain && wsStream.writableLength === 0) {
+            armFlushGrace(150);
+          } else {
+            const onFlushed = (): void => armFlushGrace(150);
+            wsStream.once("drain", onFlushed);
+            wsStream.once("finish", onFlushed);
+          }
+        };
+
+        const finishDrain = (): void => {
+          if (activeSession !== undefined && !activeSession.destroyed) {
+            if (!activeSession.closed) {
+              activeSession.close(() => endWsBounded());
+            } else {
+              endWsBounded();
             }
-          }, H2_PING_INTERVAL_MS);
-          pingTimer.unref?.();
+            // Wait until any buffered response frames drain to the socket before arming
+            // the short peer-FIN grace timer; also keep `drainTimeoutMs` as a hard ceiling.
+            armGraceAfterWritableFlushed();
+            if (drainTimer === undefined) {
+              drainTimer = setTimeout(() => {
+                if (activeSession !== undefined && !activeSession.destroyed) activeSession.destroy();
+                if (!wsStream.destroyed) wsStream.destroy();
+              }, drainTimeoutMs);
+              drainTimer.unref?.();
+            }
+          } else {
+            endWsBounded();
+            armFlushGrace(150);
+          }
+        };
+
+        h2.on("stream", (stream) => {
+          openStreams += 1;
+          stream.once("close", () => {
+            openStreams = Math.max(0, openStreams - 1);
+            if (draining && openStreams === 0) finishDrain();
+          });
         });
 
-        h2.on("sessionError", (err: Error) => endWith(err.message));
-        wsStream.on("close", () => endWith("tunnel closed"));
-        wsStream.on("error", (err: Error) => endWith(err.message));
-      });
+        const sessionEnded = new Promise<string>((resolve) => {
+          let resolved = false;
+          const endWith = (reason: string): void => {
+            if (resolved) return;
+            resolved = true;
+            if (pingTimer !== undefined) {
+              clearInterval(pingTimer);
+              pingTimer = undefined;
+            }
+            if (drainTimer !== undefined) {
+              clearTimeout(drainTimer);
+              drainTimer = undefined;
+            }
+            if (flushTimer !== undefined) {
+              clearTimeout(flushTimer);
+              flushTimer = undefined;
+            }
+            resolve(reason);
+          };
 
-      const onStop = (): void => {
-        draining = true;
-        // Send HTTP/2 GOAWAY and allow in-flight streams to complete up to `drainTimeoutMs`.
-        if (activeSession !== undefined && !activeSession.closed && !activeSession.destroyed) {
-          if (openStreams === 0) {
-            finishDrain();
+          h2.on("session", (sess: ServerHttp2Session) => {
+            activeSession = sess;
+            sess.on("error", (err: Error) => endWith(err.message));
+            sess.on("close", () => endWith("session closed"));
+
+            pingTimer = setInterval(() => {
+              if (sess.closed || sess.destroyed) return;
+              const timeout = setTimeout(() => {
+                if (!sess.destroyed) sess.destroy(new Error("HTTP/2 PING timeout"));
+              }, H2_PING_TIMEOUT_MS);
+              timeout.unref?.();
+              try {
+                sess.ping((err) => {
+                  clearTimeout(timeout);
+                  if (err && !sess.destroyed) sess.destroy(err);
+                });
+              } catch {
+                clearTimeout(timeout);
+              }
+            }, H2_PING_INTERVAL_MS);
+            pingTimer.unref?.();
+          });
+
+          h2.on("sessionError", (err: Error) => endWith(err.message));
+          wsStream.on("close", () => endWith("tunnel closed"));
+          wsStream.on("error", (err: Error) => endWith(err.message));
+        });
+
+        const onStop = (): void => {
+          draining = true;
+          // Send HTTP/2 GOAWAY and allow in-flight streams to complete up to `drainTimeoutMs`.
+          if (activeSession !== undefined && !activeSession.closed && !activeSession.destroyed) {
+            if (openStreams === 0) {
+              finishDrain();
+            } else {
+              activeSession.close(() => endWsBounded());
+              if (drainTimer === undefined) {
+                drainTimer = setTimeout(() => {
+                  if (activeSession !== undefined && !activeSession.destroyed) activeSession.destroy();
+                  if (!wsStream.destroyed) wsStream.destroy();
+                }, drainTimeoutMs);
+                drainTimer.unref?.();
+              }
+            }
           } else {
-            activeSession.close(() => {
-              if (!wsStream.destroyed) wsStream.end();
-            });
-            const drain = setTimeout(() => {
-              if (activeSession !== undefined && !activeSession.destroyed) activeSession.destroy();
-              if (!wsStream.destroyed) wsStream.destroy();
-            }, drainTimeoutMs);
-            drain.unref?.();
+            endWsBounded();
+            armFlushGrace(150);
           }
-        } else if (!wsStream.destroyed) {
-          wsStream.end();
+        };
+
+        if (stop.signal.aborted) {
+          onStop();
+        } else {
+          stop.signal.addEventListener("abort", onStop, { once: true });
         }
-      };
 
-      if (stop.signal.aborted) {
-        onStop();
-      } else {
-        stop.signal.addEventListener("abort", onStop, { once: true });
+        // Start reading WebSocket frames only now that `close`/`error` listeners are attached.
+        wsStream.start();
+        if (!wsStream.destroyed) {
+          // Feed the WebSocket-backed byte stream directly into Node's HTTP/2 server.
+          h2.emit("connection", wsStream);
+        }
+
+        const reason = await sessionEnded;
+        stop.signal.removeEventListener("abort", onStop);
+        if (activeSession !== undefined && !activeSession.destroyed) activeSession.destroy();
+        if (!wsStream.destroyed) wsStream.destroy();
+        h2.close();
+
+        if (stop.signal.aborted) {
+          opts.onDisconnect?.({ reason });
+          return;
+        }
+
+        attempt = Date.now() - connectedAt >= HEALTHY_SESSION_MIN_MS ? 1 : attempt + 1;
+        const retryMs = reconnectDelayMs(attempt, minBackoffMs, maxBackoffMs);
+        opts.onDisconnect?.({ reason, retryMs });
+        await sleepAbortable(retryMs, stop.signal);
       }
-
-      // Feed the WebSocket-backed byte stream directly into Node's HTTP/2 server.
-      h2.emit("connection", wsStream);
-
-      const reason = await sessionEnded;
-      stop.signal.removeEventListener("abort", onStop);
-      if (activeSession !== undefined && !activeSession.destroyed) activeSession.destroy();
-      if (!wsStream.destroyed) wsStream.destroy();
-      h2.close();
-
-      if (stop.signal.aborted) {
-        opts.onDisconnect?.({ reason });
-        return;
-      }
-
-      attempt = Date.now() - connectedAt >= HEALTHY_SESSION_MIN_MS ? 1 : attempt + 1;
-      const retryMs = reconnectDelayMs(attempt, minBackoffMs, maxBackoffMs);
-      opts.onDisconnect?.({ reason, retryMs });
-      await sleepAbortable(retryMs, stop.signal);
+      markReady();
+    } finally {
+      opts.signal?.removeEventListener("abort", onExternalAbort);
     }
-    markReady();
   })();
   // Avoid unhandledRejection if caller only awaits `ready` or `close()`.
   done.catch(() => {});
