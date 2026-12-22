@@ -255,7 +255,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: sdk/go/go.mod
+          # `sdk/go/go.mod` stays at `go 1.25` for consumer compatibility, while the pinned
+          # `staticcheck@2026.2.2` (`honnef.co/go/tools@v0.8.2`) requires Go >= 1.26.
+          go-version: "1.26"
           cache: false
       - name: gofmt, go vet and staticcheck
         working-directory: sdk/go
