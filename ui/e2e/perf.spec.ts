@@ -9,6 +9,11 @@ import { expect, test } from "./fixtures";
 // that interactionId; INP is approximated by the largest value (under 50 interactions).
 const INP_BUDGET_MS = 200;
 
+test.skip(
+  process.env.CAIRN_E2E_SKIP_PERF === "1",
+  "wall-clock INP budget is skipped on shared CI runners with unbounded CPU contention",
+);
+
 test("INP of a 250-row list ≤ 200 ms", async ({ page }) => {
   await page.addInitScript(() => {
     const w = window as unknown as { __inp: Map<number, number> };

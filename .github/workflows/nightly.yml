@@ -87,9 +87,13 @@ jobs:
           if [ -e "$f" ]; then sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0; fi
       - name: scripts/check.sh
         # The runner's speed is not known: leave out the tests that measure load or
-        # time (the `ci` profile of .config/nextest.toml).
+        # time (the `ci` profile of .config/nextest.toml, and the Chromium INP timing
+        # budget), and cap parallel e2e jobs so Playwright + clusters do not starve
+        # the 4-vCPU runner.
         env:
           NEXTEST_PROFILE: ci
+          CHECK_E2E_JOBS: "3"
+          CAIRN_E2E_SKIP_PERF: "1"
         run: scripts/check.sh
       - name: Keep step logs
         if: always()

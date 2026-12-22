@@ -1722,8 +1722,8 @@ async fn proxy_token_of_deleting_tenant_is_refused() -> Result<()> {
 /// `GET /invocations/{id}` in parallel means N buffers.
 ///
 /// 1. `Gen/make` returns 600 KiB (one segment), sent with `send` — nobody
-///    assembles; wait for it to finish through `sys_invocation`. The segment
-///    cache is still cold.
+///    assembles; wait for it to finish through `sys_invocation`, then restart
+///    the node on the same bucket so its shared segment cache is cold.
 /// 2. Segment GETs on the store held at a gate; 16 parallel
 ///    `GET /invocations/{id}`.
 ///
@@ -1758,6 +1758,16 @@ async fn concurrent_output_assembly_is_capped_per_tenant() -> Result<()> {
         ensure!(tokio::time::Instant::now() < deadline, "make not done yet");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    // Restart the node so the shared node-wide segment cache is cold — otherwise `GET /invocations`
+    // hits the segment populated by `seal_output` in RAM and never reaches the store gate.
+    n.node.shutdown().await;
+    let n = start(
+        &bucket,
+        Duration::from_secs(86_400),
+        Duration::from_secs(3600),
+    )
+    .await?;
+    let url = n.node.url();
     let gate = Gate::closed();
     n.store.add_rule(Rule::new(
         OpSet::GET,

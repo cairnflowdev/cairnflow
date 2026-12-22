@@ -36,21 +36,16 @@
  *    `MIXED_CTL_BINARY` is set): `cairn-ctl cluster enable-quiet-lease --apply` on the
  *    all-new-binary cluster, after which a freshly started old-binary process must refuse
  *    (`min_binary`) — if the old binary does not know that gate step.
- * 3c. **Enable the batching gate** (when `MIXED_CTL_BINARY` is set): in phase 2
- *    (old nodes still present) `cairn-ctl cluster enable-call-prefix --apply` must **refuse**
- *    and write nothing; here (all new binaries) it turns on, and a freshly started old binary
- *    must refuse — an old binary never opens a Db with v6 outbox rows.
- *    Then one split + merge (the reopened range picks up the gate) under load with unkeyed
- *    `ctx.call`s.
- *    The same command also turns on the `calls/placement` gate (migration step 5,
- *    `min_binary=5`). With an old binary that knows `calls/prefix` but not
- *    `placement`: the old binary formed the cluster, so the batching gate is on from
- *    phase 1; in phase 2 the command must refuse and must **not** turn on
- *    `calls/placement`; here a freshly started old binary must refuse. The load carries
- *    a `placement: "spread"` call through every phase: its callee counts **distinct**
- *    invocations per `seq` — two ids for one call is a duplicated callee (old and new
- *    binaries processing the same journal under two rules), which is what the gate
- *    prevents.
+ * 3c. **Enable new gates** (when `MIXED_CTL_BINARY` is set): in phase 2 (old nodes still
+ *    present) enabling a gate newer than `oldKnows` must **refuse** and write nothing; here
+ *    (all new binaries) every gate step in `(oldKnows, knows]` turns on (highest prerequisite-free
+ *    gate first so `min_binary` rises once and pays `BOOT_WAIT` once, then remaining gates in
+ *    ascending order), and a freshly started old binary must refuse.
+ *    Then one split + merge (the reopened range picks up the newly enabled gates) under load with
+ *    unkeyed `ctx.call`s. The load carries a `placement: "spread"` call through every phase: its
+ *    callee counts **distinct** invocations per `seq` — two ids for one call is a duplicated
+ *    callee (old and new binaries processing the same journal under two rules), which is what
+ *    `calls/placement` prevents.
  *
  * An old binary that only lacks **gate steps** (no missing data step — for example
  * `scripts/mixed-binary.base` right before `calls/prefix`) makes phase 2 skip the two
@@ -125,8 +120,12 @@ const fail = (p: string) => {
 // ───────────────────────────────────────────── service under load
 
 const runCounts = new Map<string, number>();
+const workIds = new Map<number, Set<string>>();
 const mixedService = service("MixedService", {
   async work(ctx: ServiceContext, input: { tag: string; seq: number }) {
+    const wids = workIds.get(input.seq) ?? new Set<string>();
+    wids.add(ctx.invocationId);
+    workIds.set(input.seq, wids);
     const stamped = await ctx.run("stamp", async () => {
       runCounts.set(input.tag, (runCounts.get(input.tag) ?? 0) + 1);
       return `stamp-${input.seq}`;
@@ -352,9 +351,25 @@ async function dataUpgradeChecks() {
   }
 }
 
-/** Gate steps of `lease/quiet` and `calls/placement` (`cairn_store::migrate`). */
+/** Gate steps with `cairn-ctl cluster <cmd> --apply` and their `/admin/cluster-version` field. */
 const QUIET_LEASE = 3;
 const CALL_PLACEMENT = 5;
+const GATE_SPECS: Array<{ step: number; name: string; cmd: string; field: string; requires?: number[] }> = [
+  { step: 5, name: "calls/placement", cmd: "enable-call-prefix", field: "callPlacement" },
+  { step: 6, name: "streams/table", cmd: "enable-streams", field: "streams" },
+  { step: 7, name: "schedules/table", cmd: "enable-schedules", field: "schedules" },
+  { step: 8, name: "auth/keys-v2", cmd: "enable-key-roles", field: "keyRoles" },
+  { step: 9, name: "tenants/state", cmd: "enable-tenant-state", field: "tenantState" },
+  { step: 10, name: "audit/table", cmd: "enable-audit", field: "audit" },
+  { step: 11, name: "tenants/purge", cmd: "enable-tenant-purge", field: "tenantPurge" },
+  { step: 12, name: "values/segmented", cmd: "enable-values", field: "values" },
+  { step: 13, name: "queues/table", cmd: "enable-queues", field: "queues" },
+  { step: 14, name: "queues/dlq", cmd: "enable-queues-dlq", field: "queuesDlq" },
+  { step: 15, name: "queues/coalesce", cmd: "enable-queues-coalesce", field: "queuesCoalesce", requires: [13] },
+  { step: 16, name: "outputs/bulk", cmd: "enable-outputs-bulk", field: "outputsBulk" },
+  { step: 17, name: "index/running", cmd: "enable-running-index", field: "runningIndex" },
+  { step: 18, name: "sst/lz4", cmd: "enable-sst-lz4", field: "sstLz4" },
+];
 
 async function runCtl(args: string[]): Promise<{ code: number | null; out: string }> {
   const ctl = spawn(CTL, ["--main-store", STORE!, ...args], { env: process.env, stdio: ["ignore", "pipe", "pipe"] });
@@ -418,7 +433,18 @@ async function main() {
       const seq = sent++;
       const tag = `mixed-${seq}`;
       try {
-        const r = await cfetch(`/invoke/MixedService/work`, { method: "POST", body: JSON.stringify({ tag, seq }) }, 20_000);
+        // Carry an `Idempotency-Key` so `cfetch` retries on 503 / socket close during graceful
+        // shutdown or range splits deduplicate to the same `MixedService/work` invocation instead
+        // of spawning a second caller (which would legitimately spawn a second `MixedSpread`).
+        const r = await cfetch(
+          `/invoke/MixedService/work`,
+          {
+            method: "POST",
+            headers: { "idempotency-key": tag },
+            body: JSON.stringify({ tag, seq }),
+          },
+          20_000,
+        );
         if (r.ok || r.status === 202) {
           const body = (await r.json()) as { id?: string };
           if (body.id) acked.set(body.id, { seq, tag });
@@ -439,7 +465,13 @@ async function main() {
   const knows = cv.binary?.knows;
   console.log(`  cluster-version: ${JSON.stringify(cv)}`);
   if (!(knows >= 1)) fail(`the new binary must carry at least one migration step: ${JSON.stringify(cv)}`);
-  const dataSteps = ((cv.binary?.ledger ?? []) as Array<{ to: number; tier: string }>).filter((m) => m.tier !== "gate");
+  const ledger = (cv.binary?.ledger ?? []) as Array<{ to: number; tier: string; name?: string }>;
+  const dataSteps = ledger.filter((m) => m.tier !== "gate");
+  const knownGateSteps = new Set(GATE_SPECS.map((g) => g.step));
+  const unlistedGates = ledger.filter((m) => m.tier === "gate" && m.to >= CALL_PLACEMENT && !knownGateSteps.has(m.to));
+  if (unlistedGates.length > 0) {
+    fail(`mixed.ts GATE_SPECS is missing gate step(s) from binary ledger: ${JSON.stringify(unlistedGates)}`);
+  }
   const version = dataSteps.length ? Math.max(...dataSteps.map((m) => m.to)) : 0;
   if (cv.version !== version || cv.upgrading !== null) fail(`the cluster has not reached ${version}: ${JSON.stringify(cv)}`);
   const kn = (cv.nodes ?? []).map((n: any) => n.knows).sort();
@@ -457,22 +489,24 @@ async function main() {
   // stop loudly on.
   const dataUpgrade = version > oldKnows;
   console.log(`  old binary knows=${oldKnows}, new knows=${knows}: ${dataUpgrade ? "new data step" : "gate steps differ only"}`);
-  if (CTL && existsSync(CTL) && !sameLedger) {
-    // The call gate cannot be turned on while a session of a binary that does not know the last
-    // gate step remains. An old binary that knows `calls/prefix` formed a cluster with the batching
-    // gate already on: compare with the state before the command, and `calls/placement` must still
-    // be off.
-    const { code, out } = await runCtl(["cluster", "enable-call-prefix", "--apply"]);
+  const newGates = GATE_SPECS.filter((g) => g.step > oldKnows && g.step <= knows);
+  if (CTL && existsSync(CTL) && !sameLedger && newGates.length > 0) {
+    // A gate the old binary does not know cannot be turned on while any old session remains.
+    // Pick the first new gate (> oldKnows): when oldKnows < CALL_PLACEMENT this is
+    // `enable-call-prefix`; for newer baselines (e.g. knows=15 -> 18) it tests the newly added
+    // gates (`outputs/bulk`, `index/running`, `sst/lz4`).
+    const probe = newGates[0]!;
+    const { code, out } = await runCtl(["cluster", probe.cmd, "--apply"]);
     const after = await clusterVersion();
     if (
       code !== 3 ||
-      after.callPrefix !== cv.callPrefix ||
-      after.callPlacement === true ||
+      after[probe.field] !== cv[probe.field] ||
+      after[probe.field] === true ||
       after.minBinary !== cv.minBinary
     ) {
-      fail(`enable-call-prefix while old nodes remain must refuse and write nothing: exit ${code}, ${JSON.stringify(after)}\n${out.slice(0, 600)}`);
+      fail(`${probe.cmd} while old nodes remain must refuse and write nothing: exit ${code}, ${JSON.stringify(after)}\n${out.slice(0, 600)}`);
     } else {
-      console.log(`  enable-call-prefix refused while old nodes remain ✓`);
+      console.log(`  ${probe.cmd} refused while old nodes remain ✓`);
     }
   }
   if (dataUpgrade) await dataUpgradeChecks();
@@ -505,20 +539,40 @@ async function main() {
     await sleep((PHASE_S * 1000) / 2);
     await allLed("after enabling the gate");
 
-    // ── Phase 3c: enable the batching gate; the old binary no longer starts; reopened ranges write
-    // v6 rows.
-    console.log(`\n── phase 3c: cairn-ctl cluster enable-call-prefix`);
-    const on = await runCtl(["cluster", "enable-call-prefix", "--apply"]);
-    if (on.code !== 0) fail(`enable-call-prefix exited ${on.code}: ${on.out.slice(0, 600)}`);
-    else console.log(`  ${on.out.trim().split("\n")[0]}`);
-    const cvp = await clusterVersion();
-    if (cvp.callPrefix !== true || cvp.callPlacement !== true || cvp.minBinary < CALL_PLACEMENT) {
-      fail(`batching / spread gate not on: ${JSON.stringify(cvp)}`);
+    // ── Phase 3c: enable all gates newer than the old binary (or call-prefix if already known).
+    // Lead with the highest prerequisite-free gate so `min_binary` rises once and pays
+    // `BOOT_WAIT` once, then enable the rest in ascending step order so prerequisites (e.g.
+    // `queues/table` step 13 before `queues/coalesce` step 15) are always satisfied.
+    let gatesToEnable: typeof GATE_SPECS;
+    if (newGates.length > 0) {
+      const pendingSteps = new Set(newGates.map((g) => g.step));
+      const lead = [...newGates]
+        .reverse()
+        .find((g) => !(g.requires ?? []).some((req) => pendingSteps.has(req)));
+      gatesToEnable = lead ? [lead, ...newGates.filter((g) => g.step !== lead.step)] : [...newGates];
+    } else {
+      gatesToEnable = [GATE_SPECS[0]!];
     }
-    if (oldKnows < CALL_PLACEMENT) await oldBinaryRefused("old-after-call-prefix", "after enabling the call gate");
-    await splitThenMerge("phase 3c (batching gate)");
+    for (const g of gatesToEnable) {
+      console.log(`\n── phase 3c: cairn-ctl cluster ${g.cmd}`);
+      const on = await runCtl(["cluster", g.cmd, "--apply"]);
+      if (on.code !== 0) fail(`${g.cmd} exited ${on.code}: ${on.out.slice(0, 600)}`);
+      else console.log(`  ${on.out.trim().split("\n")[0]}`);
+      const cvp = await clusterVersion();
+      if (cvp[g.field] !== true || cvp.minBinary < g.step) {
+        fail(`gate ${g.name} (${g.cmd}) not on: ${JSON.stringify(cvp)}`);
+      }
+      if (g.step === CALL_PLACEMENT && cvp.callPrefix !== true) {
+        fail(`batching gate callPrefix not on: ${JSON.stringify(cvp)}`);
+      }
+    }
+    if (newGates.length > 0) {
+      const last = newGates[newGates.length - 1]!;
+      await oldBinaryRefused("old-after-gates", `after enabling gate ${last.name}`);
+    }
+    await splitThenMerge("phase 3c (gates enabled)");
     await sleep((PHASE_S * 1000) / 2);
-    await allLed("after enabling the batching gate");
+    await allLed("after enabling gates");
   }
 
   // ── Verdict.
@@ -567,6 +621,10 @@ async function main() {
   }
   console.log(`verdict: ${acked.size} acked → ${lost} lost, ${wrong} wrong`);
   if (lost || wrong) fail(`${lost} lost, ${wrong} wrong`);
+  const dupWork = [...workIds].filter(([, ids]) => ids.size > 1);
+  if (dupWork.length) {
+    fail(`duplicated MixedService/work caller (${dupWork.length} seq): ${JSON.stringify(dupWork.slice(0, 5).map(([seq, ids]) => [seq, [...ids]]))}`);
+  }
   const dup = [...spreadIds].filter(([, ids]) => ids.size > 1);
   if (dup.length) {
     fail(`duplicated spread callee (${dup.length} seq): ${JSON.stringify(dup.slice(0, 5).map(([seq, ids]) => [seq, [...ids]]))}`);
