@@ -1722,8 +1722,8 @@ async fn proxy_token_of_deleting_tenant_is_refused() -> Result<()> {
 /// `GET /invocations/{id}` in parallel means N buffers.
 ///
 /// 1. `Gen/make` returns 600 KiB (one segment), sent with `send` — nobody
-///    assembles; wait for it to finish through `sys_invocation`. The segment
-///    cache is still cold.
+///    assembles; wait for it to finish through `sys_invocation`, then restart
+///    the node on the same bucket so its shared segment cache is cold.
 /// 2. Segment GETs on the store held at a gate; 16 parallel
 ///    `GET /invocations/{id}`.
 ///

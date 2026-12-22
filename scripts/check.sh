@@ -552,7 +552,7 @@ workspace_tests() {
   if [ "$NEXTEST" = 1 ]; then
     local rc=0
     cargo nextest run --workspace --exclude cairn-model --no-fail-fast || rc=$?
-    cargo test --workspace --exclude cairn-model --doc --no-fail-fast || rc=$?
+    cargo test --workspace --doc --no-fail-fast || rc=$?
     return "$rc"
   fi
   cargo test --workspace --exclude cairn-model --no-fail-fast

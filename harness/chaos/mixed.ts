@@ -36,21 +36,16 @@
  *    `MIXED_CTL_BINARY` is set): `cairn-ctl cluster enable-quiet-lease --apply` on the
  *    all-new-binary cluster, after which a freshly started old-binary process must refuse
  *    (`min_binary`) — if the old binary does not know that gate step.
- * 3c. **Enable the batching gate** (when `MIXED_CTL_BINARY` is set): in phase 2
- *    (old nodes still present) `cairn-ctl cluster enable-call-prefix --apply` must **refuse**
- *    and write nothing; here (all new binaries) it turns on, and a freshly started old binary
- *    must refuse — an old binary never opens a Db with v6 outbox rows.
- *    Then one split + merge (the reopened range picks up the gate) under load with unkeyed
- *    `ctx.call`s.
- *    The same command also turns on the `calls/placement` gate (migration step 5,
- *    `min_binary=5`). With an old binary that knows `calls/prefix` but not
- *    `placement`: the old binary formed the cluster, so the batching gate is on from
- *    phase 1; in phase 2 the command must refuse and must **not** turn on
- *    `calls/placement`; here a freshly started old binary must refuse. The load carries
- *    a `placement: "spread"` call through every phase: its callee counts **distinct**
- *    invocations per `seq` — two ids for one call is a duplicated callee (old and new
- *    binaries processing the same journal under two rules), which is what the gate
- *    prevents.
+ * 3c. **Enable new gates** (when `MIXED_CTL_BINARY` is set): in phase 2 (old nodes still
+ *    present) enabling a gate newer than `oldKnows` must **refuse** and write nothing; here
+ *    (all new binaries) every gate step in `(oldKnows, knows]` turns on (highest prerequisite-free
+ *    gate first so `min_binary` rises once and pays `BOOT_WAIT` once, then remaining gates in
+ *    ascending order), and a freshly started old binary must refuse.
+ *    Then one split + merge (the reopened range picks up the newly enabled gates) under load with
+ *    unkeyed `ctx.call`s. The load carries a `placement: "spread"` call through every phase: its
+ *    callee counts **distinct** invocations per `seq` — two ids for one call is a duplicated
+ *    callee (old and new binaries processing the same journal under two rules), which is what
+ *    `calls/placement` prevents.
  *
  * An old binary that only lacks **gate steps** (no missing data step — for example
  * `scripts/mixed-binary.base` right before `calls/prefix`) makes phase 2 skip the two
@@ -359,7 +354,7 @@ async function dataUpgradeChecks() {
 /** Gate steps with `cairn-ctl cluster <cmd> --apply` and their `/admin/cluster-version` field. */
 const QUIET_LEASE = 3;
 const CALL_PLACEMENT = 5;
-const GATE_SPECS: Array<{ step: number; name: string; cmd: string; field: string }> = [
+const GATE_SPECS: Array<{ step: number; name: string; cmd: string; field: string; requires?: number[] }> = [
   { step: 5, name: "calls/placement", cmd: "enable-call-prefix", field: "callPlacement" },
   { step: 6, name: "streams/table", cmd: "enable-streams", field: "streams" },
   { step: 7, name: "schedules/table", cmd: "enable-schedules", field: "schedules" },
@@ -370,7 +365,7 @@ const GATE_SPECS: Array<{ step: number; name: string; cmd: string; field: string
   { step: 12, name: "values/segmented", cmd: "enable-values", field: "values" },
   { step: 13, name: "queues/table", cmd: "enable-queues", field: "queues" },
   { step: 14, name: "queues/dlq", cmd: "enable-queues-dlq", field: "queuesDlq" },
-  { step: 15, name: "queues/coalesce", cmd: "enable-queues-coalesce", field: "queuesCoalesce" },
+  { step: 15, name: "queues/coalesce", cmd: "enable-queues-coalesce", field: "queuesCoalesce", requires: [13] },
   { step: 16, name: "outputs/bulk", cmd: "enable-outputs-bulk", field: "outputsBulk" },
   { step: 17, name: "index/running", cmd: "enable-running-index", field: "runningIndex" },
   { step: 18, name: "sst/lz4", cmd: "enable-sst-lz4", field: "sstLz4" },
@@ -470,7 +465,13 @@ async function main() {
   const knows = cv.binary?.knows;
   console.log(`  cluster-version: ${JSON.stringify(cv)}`);
   if (!(knows >= 1)) fail(`the new binary must carry at least one migration step: ${JSON.stringify(cv)}`);
-  const dataSteps = ((cv.binary?.ledger ?? []) as Array<{ to: number; tier: string }>).filter((m) => m.tier !== "gate");
+  const ledger = (cv.binary?.ledger ?? []) as Array<{ to: number; tier: string; name?: string }>;
+  const dataSteps = ledger.filter((m) => m.tier !== "gate");
+  const knownGateSteps = new Set(GATE_SPECS.map((g) => g.step));
+  const unlistedGates = ledger.filter((m) => m.tier === "gate" && m.to >= CALL_PLACEMENT && !knownGateSteps.has(m.to));
+  if (unlistedGates.length > 0) {
+    fail(`mixed.ts GATE_SPECS is missing gate step(s) from binary ledger: ${JSON.stringify(unlistedGates)}`);
+  }
   const version = dataSteps.length ? Math.max(...dataSteps.map((m) => m.to)) : 0;
   if (cv.version !== version || cv.upgrading !== null) fail(`the cluster has not reached ${version}: ${JSON.stringify(cv)}`);
   const kn = (cv.nodes ?? []).map((n: any) => n.knows).sort();
@@ -538,10 +539,20 @@ async function main() {
     await sleep((PHASE_S * 1000) / 2);
     await allLed("after enabling the gate");
 
-    // ── Phase 3c: enable all gates newer than the old binary (or call-prefix if already known);
-    // enable highest step first so `min_binary` rises once and pays `BOOT_WAIT` only once instead
-    // of once per gate. Reopened ranges pick up the newly enabled gates.
-    const gatesToEnable = newGates.length > 0 ? [...newGates].reverse() : [GATE_SPECS[0]!];
+    // ── Phase 3c: enable all gates newer than the old binary (or call-prefix if already known).
+    // Lead with the highest prerequisite-free gate so `min_binary` rises once and pays
+    // `BOOT_WAIT` once, then enable the rest in ascending step order so prerequisites (e.g.
+    // `queues/table` step 13 before `queues/coalesce` step 15) are always satisfied.
+    let gatesToEnable: typeof GATE_SPECS;
+    if (newGates.length > 0) {
+      const pendingSteps = new Set(newGates.map((g) => g.step));
+      const lead = [...newGates]
+        .reverse()
+        .find((g) => !(g.requires ?? []).some((req) => pendingSteps.has(req)));
+      gatesToEnable = lead ? [lead, ...newGates.filter((g) => g.step !== lead.step)] : [...newGates];
+    } else {
+      gatesToEnable = [GATE_SPECS[0]!];
+    }
     for (const g of gatesToEnable) {
       console.log(`\n── phase 3c: cairn-ctl cluster ${g.cmd}`);
       const on = await runCtl(["cluster", g.cmd, "--apply"]);
