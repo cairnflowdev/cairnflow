@@ -64,7 +64,7 @@ release on.
 - Four SDKs ship from this repository: TypeScript (`sdk/typescript`, `@cairnflow/sdk`),
   Python (`sdk/python`, `cairnflow`, Python ≥ 3.11), Go (`sdk/go`, module
   `github.com/cairnflowdev/cairnflow/sdk/go`, Go ≥ 1.25), and Rust (`sdk/rust`, `cairnflow`,
-  Rust ≥ 1.80). All four speak versions 1–6, and each has a client for calling services through
+  Rust ≥ 1.85). All four speak versions 1–6, and each has a client for calling services through
   the HTTP ingress (`@cairnflow/sdk/client`, `cairnflow.connect`, the Go package `client`,
   `cairnflow::Client`). Go releases of the module take tags `sdk/go/vX.Y.Z` (Go's rule for a
   module in a subdirectory).

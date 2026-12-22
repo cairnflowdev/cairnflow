@@ -776,7 +776,8 @@ fi
 # Separate Apache-2.0 workspace at `sdk/rust/`: fmt, clippy (`-D warnings`), wire/conformance
 # /unit tests, and real-binary E2E (`CAIRNFLOW_E2E_REQUIRE=1` against `target/debug/cairnflow`).
 if [ "$QUICK" = 1 ]; then
-  skip "rust sdk clippy + test" "--quick: engine workspace only"
+  skip "rust sdk fmt + clippy" "--quick: engine workspace only"
+  skip "rust sdk test + e2e" "--quick: engine workspace only"
 else
   rust_sdk() {
     (cd "$ROOT/sdk/rust" && "$@")
