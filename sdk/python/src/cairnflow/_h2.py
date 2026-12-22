@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import zlib
 from typing import Any, Protocol
 
@@ -27,6 +28,7 @@ try:
     from h2.events import (
         ConnectionTerminated,
         DataReceived,
+        PingAckReceived,
         RequestReceived,
         StreamEnded,
         StreamReset,
@@ -34,11 +36,16 @@ try:
     )
     from h2.exceptions import ProtocolError, StreamClosedError
     from h2.settings import SettingCodes
+    from hyperframe.frame import GoAwayFrame
 except ImportError as e:  # pragma: no cover - exercised only without the extra
     raise ImportError(
         "BIDI_STREAM and pull mode need the optional dependency h2: pip install 'cairnflow[bidi]' "
-        "(or serve with protocol_mode='REQUEST_RESPONSE')"
+        "(push serve() can also use protocol_mode='REQUEST_RESPONSE')"
     ) from e
+
+
+class _ByteReader(Protocol):
+    async def read(self, n: int = -1) -> bytes: ...
 
 
 class _ByteWriter(Protocol):
@@ -63,9 +70,12 @@ H2_PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 
 
 class _Stream:
-    def __init__(self, session: _Session, sid: int, gzipped: bool) -> None:
+    def __init__(
+        self, session: _Session, sid: int, gzipped: bool, *, response_only: bool = False
+    ) -> None:
         self.session = session
         self.sid = sid
+        self.response_only = response_only
         self.out = bytearray()
         self.want_end = False
         self.closed = False
@@ -106,15 +116,30 @@ class _Session:
         writer: _ByteWriter,
         *,
         max_concurrency: int | None = None,
+        ping_interval: float | None = None,
+        ping_timeout: float = 10.0,
     ) -> None:
         self.endpoint = endpoint
         self.writer = writer
         self._max_concurrency = max_concurrency
+        self._ping_interval = ping_interval
+        self._ping_timeout = ping_timeout
         self.conn = H2Connection(H2Configuration(client_side=False, header_encoding="utf-8"))
         self.streams: dict[int, _Stream] = {}
         self._rr: dict[int, _RrStream] = {}
         self._tasks: set[asyncio.Task[None]] = set()
         self._draining = False
+        self._terminated = False
+        self._idle = asyncio.Event()
+        self._idle.set()
+        self._pending_ping: bytes | None = None
+        self._ping_ack = asyncio.Event()
+
+    def _update_idle(self) -> None:
+        if not self._tasks and not self._rr and not self.streams:
+            self._idle.set()
+        else:
+            self._idle.clear()
 
     def flush(self) -> None:
         data = self.conn.data_to_send()
@@ -122,18 +147,44 @@ class _Session:
             self.writer.write(data)
 
     async def drain(self, timeout: float) -> None:
-        """Stops accepting new streams, waits up to ``timeout`` for active turns, then sends GOAWAY."""
+        """Sends GOAWAY upfront, waits up to ``timeout`` for active streams/flushes, then closes."""
         if self._draining:
             return
         self._draining = True
+        # Emit a raw HTTP/2 GOAWAY frame immediately so the server's tunnel pool stops
+        # routing new turns to this worker without transitioning h2's state machine to CLOSED
+        # before active streams finish flushing their responses.
+        try:
+            if not self.writer.is_closing():
+                goaway = GoAwayFrame(
+                    0,
+                    last_stream_id=self.conn.highest_inbound_stream_id,
+                    error_code=0,
+                ).serialize()
+                self.writer.write(goaway)
+                await self.writer.drain()
+        except (ConnectionError, OSError):
+            pass
+
+        self._update_idle()
+        if not self._idle.is_set():
+            try:
+                await asyncio.wait_for(self._idle.wait(), timeout=max(0.05, timeout))
+            except asyncio.TimeoutError:
+                pass
+
         if self._tasks:
-            await asyncio.wait(list(self._tasks), timeout=max(0.05, timeout))
+            remaining = list(self._tasks)
+            for t in remaining:
+                t.cancel()
+            await asyncio.gather(*remaining, return_exceptions=True)
+
         try:
             self.conn.close_connection()
             self.flush()
             if not self.writer.is_closing():
                 await self.writer.drain()
-        except (ConnectionError, ProtocolError):
+        except (ConnectionError, OSError, ProtocolError):
             pass
         if not self.writer.is_closing():
             self.writer.close()
@@ -141,8 +192,40 @@ class _Session:
     def _spawn(self, coro: Any) -> asyncio.Task[None]:
         task: asyncio.Task[None] = asyncio.get_running_loop().create_task(coro)
         self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+        self._update_idle()
+
+        def _done(t: asyncio.Task[None]) -> None:
+            self._tasks.discard(t)
+            self._update_idle()
+
+        task.add_done_callback(_done)
         return task
+
+    async def _ping_loop(self) -> None:
+        assert self._ping_interval is not None
+        try:
+            while not self._terminated and not self._draining and not self.writer.is_closing():
+                await asyncio.sleep(self._ping_interval)
+                if self._terminated or self._draining or self.writer.is_closing():
+                    return
+                token = os.urandom(8)
+                self._pending_ping = token
+                self._ping_ack.clear()
+                try:
+                    self.conn.ping(token)
+                    self.flush()
+                    await self.writer.drain()
+                except (ConnectionError, OSError, ProtocolError):
+                    return
+                try:
+                    await asyncio.wait_for(self._ping_ack.wait(), timeout=self._ping_timeout)
+                except asyncio.TimeoutError:
+                    self._terminated = True
+                    if not self.writer.is_closing():
+                        self.writer.close()
+                    return
+        except asyncio.CancelledError:
+            return
 
     def pump(self, s: _Stream) -> None:
         """Sends what flow control allows; ends the stream once everything is out."""
@@ -167,14 +250,18 @@ class _Session:
         """Drops a stream both sides have finished with (long-lived connections)."""
         if s.closed and s.remote_ended:
             self.streams.pop(s.sid, None)
+            self._update_idle()
 
-    async def run(self, reader: asyncio.StreamReader, prefix: bytes = b"") -> None:
+    async def run(self, reader: _ByteReader, prefix: bytes = b"") -> None:
         self.conn.initiate_connection()
         if self._max_concurrency is not None:
             self.conn.update_settings({SettingCodes.MAX_CONCURRENT_STREAMS: self._max_concurrency})
         self.flush()
         if not self.writer.is_closing():
             await self.writer.drain()
+        ping_task: asyncio.Task[None] | None = None
+        if self._ping_interval is not None and self._ping_interval > 0:
+            ping_task = asyncio.get_running_loop().create_task(self._ping_loop())
         data = prefix
         try:
             while True:
@@ -189,16 +276,24 @@ class _Session:
                     self.flush()
                     if not self.writer.is_closing():
                         await self.writer.drain()
+                    if self._terminated:
+                        return
                 data = await reader.read(65536)
-                if not data:
+                if not data or self._terminated:
                     return
-        except (ConnectionError, asyncio.IncompleteReadError):
+        except (ConnectionError, OSError, asyncio.IncompleteReadError):
             return
         finally:
+            if ping_task is not None:
+                ping_task.cancel()
             self._rr.clear()
-            for s in self.streams.values():
+            for s in list(self.streams.values()):
                 s.closed = True
                 s.io.finish()
+            self.streams.clear()
+            for t in list(self._tasks):
+                t.cancel()
+            self._update_idle()
             if not self.writer.is_closing():
                 self.writer.close()
 
@@ -223,9 +318,10 @@ class _Session:
         if not body:
             self.flush()
             return
-        s = _Stream(self, sid, False)
+        s = _Stream(self, sid, False, response_only=True)
         s.remote_ended = True
         self.streams[sid] = s
+        self._update_idle()
         s.out += body
         s.want_end = True
         self.pump(s)
@@ -262,7 +358,7 @@ class _Session:
                         rr.buf += ev.data
                 return
             s = self.streams.get(ev.stream_id)
-            if s is not None and not s.closed:
+            if s is not None and not s.closed and not s.response_only:
                 try:
                     s.feed(ev.data)
                 except (FrameError, zlib.error):
@@ -274,6 +370,7 @@ class _Session:
             rr = self._rr.pop(ev.stream_id, None)
             if rr is not None:
                 self._finish_rr(rr)
+                self._update_idle()
                 return
             s = self.streams.get(ev.stream_id)
             if s is not None:
@@ -288,16 +385,23 @@ class _Session:
                 s.closed = True
                 s.remote_ended = True
                 s.io.finish()
+            self._update_idle()
         elif isinstance(ev, WindowUpdated):
             targets = list(self.streams.values()) if ev.stream_id == 0 else [self.streams.get(ev.stream_id)]
             for s in targets:
                 if s is not None and (s.out or s.want_end):
                     self.pump(s)
+        elif isinstance(ev, PingAckReceived):
+            if self._pending_ping is not None and ev.ping_data == self._pending_ping:
+                self._ping_ack.set()
         elif isinstance(ev, ConnectionTerminated):
+            self._terminated = True
             self._rr.clear()
-            for s in self.streams.values():
+            for s in list(self.streams.values()):
                 s.closed = True
                 s.io.finish()
+            self.streams.clear()
+            self._update_idle()
 
     def request(self, ev: RequestReceived) -> None:
         sid = ev.stream_id
@@ -319,6 +423,7 @@ class _Session:
                 self._finish_rr(rr)
             else:
                 self._rr[sid] = rr
+                self._update_idle()
             return
         if method == "GET" and path == "/discover":
             who = ep.identify(headers, path, DISCOVER_JTI)
@@ -342,6 +447,7 @@ class _Session:
         self.conn.send_headers(sid, [(":status", "200"), ("content-type", INVOCATION_V1)])
         s = _Stream(self, sid, headers.get("content-encoding", "").strip().lower() == "gzip")
         self.streams[sid] = s
+        self._update_idle()
         if ev.stream_ended is not None:
             s.remote_ended = True
             s.io.finish()
@@ -375,6 +481,7 @@ class _Session:
         s.remote_ended = True
         s.io.finish()
         self.streams.pop(s.sid, None)
+        self._update_idle()
         try:
             self.conn.reset_stream(s.sid, ErrorCodes.REFUSED_STREAM)
         except (StreamClosedError, ProtocolError):

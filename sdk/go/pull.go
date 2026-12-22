@@ -20,6 +20,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -117,6 +118,41 @@ func isValidPoolName(pool string) bool {
 	return true
 }
 
+func validateAPIKey(apiKey string) error {
+	for i := 0; i < len(apiKey); i++ {
+		b := apiKey[i]
+		// Reject CR, LF, NUL, whitespace, control characters, and non-ASCII bytes
+		// so the key can never inject or split HTTP headers.
+		if b < 0x21 || b >= 0x7f {
+			return &PullError{
+				Code: PullErrorInvalidConfig,
+				Msg:  "cairn: api key must contain printable ASCII characters without whitespace or control bytes",
+			}
+		}
+	}
+	return nil
+}
+
+func hasControlOrSpace(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] <= 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func hasHeaderToken(vals []string, want string) bool {
+	for _, v := range vals {
+		for _, tok := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(tok), want) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // BuildWorkerWSURL validates inputs and builds the `ws://` or `wss://` URL for
 // `GET /workers/connect`.
 func BuildWorkerWSURL(serverURL, pool string, activate bool, tenant string) (string, error) {
@@ -126,11 +162,24 @@ func BuildWorkerWSURL(serverURL, pool string, activate bool, tenant string) (str
 			Msg:  "cairn: pool name must be 1..=128 ASCII characters in [A-Za-z0-9._-]",
 		}
 	}
-	u, err := url.Parse(strings.TrimSpace(serverURL))
+	trimmedURL := strings.TrimSpace(serverURL)
+	if hasControlOrSpace(trimmedURL) {
+		return "", &PullError{
+			Code: PullErrorInvalidConfig,
+			Msg:  "cairn: server url must not contain whitespace or control characters",
+		}
+	}
+	u, err := url.Parse(trimmedURL)
 	if err != nil {
 		return "", &PullError{
 			Code: PullErrorInvalidConfig,
 			Msg:  fmt.Sprintf("cairn: invalid server url: %v", err),
+		}
+	}
+	if u.User != nil {
+		return "", &PullError{
+			Code: PullErrorInvalidConfig,
+			Msg:  "cairn: server url must not contain userinfo",
 		}
 	}
 	if u.RawQuery != "" || u.Fragment != "" {
@@ -150,7 +199,7 @@ func BuildWorkerWSURL(serverURL, pool string, activate bool, tenant string) (str
 			Msg:  fmt.Sprintf("cairn: server url scheme must be http, https, ws, or wss (got %q)", u.Scheme),
 		}
 	}
-	if u.Host == "" {
+	if u.Hostname() == "" {
 		return "", &PullError{
 			Code: PullErrorInvalidConfig,
 			Msg:  "cairn: server url is missing host",
@@ -192,6 +241,9 @@ func ConnectWorker(ctx context.Context, cfg PullConfig, opts ...ServeOption) err
 	}
 	wsURL, err := BuildWorkerWSURL(cfg.URL, cfg.Pool, activate, cfg.Tenant)
 	if err != nil {
+		return err
+	}
+	if err := validateAPIKey(cfg.APIKey); err != nil {
 		return err
 	}
 	maxConc := cfg.MaxConcurrency
@@ -346,6 +398,8 @@ func servePullConn(
 		<-serveDone
 		return "context cancelled"
 	case <-conn.Closed():
+		_ = srv.Close()
+		_ = conn.Close()
 		_ = ln.Close()
 		<-serveDone
 		if err := conn.Err(); err != nil {
@@ -407,6 +461,9 @@ func dialPullWS(
 	maxConcurrency int,
 	tlsCfg *tls.Config,
 ) (*wsByteConn, error, error) {
+	if err := validateAPIKey(apiKey); err != nil {
+		return nil, err, nil
+	}
 	u, err := url.Parse(wsURL)
 	if err != nil {
 		return nil, &PullError{Code: PullErrorInvalidConfig, Msg: err.Error()}, nil
@@ -425,12 +482,21 @@ func dialPullWS(
 	if u.Scheme == "wss" {
 		cfg := tlsCfg
 		if cfg == nil {
-			cfg = &tls.Config{ServerName: u.Hostname(), MinVersion: tls.VersionTLS12}
+			cfg = &tls.Config{
+				ServerName: u.Hostname(),
+				MinVersion: tls.VersionTLS12,
+				NextProtos: []string{"http/1.1"},
+			}
 		} else {
 			cfg = cfg.Clone()
 			if cfg.ServerName == "" {
 				cfg.ServerName = u.Hostname()
 			}
+			if cfg.MinVersion == 0 {
+				cfg.MinVersion = tls.VersionTLS12
+			}
+			// Outer transport must negotiate HTTP/1.1 for RFC 6455 Upgrade.
+			cfg.NextProtos = []string{"http/1.1"}
 		}
 		raw, err = (&tls.Dialer{NetDialer: dialer, Config: cfg}).DialContext(ctx, "tcp", host)
 	} else {
@@ -443,10 +509,14 @@ func dialPullWS(
 		_ = tcp.SetNoDelay(true)
 	}
 
-	// Enforce connect deadline across the upgrade handshake, then clear it.
+	// Enforce both connect deadline and ctx cancellation across the upgrade handshake.
 	if dl, ok := ctx.Deadline(); ok {
 		_ = raw.SetDeadline(dl)
 	}
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = raw.SetDeadline(time.Now())
+	})
+	defer stopCancel()
 
 	var keyBytes [16]byte
 	if _, err := io.ReadFull(rand.Reader, keyBytes[:]); err != nil {
@@ -501,6 +571,15 @@ func dialPullWS(
 		}
 	}
 
+	if !strings.EqualFold(strings.TrimSpace(resp.Header.Get("Upgrade")), "websocket") ||
+		!hasHeaderToken(resp.Header.Values("Connection"), "upgrade") {
+		_ = raw.Close()
+		return nil, &PullError{
+			Code:   PullErrorRejected,
+			Status: resp.StatusCode,
+			Msg:    "cairn: server returned invalid WebSocket Upgrade/Connection headers",
+		}, nil
+	}
 	if strings.TrimSpace(resp.Header.Get("Sec-WebSocket-Accept")) != wantAccept {
 		_ = raw.Close()
 		return nil, &PullError{
@@ -518,7 +597,11 @@ func dialPullWS(
 		}, nil
 	}
 
-	// Clear handshake deadline for the long-lived HTTP/2 tunnel.
+	// Detach handshake cancellation before clearing the deadline for the long-lived tunnel.
+	if !stopCancel() || ctx.Err() != nil {
+		_ = raw.Close()
+		return nil, nil, ctx.Err()
+	}
 	_ = raw.SetDeadline(time.Time{})
 	return newWSByteConn(raw, br), nil, nil
 }
@@ -536,6 +619,7 @@ type wsByteConn struct {
 
 	writeMu   sync.Mutex
 	closeSent bool
+	pongBusy  atomic.Bool
 
 	closedOnce sync.Once
 	closedCh   chan struct{}
@@ -603,16 +687,49 @@ func (c *wsByteConn) writeFrameLocked(opcode byte, payload []byte) error {
 	return err
 }
 
-func (c *wsByteConn) sendClose(code uint16) {
-	c.writeMu.Lock()
+// trySendClose sends a single RFC 6455 Close frame without ever blocking on a
+// stalled Write() or full TCP send buffer.
+func (c *wsByteConn) trySendClose(code uint16) {
+	if !c.writeMu.TryLock() {
+		return
+	}
 	defer c.writeMu.Unlock()
 	if c.closeSent {
 		return
 	}
 	c.closeSent = true
+	_ = c.raw.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
 	var body [2]byte
 	binary.BigEndian.PutUint16(body[:], code)
 	_ = c.writeFrameLocked(0x8, body[:])
+	_ = c.raw.SetWriteDeadline(time.Time{})
+}
+
+// sendPong answers a server Ping off the reader goroutine (at most one Pong in flight)
+// so a full TCP send buffer cannot deadlock Read() against Write().
+func (c *wsByteConn) sendPong(payload []byte) {
+	if !c.pongBusy.CompareAndSwap(false, true) {
+		return
+	}
+	data := append([]byte(nil), payload...)
+	go func() {
+		defer c.pongBusy.Store(false)
+		c.writeMu.Lock()
+		defer c.writeMu.Unlock()
+		if c.closeSent {
+			return
+		}
+		_ = c.raw.SetWriteDeadline(time.Now().Add(time.Second))
+		_ = c.writeFrameLocked(0xa, data)
+		_ = c.raw.SetWriteDeadline(time.Time{})
+	}()
+}
+
+func (c *wsByteConn) failProtocol(code uint16, err error) error {
+	c.trySendClose(code)
+	_ = c.raw.Close()
+	c.markClosed(err)
+	return err
 }
 
 func (c *wsByteConn) Read(p []byte) (int, error) {
@@ -630,10 +747,11 @@ func (c *wsByteConn) Read(p []byte) (int, error) {
 		opcode := hdr[0] & 0x0f
 		masked := (hdr[1] & 0x80) != 0
 		if rsv != 0 {
-			err := errors.New("cairn: unexpected RSV bits in WebSocket frame")
-			c.sendClose(1002)
-			c.markClosed(err)
-			return 0, err
+			return 0, c.failProtocol(1002, errors.New("cairn: unexpected RSV bits in WebSocket frame"))
+		}
+		if masked {
+			// RFC 6455 §5.1: a server MUST NOT mask frames sent to a client.
+			return 0, c.failProtocol(1002, errors.New("cairn: server sent masked WebSocket frame"))
 		}
 
 		length := int(hdr[1] & 0x7f)
@@ -653,63 +771,40 @@ func (c *wsByteConn) Read(p []byte) (int, error) {
 			}
 			u64 := binary.BigEndian.Uint64(ext[:])
 			if u64 > wsMaxFrameSize {
-				err := errors.New("cairn: WebSocket frame exceeds max size")
-				c.sendClose(1009)
-				c.markClosed(err)
-				return 0, err
+				return 0, c.failProtocol(1009, errors.New("cairn: WebSocket frame exceeds max size"))
 			}
 			length = int(u64)
 		}
 		if length > wsMaxFrameSize {
-			err := errors.New("cairn: WebSocket frame exceeds max size")
-			c.sendClose(1009)
-			c.markClosed(err)
-			return 0, err
+			return 0, c.failProtocol(1009, errors.New("cairn: WebSocket frame exceeds max size"))
 		}
 
-		var mask [4]byte
-		if masked {
-			if _, err := io.ReadFull(c.br, mask[:]); err != nil {
-				c.markClosed(err)
-				return 0, err
-			}
-		}
 		payload := make([]byte, length)
 		if length > 0 {
 			if _, err := io.ReadFull(c.br, payload); err != nil {
 				c.markClosed(err)
 				return 0, err
 			}
-			if masked {
-				for i := range payload {
-					payload[i] ^= mask[i&3]
-				}
-			}
 		}
 
 		if opcode >= 0x8 {
 			if !fin || length > 125 {
-				err := errors.New("cairn: invalid WebSocket control frame")
-				c.sendClose(1002)
-				c.markClosed(err)
-				return 0, err
+				return 0, c.failProtocol(1002, errors.New("cairn: invalid WebSocket control frame"))
 			}
 			switch opcode {
 			case 0x8: // Close
-				c.sendClose(1000)
+				if length == 1 {
+					return 0, c.failProtocol(1002, errors.New("cairn: invalid 1-byte WebSocket close frame"))
+				}
+				c.trySendClose(1000)
 				_ = c.raw.Close()
 				c.markClosed(io.EOF)
 				return 0, io.EOF
 			case 0x9: // Ping -> Pong
-				c.writeMu.Lock()
-				_ = c.writeFrameLocked(0xa, payload)
-				c.writeMu.Unlock()
+				c.sendPong(payload)
 			case 0xa: // Pong
 			default:
-				err := fmt.Errorf("cairn: unknown WebSocket control opcode %d", opcode)
-				c.sendClose(1002)
-				c.markClosed(err)
-				return 0, err
+				return 0, c.failProtocol(1002, fmt.Errorf("cairn: unknown WebSocket control opcode %d", opcode))
 			}
 			continue
 		}
@@ -717,10 +812,7 @@ func (c *wsByteConn) Read(p []byte) (int, error) {
 		switch opcode {
 		case 0x2: // Binary
 			if c.fragKind != 0 {
-				err := errors.New("cairn: unexpected binary frame during fragmented message")
-				c.sendClose(1002)
-				c.markClosed(err)
-				return 0, err
+				return 0, c.failProtocol(1002, errors.New("cairn: unexpected binary frame during fragmented message"))
 			}
 			if !fin {
 				c.fragKind = 2
@@ -731,10 +823,7 @@ func (c *wsByteConn) Read(p []byte) (int, error) {
 			}
 		case 0x1: // Text (ignored per RFC 0009)
 			if c.fragKind != 0 {
-				err := errors.New("cairn: unexpected text frame during fragmented message")
-				c.sendClose(1002)
-				c.markClosed(err)
-				return 0, err
+				return 0, c.failProtocol(1002, errors.New("cairn: unexpected text frame during fragmented message"))
 			}
 			if !fin {
 				c.fragKind = 1
@@ -742,17 +831,11 @@ func (c *wsByteConn) Read(p []byte) (int, error) {
 			}
 		case 0x0: // Continuation
 			if c.fragKind == 0 {
-				err := errors.New("cairn: unexpected continuation frame")
-				c.sendClose(1002)
-				c.markClosed(err)
-				return 0, err
+				return 0, c.failProtocol(1002, errors.New("cairn: unexpected continuation frame"))
 			}
 			c.fragLen += length
 			if c.fragLen > wsMaxMessageSize {
-				err := errors.New("cairn: fragmented WebSocket message exceeds max size")
-				c.sendClose(1009)
-				c.markClosed(err)
-				return 0, err
+				return 0, c.failProtocol(1009, errors.New("cairn: fragmented WebSocket message exceeds max size"))
 			}
 			if c.fragKind == 2 && length > 0 {
 				c.pending = payload
@@ -762,21 +845,24 @@ func (c *wsByteConn) Read(p []byte) (int, error) {
 				c.fragLen = 0
 			}
 		default:
-			err := fmt.Errorf("cairn: unknown WebSocket data opcode %d", opcode)
-			c.sendClose(1002)
-			c.markClosed(err)
-			return 0, err
+			return 0, c.failProtocol(1002, fmt.Errorf("cairn: unknown WebSocket data opcode %d", opcode))
 		}
 	}
 
 	n := copy(p, c.pending)
 	c.pending = c.pending[n:]
+	if len(c.pending) == 0 {
+		c.pending = nil
+	}
 	return n, nil
 }
 
 func (c *wsByteConn) Write(p []byte) (int, error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	if c.closeSent {
+		return 0, net.ErrClosed
+	}
 	written := 0
 	for written < len(p) {
 		end := min(written+wsWriteChunk, len(p))
@@ -790,7 +876,7 @@ func (c *wsByteConn) Write(p []byte) (int, error) {
 }
 
 func (c *wsByteConn) Close() error {
-	c.sendClose(1000)
+	c.trySendClose(1000)
 	err := c.raw.Close()
 	c.markClosed(nil)
 	return err
