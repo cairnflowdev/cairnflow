@@ -169,6 +169,7 @@ pub async fn replay(
         identity,
         tenant: &deployment.tenant,
         jti: &jti,
+        key: (!target.object_key.is_empty()).then_some(target.object_key.as_str()),
         now_ms: cairn_store::entropy::now_ms(),
     });
     // A bounded wait (a security requirement): a hung SDK must not hold the ingress request

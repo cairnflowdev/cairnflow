@@ -129,6 +129,7 @@ pub struct Signing<'a> {
     pub identity: &'a crate::identity::Identity,
     pub tenant: &'a str,
     pub jti: &'a str,
+    pub key: Option<&'a str>,
     pub now_ms: u64,
 }
 
@@ -179,6 +180,7 @@ impl Signing<'_> {
             host,
             body,
             nonce: Some(crate::identity::fresh_nonce()),
+            key: self.key,
         };
         self.identity
             .headers(self.tenant, path, self.jti, self.now_ms, bound)

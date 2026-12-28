@@ -880,6 +880,7 @@ pub(super) async fn drive_rr(
         identity: &ctx.clients.identity,
         tenant: inv.target.tenant.as_str(),
         jti,
+        key: (!inv.target.object_key.is_empty()).then_some(inv.target.object_key.as_str()),
         now_ms: engine.clock().wall_ms(),
     });
     let gzip = deployment.rr_compression.as_deref() == Some(crate::discovery::RR_GZIP);
@@ -1189,6 +1190,7 @@ pub(super) async fn drive_bidi(
         identity: &ctx.clients.identity,
         tenant: inv.target.tenant.as_str(),
         jti,
+        key: (!inv.target.object_key.is_empty()).then_some(inv.target.object_key.as_str()),
         now_ms: engine.clock().wall_ms(),
     });
     let Some(session) = awaiting_sdk(engine, ctx, &durable, async |r: &Released| {

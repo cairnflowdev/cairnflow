@@ -2083,6 +2083,7 @@ async fn discover_over_worker(
             identity,
             tenant,
             jti: crate::identity::DISCOVER_JTI,
+            key: None,
             now_ms: cairn_store::entropy::now_ms(),
         };
         for (k, v) in s.headers("/discover", Some(&host), None) {
