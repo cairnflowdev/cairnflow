@@ -380,6 +380,8 @@ pub struct Bound<'a> {
     pub host: Option<&'a str>,
     pub body: Option<&'a [u8]>,
     pub nonce: Option<[u8; NONCE_LEN]>,
+    /// Workflow / object key (`Start.key` / `Target.object_key`) when non-empty.
+    pub key: Option<&'a str>,
 }
 
 /// A fresh `nonce` for one request, from `cairn_store::entropy` (seeded in the
@@ -426,6 +428,9 @@ fn jwt(
     }
     if let Some(nonce) = bound.nonce {
         claims["nonce"] = b64(&nonce).into();
+    }
+    if let Some(key) = bound.key.filter(|k| !k.is_empty()) {
+        claims["key"] = key.into();
     }
     let signing_input = format!(
         "{}.{}",
@@ -581,6 +586,7 @@ mod tests {
                     host: Some("sdk.example:8080"),
                     body: Some(b"abc"),
                     nonce: None,
+                    key: None,
                 },
             )
             .unwrap();
@@ -640,10 +646,40 @@ mod tests {
                     host: Some(GOLDEN_HOST),
                     body: Some(GOLDEN_BODY),
                     nonce: Some(*GOLDEN_NONCE),
+                    key: None,
                 },
             )
             .unwrap();
         assert_eq!(t, GOLDEN_JWT);
+
+        // Optional workflow/object key claim is emitted only when non-empty.
+        let keyed = id
+            .sign(
+                "acme",
+                "/invoke/S/h",
+                "ab:0",
+                1_700_000_000_123,
+                Bound {
+                    key: Some("run-01JABC"),
+                    ..Bound::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(verify(&keyed, &kid).unwrap()["key"], "run-01JABC");
+
+        let empty_key = id
+            .sign(
+                "acme",
+                "/invoke/S/h",
+                "ab:0",
+                1_700_000_000_123,
+                Bound {
+                    key: Some(""),
+                    ..Bound::default()
+                },
+            )
+            .unwrap();
+        assert!(verify(&empty_key, &kid).unwrap().get("key").is_none());
     }
 
     const GOLDEN_HOST: &str = "sdk.example:8080";

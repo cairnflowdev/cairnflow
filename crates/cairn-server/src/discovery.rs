@@ -602,6 +602,7 @@ pub async fn probe_bidi_for(
             identity,
             tenant,
             jti: crate::identity::DISCOVER_JTI,
+            key: None,
             now_ms: cairn_store::entropy::now_ms(),
         }
         .apply(&url, None, req);
@@ -931,6 +932,7 @@ pub async fn discover_for(
             identity,
             tenant,
             jti: crate::identity::DISCOVER_JTI,
+            key: None,
             now_ms: cairn_store::entropy::now_ms(),
         }
         .apply(&url, None, req);
