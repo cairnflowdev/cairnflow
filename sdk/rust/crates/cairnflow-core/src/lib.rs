@@ -19,8 +19,9 @@ pub use error::{
 pub use rand::CairnRng;
 pub use turn::{
     encode_awakeable_id, error_frame, journal_entries, protocol_violation, request_response,
-    value_failure, CallSpec, ClockFn, CommandTicket, FetchArtifactFn, HandlerFn, HandlerFuture,
-    InvocationInfo, JournalResult, Leaf, LiveSink, QueueMark, RunOutcome, RunScope, ScheduleMark,
-    SignalId, StreamRecordIdent, TurnConfig, TurnHandle, TurnOutput, TurnStopped,
-    ARTIFACT_MAX_BYTES, FLOW_CONTROL_VERSION, KEEPALIVE_VERSION, STREAMS_VERSION,
+    span_id_of, value_failure, CallSpec, ClockFn, CommandTicket, FetchArtifactFn, HandlerFn,
+    HandlerFuture, InvocationInfo, JournalResult, Leaf, LiveSink, LogLevel, QueueMark, RunOutcome,
+    RunScope, ScheduleMark, SignalId, StreamRecordIdent, TurnConfig, TurnHandle, TurnOutput,
+    TurnStopped, ARTIFACT_MAX_BYTES, FLOW_CONTROL_VERSION, KEEPALIVE_VERSION, LOG_STREAM,
+    STREAMS_VERSION, TRACE_STREAM,
 };

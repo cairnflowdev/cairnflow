@@ -163,12 +163,19 @@ impl E2eOrders {
         ctx.sleep(Duration::from_millis(50)).await?;
         let charges = self.charges.clone();
         let amount = order.amount;
+        let mut span = ctx
+            .trace()
+            .enter_with("charge_order", &serde_json::json!({"amount": amount}));
+        ctx.log().info("charging order");
         let receipt: String = ctx
-            .run("charge", move |_| async move {
+            .run("charge", move |rc| async move {
+                let _inner = rc.trace().enter("payment_gateway");
                 charges.fetch_add(1, Ordering::SeqCst);
                 Ok(format!("rcpt-{amount}"))
             })
             .await?;
+        span.set_attr("receipt", &receipt);
+        span.finish();
         let next = total + order.amount;
         ctx.set("total", &next)?;
         Ok(Receipt {
@@ -342,6 +349,41 @@ async fn run_e2e_mode(bin: &PathBuf, bidi: bool) {
         .await
         .expect("attach workflow");
     assert_eq!(wf_out, "alice@example.com:998877");
+
+    // Verify `$trace` spans emitted by E2eOrders::submit are served at `/invocations/{id}/spans`.
+    let sent = client
+        .object("OrderService", "order-spans")
+        .send("submit", &Order { amount: 7 })
+        .await
+        .expect("send order for spans");
+    let _: Receipt = sent
+        .attach(Some(Duration::from_secs(10)))
+        .await
+        .expect("attach order for spans");
+    let spans_resp = http
+        .get(format!("{}/invocations/{}/spans", node.url, sent.id()))
+        .bearer_auth(&node.admin_key)
+        .send()
+        .await
+        .expect("GET /invocations/{id}/spans");
+    assert_eq!(spans_resp.status(), 200);
+    let spans_json: serde_json::Value = spans_resp.json().await.expect("parse spans JSON");
+    let spans = spans_json["spans"].as_array().expect("spans array");
+    let root = spans
+        .iter()
+        .find(|s| s["name"] == "charge_order" && s["status"] == "ok")
+        .unwrap_or_else(|| panic!("expected charge_order root span in {spans_json}"));
+    assert_eq!(root["attrs"]["amount"], 7);
+    assert_eq!(root["attrs"]["receipt"], "rcpt-7");
+    let children = root["children"].as_array().expect("children array");
+    assert!(
+        children.iter().any(|c| {
+            c["name"] == "payment_gateway"
+                && c["status"] == "ok"
+                && c["parent_id"] == root["span_id"]
+        }),
+        "expected nested payment_gateway child span in {spans_json}"
+    );
 
     let _ = stop_tx.send(());
 }

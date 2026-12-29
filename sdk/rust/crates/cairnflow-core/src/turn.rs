@@ -36,6 +36,54 @@ use crate::values::{
 pub const FLOW_CONTROL_VERSION: u32 = 2;
 pub const KEEPALIVE_VERSION: u32 = 3;
 pub const STREAMS_VERSION: u32 = 4;
+/// Reserved durable stream name for structured invocation logs.
+pub const LOG_STREAM: &str = "$log";
+/// Reserved durable stream name for structured invocation trace spans.
+pub const TRACE_STREAM: &str = "$trace";
+
+/// Severity level for durable invocation logs (`$log`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum LogLevel {
+    Debug = 0,
+    Info = 1,
+    Warn = 2,
+    Error = 3,
+}
+
+impl LogLevel {
+    pub fn parse(s: &str) -> Self {
+        match s.to_ascii_lowercase().as_str() {
+            "debug" => Self::Debug,
+            "warn" | "warning" => Self::Warn,
+            "error" => Self::Error,
+            _ => Self::Info,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Debug => "debug",
+            Self::Info => "info",
+            Self::Warn => "warn",
+            Self::Error => "error",
+        }
+    }
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+/// Computes the deterministic 16-hex-char span ID matching TS/Python/Go SDKs and `cairn-server/src/otel.rs`.
+pub fn span_id_of(invocation_hex: &str, step: u32, k: u32) -> String {
+    let digest: [u8; 32] = Sha256::digest(format!("{invocation_hex}:{step}:{k}").as_bytes()).into();
+    hex_bytes(&digest[..8])
+}
 /// Maximum raw artifact payload bytes (`MAX_FRAME_LEN - 1024`, leaving room for framing/protobuf overhead).
 pub const ARTIFACT_MAX_BYTES: usize = MAX_FRAME_LEN - 1024;
 
@@ -333,6 +381,7 @@ struct TurnInner {
     stream_frames: Vec<Frame>,
     stream_k: HashMap<(u32, String), u32>,
     stream_wanted: bool,
+    span_stack: Vec<String>,
 
     artifacts_mem: HashMap<String, Bytes>,
 
@@ -439,6 +488,7 @@ impl TurnHandle {
             stream_frames: Vec::new(),
             stream_k: HashMap::new(),
             stream_wanted: false,
+            span_stack: Vec::new(),
             artifacts_mem: HashMap::new(),
             waiters: Vec::new(),
             mismatch: None,
@@ -1102,7 +1152,7 @@ impl TurnHandle {
         F: FnOnce(RunScope) -> Fut,
         Fut: Future<Output = RunOutcome> + Send + 'static,
     {
-        let (id, leaf, should_spawn, cancel_rx) = {
+        let (id, leaf, should_spawn, cancel_rx, parent_span) = {
             let mut inner = self.state.inner.lock().unwrap();
             let id = inner.alloc_id();
             let step = inner.cursor as u32;
@@ -1124,6 +1174,7 @@ impl TurnHandle {
             if inner.replay_only {
                 return Ok(CommandTicket::Leaf(leaf));
             }
+            let parent_span = inner.span_stack.last().cloned();
             let epoch = inner.epoch;
             inner.own_runs.insert(leaf.clone(), epoch);
             *inner.undrained.entry(epoch).or_insert(0) += 1;
@@ -1133,14 +1184,16 @@ impl TurnHandle {
             if cancellable {
                 inner.cancels.insert(leaf.clone(), tx);
             }
-            (id, leaf, true, rx)
+            (id, leaf, true, rx, parent_span)
         };
 
         if should_spawn {
+            let initial_stack = parent_span.into_iter().collect::<Vec<_>>();
             let scope = RunScope {
                 turn: self.clone(),
                 leaf: leaf.clone(),
                 cancel_rx,
+                span_stack: Arc::new(Mutex::new(initial_stack)),
             };
             let fut = exec(scope);
             let turn_clone = self.clone();
@@ -1203,7 +1256,40 @@ impl TurnHandle {
         Ok(CommandTicket::Leaf(leaf))
     }
 
-    // ── Streams & Artifacts (wire v4) ────────────────────────────────────
+    // ── Streams, Logs, Traces & Artifacts (wire v4) ──────────────────────
+
+    pub fn log_level(&self) -> LogLevel {
+        let inner = self.state.inner.lock().unwrap();
+        LogLevel::parse(&inner.info.log_level)
+    }
+
+    pub fn invocation_id_hex(&self) -> String {
+        let inner = self.state.inner.lock().unwrap();
+        hex_bytes(&inner.info.id)
+    }
+
+    /// Returns `true` when the turn is stopping due to suspension, mismatch, failure, or end.
+    pub fn is_stopping(&self) -> bool {
+        let inner = self.state.inner.lock().unwrap();
+        inner.is_dead() || inner.ended
+    }
+
+    pub fn current_span(&self) -> Option<String> {
+        let inner = self.state.inner.lock().unwrap();
+        inner.span_stack.last().cloned()
+    }
+
+    pub fn push_span(&self, span_id: String) {
+        let mut inner = self.state.inner.lock().unwrap();
+        inner.span_stack.push(span_id);
+    }
+
+    pub fn pop_span(&self, span_id: &str) {
+        let mut inner = self.state.inner.lock().unwrap();
+        if let Some(pos) = inner.span_stack.iter().rposition(|s| s == span_id) {
+            inner.span_stack.remove(pos);
+        }
+    }
 
     pub fn append_stream(
         &self,
@@ -2055,17 +2141,49 @@ pub struct TurnOutput {
     pub proposed: HashMap<u32, Frame>,
 }
 
-/// Scope passed into `ctx.run` closures for side-channel streams, artifacts, and cancellation.
+/// Scope passed into `ctx.run` closures for side-channel streams, logs, traces, artifacts, and cancellation.
 #[derive(Clone)]
 pub struct RunScope {
     turn: TurnHandle,
     leaf: Leaf,
     cancel_rx: tokio::sync::watch::Receiver<bool>,
+    span_stack: Arc<Mutex<Vec<String>>>,
 }
 
 impl RunScope {
     pub fn attempt(&self) -> u32 {
         self.turn.info().attempt
+    }
+
+    pub fn now_ms(&self) -> i64 {
+        self.turn.now_ms()
+    }
+
+    pub fn log_level(&self) -> LogLevel {
+        self.turn.log_level()
+    }
+
+    pub fn invocation_id_hex(&self) -> String {
+        self.turn.invocation_id_hex()
+    }
+
+    pub fn is_stopping(&self) -> bool {
+        self.turn.is_stopping()
+    }
+
+    pub fn current_span(&self) -> Option<String> {
+        self.span_stack.lock().unwrap().last().cloned()
+    }
+
+    pub fn push_span(&self, span_id: String) {
+        self.span_stack.lock().unwrap().push(span_id);
+    }
+
+    pub fn pop_span(&self, span_id: &str) {
+        let mut stack = self.span_stack.lock().unwrap();
+        if let Some(pos) = stack.iter().rposition(|s| s == span_id) {
+            stack.remove(pos);
+        }
     }
 
     pub fn is_cancelled(&self) -> bool {

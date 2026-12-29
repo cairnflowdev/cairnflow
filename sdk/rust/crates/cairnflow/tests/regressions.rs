@@ -1471,3 +1471,174 @@ async fn m4a5b_failed_future_fails_fast_in_all_combinators() {
         );
     }
 }
+
+#[tokio::test]
+async fn m4a5c_durable_log_and_trace_golden_json_and_replay() {
+    use std::sync::Arc;
+
+    let svc = ServiceBuilder::new("Obs")
+        .handler_no_input("h", |ctx| async move {
+            // Default log_level is info -> debug must be dropped, info/warn/error kept.
+            ctx.log().debug("dropped-debug");
+            ctx.log().info_with("hello", &serde_json::json!({"k": 1}));
+            let mut outer = ctx
+                .trace()
+                .enter_with("plan", &serde_json::json!({"model": "m1"}));
+            outer.set_attr("tokens", 42);
+            let inner_id = {
+                let inner = ctx.trace().enter("step");
+                inner.span_id().unwrap().to_string()
+            };
+            let run_span_id: String = ctx
+                .run("work", |rc| async move {
+                    rc.log().warn("inside-run");
+                    let g = rc.trace().enter("tool");
+                    Ok(g.span_id().unwrap().to_string())
+                })
+                .await?;
+            outer.finish();
+            Ok(serde_json::json!({"inner": inner_id, "run": run_span_id}))
+        })
+        .build();
+
+    let body = svc.find_handler("h").unwrap().body.clone();
+    let cfg = TurnConfig {
+        wire_version: 4,
+        now: Some(Arc::new(|| 1_700_000_000_000)),
+        ..TurnConfig::default()
+    };
+
+    // Turn 1: hits ctx.run("work"), proposes completion and suspends in RR.
+    let req1 = encode_frames(&[make_start(1, false), make_input(b"null")]);
+    let resp1 = request_response(body.clone(), req1, cfg.clone()).await;
+    let frames1 = decode_frames(resp1).unwrap();
+
+    let mut logs: Vec<serde_json::Value> = Vec::new();
+    let mut traces: Vec<serde_json::Value> = Vec::new();
+    for f in &frames1 {
+        if let Ok(Message::StreamAppend(sa)) = decode_message(f) {
+            assert!(sa.durable, "$log/$trace must be durable");
+            for rec in sa.records {
+                let v: serde_json::Value = serde_json::from_slice(&rec.payload).unwrap();
+                if sa.name == "$log" {
+                    logs.push(v);
+                } else if sa.name == "$trace" {
+                    traces.push(v);
+                }
+            }
+        }
+    }
+
+    assert_eq!(logs.len(), 2, "logs={logs:?}");
+    assert_eq!(
+        logs[0],
+        serde_json::json!({
+            "ts": 1_700_000_000_000u64,
+            "level": "info",
+            "msg": "hello",
+            "attrs": {"k": 1},
+        })
+    );
+    assert_eq!(
+        logs[1],
+        serde_json::json!({
+            "ts": 1_700_000_000_000u64,
+            "level": "warn",
+            "msg": "inside-run",
+        })
+    );
+
+    let plan_start = traces
+        .iter()
+        .find(|t| t["kind"] == "start" && t["name"] == "plan")
+        .expect("plan start");
+    assert_eq!(plan_start["parent_id"], serde_json::Value::Null);
+    let plan_id = plan_start["span_id"].as_str().unwrap().to_string();
+    assert_eq!(plan_id.len(), 16);
+    assert!(
+        !traces
+            .iter()
+            .any(|t| t["kind"] == "end" && t["name"] == "plan"),
+        "outer span must not emit end while turn suspends"
+    );
+
+    let step_start = traces
+        .iter()
+        .find(|t| t["kind"] == "start" && t["name"] == "step")
+        .expect("step start");
+    assert_eq!(step_start["parent_id"], plan_id);
+    let step_end = traces
+        .iter()
+        .find(|t| t["kind"] == "end" && t["name"] == "step")
+        .expect("step end");
+    assert_eq!(step_end["span_id"], step_start["span_id"]);
+    assert_eq!(step_end["status"], "ok");
+
+    let tool_start = traces
+        .iter()
+        .find(|t| t["kind"] == "start" && t["name"] == "tool")
+        .expect("tool start inside ctx.run");
+    assert_eq!(tool_start["parent_id"], plan_id);
+    let tool_end = traces
+        .iter()
+        .find(|t| t["kind"] == "end" && t["name"] == "tool")
+        .expect("tool end inside ctx.run");
+    assert_eq!(tool_end["span_id"], tool_start["span_id"]);
+    assert_eq!(tool_end["status"], "ok");
+
+    // Turn 2 (replay): Run + RunCompletion are in journal -> outer "plan" does NOT re-emit
+    // start, and DOES emit end with the exact same deterministic span_id + attrs!
+    let run_frame = frames1
+        .iter()
+        .find(|f| f.ty == MessageType::RUN)
+        .unwrap()
+        .clone();
+    let run_comp = Frame::from_message(
+        MessageType::RUN_COMPLETION,
+        0,
+        &pb::RunCompletionNotificationMessage {
+            completion_id: 1,
+            result: Some(pb::run_completion_notification_message::Result::Value(
+                pb::Value {
+                    content: Bytes::from_static(br#""tool-done""#),
+                    ..Default::default()
+                },
+            )),
+        },
+    );
+    let req2 = encode_frames(&[
+        make_start(3, false),
+        make_input(b"null"),
+        run_frame,
+        run_comp,
+    ]);
+    let resp2 = request_response(body, req2, cfg).await;
+    let frames2 = decode_frames(resp2).unwrap();
+    let mut traces2: Vec<serde_json::Value> = Vec::new();
+    for f in &frames2 {
+        if let Ok(Message::StreamAppend(sa)) = decode_message(f) {
+            if sa.name == "$trace" {
+                for rec in sa.records {
+                    traces2.push(serde_json::from_slice(&rec.payload).unwrap());
+                }
+            }
+        }
+    }
+    assert_eq!(
+        traces2.len(),
+        1,
+        "replay turn should emit only outer end: {traces2:?}"
+    );
+    assert_eq!(
+        traces2[0],
+        serde_json::json!({
+            "kind": "end",
+            "span_id": plan_id,
+            "parent_id": null,
+            "name": "plan",
+            "ts": 1_700_000_000_000u64,
+            "status": "ok",
+            "attrs": {"tokens": 42},
+        })
+    );
+}

@@ -32,17 +32,17 @@ pub use cairnflow_core as core;
 pub use cairnflow_wire as wire;
 
 pub use cairnflow_core::{
-    CairnRng, Failure, FailureKind, HandlerError, HandlerResult, InvocationInfo, PauseError,
-    QueueMark, RetryableError, ScheduleMark, SegmentedValueError, SignalId, StreamRecordIdent,
-    TerminalError, CANCELLED_CODE,
+    CairnRng, Failure, FailureKind, HandlerError, HandlerResult, InvocationInfo, LogLevel,
+    PauseError, QueueMark, RetryableError, ScheduleMark, SegmentedValueError, SignalId,
+    StreamRecordIdent, TerminalError, CANCELLED_CODE,
 };
 pub use codec::RawBytes;
 pub use context::{
     ArtifactRef, ArtifactsHandle, Awakeable, CallOptions, Context, ContextCalls, ContextInfo,
     ContextPromises, ContextReadState, ContextSideEffects, ContextSignals, ContextStreams,
     ContextTimers, ContextWriteState, DurablePromise, FromObjectContext, FromServiceContext,
-    ObjectContext, RunContext, ScopedContext, SharedObjectContext, SharedWorkflowContext,
-    StreamHandle, WorkflowContext,
+    LogHandle, ObjectContext, RunContext, ScopedContext, SharedObjectContext,
+    SharedWorkflowContext, SpanGuard, StreamHandle, TraceHandle, WorkflowContext,
 };
 pub use future::{
     all2, race2, race3, wait_all, wait_first, CairnFuture, DurableFuture, Either, Either3,
@@ -75,8 +75,9 @@ pub mod prelude {
     pub use crate::context::{
         ArtifactRef, Awakeable, CallOptions, Context, ContextCalls, ContextInfo, ContextPromises,
         ContextReadState, ContextSideEffects, ContextSignals, ContextStreams, ContextTimers,
-        ContextWriteState, DurablePromise, FromObjectContext, FromServiceContext, ObjectContext,
-        RunContext, ScopedContext, SharedObjectContext, SharedWorkflowContext, WorkflowContext,
+        ContextWriteState, DurablePromise, FromObjectContext, FromServiceContext, LogHandle,
+        ObjectContext, RunContext, ScopedContext, SharedObjectContext, SharedWorkflowContext,
+        SpanGuard, StreamHandle, TraceHandle, WorkflowContext,
     };
     #[cfg(feature = "server")]
     pub use crate::endpoint::{Endpoint, HttpServer};
@@ -93,6 +94,7 @@ pub mod prelude {
     #[cfg(feature = "macros")]
     pub use crate::{object, service, workflow};
     pub use crate::{
-        HandlerError, HandlerResult, PauseError, RetryableError, SegmentedValueError, TerminalError,
+        HandlerError, HandlerResult, LogLevel, PauseError, RetryableError, SegmentedValueError,
+        TerminalError,
     };
 }
