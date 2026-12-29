@@ -23,18 +23,37 @@
 
 use {
     crate::{
-        audit::ExtraAuditClass,
-        auth::{ClusterSecret, ExtraCaps, Need},
+        audit::{Class, ExtraAuditClass},
+        auth::{ClusterSecret, ExtraCaps, Identity, Need},
         ingress::QueueIngress,
         node::NodeConfig,
+        registry_sync::RegistrySync,
         tenants::TenantSettings,
+        tunnel::{PullWorkerSummary, TunnelPool},
     },
-    axum::{http::Method, Router},
-    cairn_store::{ObjectStores, Session, StoreTier},
+    axum::{
+        handler::Handler,
+        http::{Extensions, HeaderMap, Method, StatusCode},
+        routing::{delete, get, patch, post, put},
+        Router,
+    },
+    cairn_store::{ObjectStores, Session, StoreTier, TenantId},
     slatedb::object_store::ObjectStore,
     std::{future::Future, pin::Pin, sync::Arc, time::Duration},
     tokio::sync::watch,
 };
+
+/// Post-auth ingress guard hook evaluated after authentication, capability checks, and
+/// tenant-state checks. Returning `Err((status, msg))` rejects the request with a JSON
+/// error body before reaching any route handler.
+pub trait IngressGuard: Send + Sync {
+    fn check(
+        &self,
+        headers: &HeaderMap,
+        extensions: &Extensions,
+        identity: Option<&Identity>,
+    ) -> Result<(), (StatusCode, String)>;
+}
 
 /// Boxed `Send` future returned by async extension lifecycle hooks.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -131,8 +150,25 @@ pub struct ExtensionContext {
     pub queues: QueueIngress,
     /// Peer discovery and HMAC-signed node-to-node `/internal/*` client.
     pub cluster: ClusterPeers,
+    /// Cluster-level registry change notifier: extensions wrap bucket registry writes in
+    /// [`RegistrySync::write`] to bump/seal `control/registry-gen` and wake peers (< 500 ms).
+    pub registry_sync: RegistrySync,
     /// Shutdown signal: becomes `true` as soon as graceful shutdown begins.
     pub shutdown: watch::Receiver<bool>,
+    /// Local pull-mode worker tunnel pool (exposed read-only via [`Self::pull_workers`]).
+    pub(crate) tunnels: TunnelPool,
+}
+
+impl ExtensionContext {
+    /// Read-only snapshot of pull-mode workers currently connected to this node.
+    /// When `tenant` is `Some`, filters to workers belonging to that tenant.
+    pub fn pull_workers(&self, tenant: Option<&TenantId>) -> Vec<PullWorkerSummary> {
+        let all = self.tunnels.connected_deployments();
+        match tenant {
+            None => all,
+            Some(t) => all.into_iter().filter(|w| w.tenant == t.as_str()).collect(),
+        }
+    }
 }
 
 /// Declarative contract for one HTTP route added to the ingress port by a [`NodeExtension`].
@@ -172,6 +208,126 @@ pub struct ExtensionRoutes {
     /// Extra top-level path segments (beyond those automatically derived from
     /// [`Self::declared_routes`]) that `--ui-base-path` must not collide with.
     pub reserved_prefixes: Vec<&'static str>,
+}
+
+/// Type-safe builder for [`ExtensionRoutes`] that couples every mounted ingress route with
+/// its [`DeclaredRoute`] capability and [`Class`] audit classification so an extension
+/// cannot mount an undeclared or unaudited mutating route by accident.
+#[derive(Default)]
+pub struct ExtensionRouterBuilder {
+    ingress: Router,
+    has_ingress: bool,
+    internal: Option<Router>,
+    declared_routes: Vec<DeclaredRoute>,
+    reserved_prefixes: Vec<&'static str>,
+}
+
+impl ExtensionRouterBuilder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get<H, T>(mut self, path: &'static str, handler: H, need: Need) -> Self
+    where
+        H: Handler<T, ()>,
+        T: 'static,
+    {
+        self.ingress = self.ingress.route(path, get(handler));
+        self.has_ingress = true;
+        self.declared_routes.push(DeclaredRoute {
+            method: "GET",
+            path,
+            need,
+            audit: None,
+        });
+        self
+    }
+
+    pub fn post<H, T>(mut self, path: &'static str, handler: H, need: Need, audit: Class) -> Self
+    where
+        H: Handler<T, ()>,
+        T: 'static,
+    {
+        self.ingress = self.ingress.route(path, post(handler));
+        self.has_ingress = true;
+        self.declared_routes.push(DeclaredRoute {
+            method: "POST",
+            path,
+            need,
+            audit: Some(audit),
+        });
+        self
+    }
+
+    pub fn put<H, T>(mut self, path: &'static str, handler: H, need: Need, audit: Class) -> Self
+    where
+        H: Handler<T, ()>,
+        T: 'static,
+    {
+        self.ingress = self.ingress.route(path, put(handler));
+        self.has_ingress = true;
+        self.declared_routes.push(DeclaredRoute {
+            method: "PUT",
+            path,
+            need,
+            audit: Some(audit),
+        });
+        self
+    }
+
+    pub fn delete<H, T>(mut self, path: &'static str, handler: H, need: Need, audit: Class) -> Self
+    where
+        H: Handler<T, ()>,
+        T: 'static,
+    {
+        self.ingress = self.ingress.route(path, delete(handler));
+        self.has_ingress = true;
+        self.declared_routes.push(DeclaredRoute {
+            method: "DELETE",
+            path,
+            need,
+            audit: Some(audit),
+        });
+        self
+    }
+
+    pub fn patch<H, T>(mut self, path: &'static str, handler: H, need: Need, audit: Class) -> Self
+    where
+        H: Handler<T, ()>,
+        T: 'static,
+    {
+        self.ingress = self.ingress.route(path, patch(handler));
+        self.has_ingress = true;
+        self.declared_routes.push(DeclaredRoute {
+            method: "PATCH",
+            path,
+            need,
+            audit: Some(audit),
+        });
+        self
+    }
+
+    pub fn internal(mut self, router: Router) -> Self {
+        self.internal = Some(match self.internal {
+            Some(prev) => prev.merge(router),
+            None => router,
+        });
+        self
+    }
+
+    pub fn reserve_prefix(mut self, prefix: &'static str) -> Self {
+        self.reserved_prefixes.push(prefix);
+        self
+    }
+
+    pub fn build(self) -> ExtensionRoutes {
+        ExtensionRoutes {
+            ingress: self.has_ingress.then_some(self.ingress),
+            internal: self.internal,
+            declared_routes: self.declared_routes,
+            reserved_prefixes: self.reserved_prefixes,
+        }
+    }
 }
 
 /// Pluggable extension attached to a `cairnflow` node.
@@ -319,24 +475,23 @@ pub(crate) fn compile_caps(routes: Vec<DeclaredRoute>) -> Option<ExtraCaps> {
 }
 
 /// Builds a combined [`ExtraAuditClass`] resolver from validated [`DeclaredRoute`] entries
-/// for routes classified as [`crate::audit::Class::Object`].
+/// covering every route with an explicit [`Class`] (including [`Class::Exempt`], so
+/// fail-closed `audit::object_layer` distinguishes declared exemptions from undeclared
+/// mutations).
 pub(crate) fn compile_audit(routes: Vec<DeclaredRoute>) -> Option<ExtraAuditClass> {
-    let object_routes: Vec<(&'static str, &'static str, &'static str)> = routes
+    let audited: Vec<(&'static str, &'static str, Class)> = routes
         .into_iter()
-        .filter_map(|r| match r.audit {
-            Some(crate::audit::Class::Object(action)) => Some((r.method, r.path, action)),
-            _ => None,
-        })
+        .filter_map(|r| r.audit.map(|class| (r.method, r.path, class)))
         .collect();
-    if object_routes.is_empty() {
+    if audited.is_empty() {
         return None;
     }
-    let object_routes = Arc::new(object_routes);
+    let audited = Arc::new(audited);
     Some(Arc::new(move |method: &str, path: &str| {
-        object_routes
+        audited
             .iter()
             .find(|(m, pat, _)| *m == method && match_route_pattern(pat, path))
-            .map(|(_, pat, action)| (*pat, *action))
+            .map(|(_, pat, class)| (*pat, *class))
     }))
 }
 

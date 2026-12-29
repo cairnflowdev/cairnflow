@@ -714,7 +714,9 @@ async fn egress_hook_custom_client_still_enforces_ip_and_redirect_policy() -> Re
         b.redirect(reqwest::redirect::Policy::limited(5))
     })?;
     let mut with_hook = deny_private();
-    with_hook.hook = Some(Arc::new(FixedClientHook(custom_client)));
+    with_hook
+        .hooks
+        .push(Arc::new(FixedClientHook(custom_client)));
     let http = TenantHttp::h1(Arc::new(with_hook));
     let err = http
         .send_for(None, http.client().get("http://127.0.0.1:9/discover"))
@@ -749,7 +751,9 @@ async fn egress_hook_custom_client_still_enforces_ip_and_redirect_policy() -> Re
     let custom_allow =
         allow_policy.build_client(false, |b| b.redirect(reqwest::redirect::Policy::limited(5)))?;
     let mut with_allow_hook = allow_loopback();
-    with_allow_hook.hook = Some(Arc::new(FixedClientHook(custom_allow)));
+    with_allow_hook
+        .hooks
+        .push(Arc::new(FixedClientHook(custom_allow)));
     let http = TenantHttp::h1(Arc::new(with_allow_hook));
     let resp = http
         .send_for(None, http.client().get(format!("{url}/redir")))
@@ -790,7 +794,7 @@ async fn egress_hook_tunnel_client_enforces_scheme() -> Result<()> {
     let tc = policy.build_tunnel_client(false, proxy, |b| {
         b.redirect(reqwest::redirect::Policy::limited(5))
     })?;
-    policy.hook = Some(Arc::new(TunnelHook(tc)));
+    policy.hooks.push(Arc::new(TunnelHook(tc)));
     let http = TenantHttp::h1(Arc::new(policy));
     let err = http
         .send_for(None, http.client().get("http://10.0.0.5:8080/discover"))
@@ -832,7 +836,7 @@ async fn egress_hook_receives_real_tenant_on_discovery_and_invocation() -> Resul
         seen: Mutex::new(Vec::new()),
     });
     let mut policy = allow_loopback();
-    policy.hook = Some(hook.clone());
+    policy.hooks.push(hook.clone());
     let bucket = common::bucket();
     let node = node_with(&bucket, policy).await?;
     let sdk = FakeSdk::builder()

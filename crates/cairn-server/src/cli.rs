@@ -2682,7 +2682,9 @@ async fn run(
         deploy_no_rr_compression: args.deploy_no_rr_compression,
         deploy_require_compression: args.deploy_require_compression,
         values: args.values.clone(),
-        store_decorator: None,
+        saas_profile: args.profile == Some(Profile::Saas),
+        store_decorators: Vec::new(),
+        ingress_guards: Vec::new(),
         telemetry_sink: None,
         extensions: Vec::new(),
     };

@@ -1001,14 +1001,15 @@ const MAX_PEEK_BODY: usize = 64 * 1024;
 /// attempt must land in its own audit, not in acme's.
 /// Optional audit classifier for mutation routes added by node extensions.
 ///
-/// Returns `(route_pattern, action_name)` for object-level audit logging when a request
-/// does not match any core route in [`CLASSES`].
-pub type ExtraAuditClass =
-    Arc<dyn Fn(&str, &str) -> Option<(&'static str, &'static str)> + Send + Sync>;
+/// Returns `(route_pattern, Class)` when a request matches an extension route declared
+/// outside core [`CLASSES`] — returning `Class::Exempt` preserves explicit exemptions
+/// (such as webhook receivers) while undeclared mutation routes fail closed.
+pub type ExtraAuditClass = Arc<dyn Fn(&str, &str) -> Option<(&'static str, Class)> + Send + Sync>;
 
-/// The ingress layer for actions on bucket objects: checks [`CLASSES`] (then any
-/// [`ExtraAuditClass`] registered by extensions), records the intent before the handler
-/// runs and the outcome afterwards.
+/// The ingress route layer for actions on bucket objects: checks [`CLASSES`] (then any
+/// [`ExtraAuditClass`] registered by extensions), fails closed on any matched mutating
+/// route that lacks an audit classification, and records intent + outcome for
+/// [`Class::Object`] routes.
 pub async fn object_layer(
     axum::extract::State((sink, keys, extra)): axum::extract::State<(
         Option<Sink>,
@@ -1019,17 +1020,29 @@ pub async fn object_layer(
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    let Some(sink) = sink else {
-        return next.run(req).await;
-    };
     let method = req.method().as_str().to_string();
     let path = req.uri().path().to_string();
-    let matched = match match_route(&method, &path) {
-        Some((route, Class::Object(action))) => Some((route, action)),
-        Some(_) => None,
-        None => extra.as_ref().and_then(|f| f(&method, &path)),
+    let class =
+        match_route(&method, &path).or_else(|| extra.as_ref().and_then(|f| f(&method, &path)));
+    let is_read = matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS");
+    if !is_read && class.is_none() {
+        tracing::error!(
+            method = %method,
+            path = %path,
+            "undeclared mutating route blocked by fail-closed audit policy"
+        );
+        return (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({
+                "error": "undeclared mutating route blocked by audit policy",
+            })),
+        )
+            .into_response();
+    }
+    let Some((route, Class::Object(action))) = class else {
+        return next.run(req).await;
     };
-    let Some((route, action)) = matched else {
+    let Some(sink) = sink else {
         return next.run(req).await;
     };
     let Some(who) = req.extensions().get::<Identity>().cloned() else {

@@ -317,9 +317,15 @@ pub struct NodeConfig {
     /// The read path of segmented values for SDK v6 (`--value-*`). The default
     /// `auto` with no flags ⇒ `inline`.
     pub values: crate::value_urls::ValueConfig,
-    /// Optional decorator wrapping each tier's [`slatedb::object_store::ObjectStore`]
-    /// after [`ObjectStores::exclusive_local`] and before [`ObjectStores::with_disk_cache`].
-    pub store_decorator: Option<Arc<dyn crate::ext::StoreDecorator>>,
+    /// Whether the binary booted with `--profile saas` (`CAIRNFLOW_PROFILE=saas`).
+    /// Neutral flag allowing embedding binaries to enforce SaaS-only invariants.
+    pub saas_profile: bool,
+    /// Composable decorators wrapping each tier's [`slatedb::object_store::ObjectStore`]
+    /// in order after [`ObjectStores::exclusive_local`] and before
+    /// [`ObjectStores::with_disk_cache`].
+    pub store_decorators: Vec<Arc<dyn crate::ext::StoreDecorator>>,
+    /// Post-auth ingress guards evaluated after authentication and tenant-state checks.
+    pub ingress_guards: Vec<Arc<dyn crate::ext::IngressGuard>>,
     /// Optional per-node user telemetry sink receiving `$trace` and `$log` with
     /// `Option<&TenantId>`.
     pub telemetry_sink: Option<Arc<dyn crate::otel::TelemetrySink>>,
@@ -407,7 +413,9 @@ impl NodeConfig {
             deploy_no_rr_compression: false,
             deploy_require_compression: false,
             values: Default::default(),
-            store_decorator: None,
+            saas_profile: false,
+            store_decorators: Vec::new(),
+            ingress_guards: Vec::new(),
             telemetry_sink: None,
             extensions: Vec::new(),
         }

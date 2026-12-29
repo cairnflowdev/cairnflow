@@ -1199,10 +1199,11 @@ pub fn router(state: AppState) -> HttpRouter {
             sync,
             crate::registry_sync::on_change,
         ))
-        // Audit of actions on objects: **inside** the key layer (needs an identity),
-        // **outside** the registry change layer (the ACK's `202 pending` goes into the
-        // outcome).
-        .layer(axum::middleware::from_fn_with_state(
+        // Audit of actions on objects: **route_layer** so unmatched 404 paths bypass it
+        // while every mounted mutating route (core or extension) is fail-closed checked
+        // against `CLASSES` + `ExtraAuditClass`. Runs **inside** auth and **outside**
+        // `registry_sync::on_change`.
+        .route_layer(axum::middleware::from_fn_with_state(
             audit_sink,
             crate::audit::object_layer,
         ))
