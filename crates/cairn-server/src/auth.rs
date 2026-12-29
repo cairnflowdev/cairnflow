@@ -814,6 +814,18 @@ impl Auth {
         self.stale(who) || (cookie && self.keys.oidc().sessions_stale())
     }
 
+    /// The request's trusted-proxy forwarded headers (`--trust-proxy` or
+    /// [`RelayedForwarded`] from an internal forward/view call).
+    pub fn forwarded_in(
+        &self,
+        headers: &HeaderMap,
+        ext: &axum::http::Extensions,
+    ) -> Option<Forwarded> {
+        self.sessions
+            .as_ref()
+            .and_then(|s| s.trusted().forwarded_in(headers, ext))
+    }
+
     /// The request's hostname (lower case, no port): a trusted proxy's
     /// `X-Forwarded-Host`, otherwise `Host`.
     pub fn request_host(
@@ -821,10 +833,7 @@ impl Auth {
         headers: &HeaderMap,
         ext: &axum::http::Extensions,
     ) -> Option<String> {
-        let fwd = self
-            .sessions
-            .as_ref()
-            .and_then(|s| s.trusted().forwarded_in(headers, ext));
+        let fwd = self.forwarded_in(headers, ext);
         request_host(headers, fwd.as_ref())
             .as_deref()
             .and_then(oidc::normalize_host)

@@ -363,8 +363,24 @@ fn harden() {
             exit_now(EXIT_PROTOCOL);
         }
         let _ = std::fs::write("/proc/self/oom_score_adj", "1000");
+        // Install the deny-all Landlock filesystem ruleset before building the
+        // Tokio runtime so every thread created afterwards inherits it.
+        if linux::install_landlock().is_err() {
+            exit_now(EXIT_PROTOCOL);
+        }
     }
 }
+
+/// Hard kernel CPU-time cap for one query worker process (seconds).
+/// Queries cap wall-clock deadlines at 30 s and the parent kills the process
+/// group after deadline + grace; `RLIMIT_CPU` is an independent kernel backstop.
+const WORKER_CPU_LIMIT_SECS: u64 = 60;
+
+/// Best-effort ceiling on `RLIMIT_NPROC` (Linux, per-UID process/thread cap) so
+/// a compromised worker cannot exhaust host PIDs while still leaving headroom
+/// for the parent node's threads under the same UID.
+#[cfg(target_os = "linux")]
+const WORKER_NPROC_CEILING: u64 = 1024;
 
 /// Address-space cap of the child (`RLIMIT_AS`) added on top of the memory cap:
 /// the binary's code, the runtime's 2 × 64 MiB stacks, malloc's reserved areas
@@ -413,13 +429,16 @@ pub unsafe fn before_exec(parent: libc::pid_t, memory_bytes: u64) -> std::io::Re
             };
             libc::setrlimit(which, &r)
         };
-        // No core, no file writes (pipes do not count), few fds.
+        // No core, no file writes (pipes do not count), few fds, bounded CPU time.
         if set(libc::RLIMIT_CORE, 0) != 0
             || set(libc::RLIMIT_FSIZE, 0) != 0
             || set(libc::RLIMIT_NOFILE, 64) != 0
+            || set(libc::RLIMIT_CPU, WORKER_CPU_LIMIT_SECS) != 0
         {
             return fail();
         }
+        // Lower scheduling priority relative to the parent node's hot path (best-effort).
+        let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 10);
         #[cfg(target_os = "linux")]
         {
             if set(
@@ -428,6 +447,22 @@ pub unsafe fn before_exec(parent: libc::pid_t, memory_bytes: u64) -> std::io::Re
             ) != 0
             {
                 return fail();
+            }
+            // Clamp `RLIMIT_NPROC` downward only when the inherited limit is higher
+            // (best-effort: per-UID on Linux, so never raise and tolerate EPERM).
+            let mut nproc = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            if libc::getrlimit(libc::RLIMIT_NPROC, &mut nproc) == 0 {
+                let cap = WORKER_NPROC_CEILING as libc::rlim_t;
+                if nproc.rlim_cur > cap {
+                    let lim = libc::rlimit {
+                        rlim_cur: cap,
+                        rlim_max: nproc.rlim_max.min(cap),
+                    };
+                    let _ = libc::setrlimit(libc::RLIMIT_NPROC, &lim);
+                }
             }
             // Stray fds from the C library or a launcher missing `CLOEXEC`.
             // Kernels < 5.9 have no `close_range`: ignore it (Rust's fds have
@@ -479,7 +514,67 @@ pub fn sandbox() -> std::io::Result<()> {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use libc::{c_long, sock_filter};
+    use {
+        libc::{c_long, sock_filter},
+        std::sync::atomic::{AtomicBool, Ordering},
+    };
+
+    // Universal Linux Landlock syscall numbers (x86_64 and aarch64 since 5.13).
+    const SYS_LANDLOCK_CREATE_RULESET: c_long = 444;
+    const SYS_LANDLOCK_RESTRICT_SELF: c_long = 446;
+    // Landlock ABI v1 filesystem access bitmask (all 13 access bits).
+    const LANDLOCK_ACCESS_FS_V1_ALL: u64 = (1u64 << 13) - 1;
+
+    static LANDLOCK_INSTALLED: AtomicBool = AtomicBool::new(false);
+
+    #[repr(C)]
+    struct LandlockRulesetAttr {
+        handled_access_fs: u64,
+    }
+
+    /// Best-effort Landlock ABI v1+ deny-all filesystem ruleset (Linux ≥ 5.13).
+    /// Kernels without Landlock (`ENOSYS`/`EOPNOTSUPP`) fall back cleanly to the
+    /// seccomp filter.
+    pub(super) fn install_landlock() -> std::io::Result<()> {
+        if LANDLOCK_INSTALLED.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let attr = LandlockRulesetAttr {
+            handled_access_fs: LANDLOCK_ACCESS_FS_V1_ALL,
+        };
+        // SAFETY: `prctl` and Landlock syscalls with valid stack structs.
+        unsafe {
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let fd = libc::syscall(
+                SYS_LANDLOCK_CREATE_RULESET,
+                &attr as *const LandlockRulesetAttr,
+                std::mem::size_of::<LandlockRulesetAttr>(),
+                0u32,
+            );
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                if matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EOPNOTSUPP)) {
+                    LANDLOCK_INSTALLED.store(true, Ordering::Relaxed);
+                    return Ok(());
+                }
+                return Err(err);
+            }
+            let rc = libc::syscall(SYS_LANDLOCK_RESTRICT_SELF, fd, 0u32);
+            let err = if rc != 0 {
+                Some(std::io::Error::last_os_error())
+            } else {
+                None
+            };
+            libc::close(fd as libc::c_int);
+            if let Some(e) = err {
+                return Err(e);
+            }
+        }
+        LANDLOCK_INSTALLED.store(true, Ordering::Relaxed);
+        Ok(())
+    }
 
     const LD_W_ABS: u16 = 0x20; // BPF_LD | BPF_W | BPF_ABS
     const JEQ_K: u16 = 0x15; // BPF_JMP | BPF_JEQ | BPF_K
@@ -554,7 +649,12 @@ mod linux {
             libc::SYS_fchownat,
             libc::SYS_utimensat,
             libc::SYS_name_to_handle_at,
-            // Other processes' memory, the machine.
+            // Other processes' memory, IPC, personality, seccomp re-filtering, the machine.
+            libc::SYS_shmget,
+            libc::SYS_shmat,
+            libc::SYS_mq_open,
+            libc::SYS_seccomp,
+            libc::SYS_personality,
             libc::SYS_process_madvise,
             libc::SYS_fanotify_init,
             libc::SYS_quotactl,
@@ -586,6 +686,7 @@ mod linux {
                 libc::SYS_utime,
                 libc::SYS_utimes,
                 libc::SYS_futimesat,
+                libc::SYS_setrlimit,
                 libc::SYS_kexec_file_load,
             ]);
             v
@@ -650,6 +751,7 @@ mod linux {
     }
 
     pub(super) fn install() -> std::io::Result<()> {
+        install_landlock()?;
         // SAFETY: `getpid` has no precondition.
         let pid = unsafe { libc::getpid() } as u32;
         let mut prog = program(pid);
@@ -855,6 +957,7 @@ pub fn child_main() -> i32 {
     // waiting, not on the query's path.
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
+        .max_blocking_threads(2)
         .thread_stack_size(64 << 20)
         .thread_name("cairn-query-worker")
         .enable_all()
@@ -982,6 +1085,14 @@ mod tests {
             say("ptrace", r, errno());
             let r = libc::open(c"/etc/hostname".as_ptr(), libc::O_RDONLY);
             say("open", r.into(), errno());
+            let r = libc::syscall(libc::SYS_shmget, 0x1234, 4096, 0);
+            say("shmget", r, errno());
+            let r = libc::syscall(libc::SYS_mq_open, c"/cairn_test".as_ptr(), 0);
+            say("mq_open", r, errno());
+            let r = libc::syscall(libc::SYS_personality, 0xffffffffu64);
+            say("personality", r, errno());
+            let r = libc::syscall(libc::SYS_seccomp, 0, 0, 0);
+            say("seccomp", r, errno());
         }
         // SAFETY: syscalls on paths and limits; the child tries and prints, relying on no result.
         unsafe {
@@ -1085,6 +1196,10 @@ mod tests {
             "execve",
             "ptrace",
             "open",
+            "shmget",
+            "mq_open",
+            "personality",
+            "seccomp",
             "unlinkat",
             "renameat2",
             "truncate",

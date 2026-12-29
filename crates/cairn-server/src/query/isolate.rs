@@ -329,8 +329,14 @@ enum Pending {
     Scan {
         node: String,
         ranges: Vec<u32>,
-        /// Read budget reserved for this scan.
+        /// Read budget reserved for this scan (`0` for `Serve::Local`).
         grant: u64,
+        /// `true` when [`cairn_query::remote::serve_shared`] already charged
+        /// `spent` live during execution (`Serve::Local`).
+        charged_live: bool,
+        /// Set when a `Serve::Far` scan ran with a sliced budget (`grant < total_unspent`)
+        /// so a `QueryError::Budget` can be retried once with the full recovered budget.
+        retry: Option<(usize, Scan)>,
         r: Result<ScanResponse, QueryError>,
     },
     View(Result<serde_json::Value, QueryError>),
@@ -352,10 +358,18 @@ fn settle(
         WireError::Budget(format!("the query read more than {budget} units"))
     };
     match done {
-        Pending::Scan { r: Ok(resp), .. } => {
-            let now = spent
-                .fetch_add(resp.read, Ordering::Relaxed)
-                .saturating_add(resp.read);
+        Pending::Scan {
+            charged_live,
+            r: Ok(resp),
+            ..
+        } => {
+            let now = if charged_live {
+                spent.load(Ordering::Relaxed)
+            } else {
+                spent
+                    .fetch_add(resp.read, Ordering::Relaxed)
+                    .saturating_add(resp.read)
+            };
             for w in &resp.warnings {
                 warn.warn(w.range, w.reason.clone());
             }
@@ -482,7 +496,7 @@ fn check_scan(scan: &Scan) -> Result<(), &'static str> {
 
 /// Runs `job` in a child of `pool`. Every exit path kills the child.
 pub(crate) async fn relay(pool: &Arc<Pool>, job: Relay) -> Outcome {
-    let spent = AtomicU64::new(0);
+    let spent = Arc::new(AtomicU64::new(0));
     let warn = QueryCtx::new(job.tenant.clone(), Vec::new());
     let result = drive(pool, &job, &spent, &warn).await;
     pool.refill();
@@ -496,7 +510,7 @@ pub(crate) async fn relay(pool: &Arc<Pool>, job: Relay) -> Outcome {
 async fn drive(
     pool: &Arc<Pool>,
     job: &Relay,
-    spent: &AtomicU64,
+    spent: &Arc<AtomicU64>,
     warn: &QueryCtx,
 ) -> Result<Answered, QueryError> {
     let mut child = pool
@@ -566,7 +580,7 @@ async fn converse(
     mut stdin: impl tokio::io::AsyncWrite + Unpin + Send + 'static,
     mut stdout: impl tokio::io::AsyncRead + Unpin + Send + 'static,
     job: &Relay,
-    spent: &AtomicU64,
+    spent: &Arc<AtomicU64>,
     warn: &QueryCtx,
 ) -> Result<Answered, Ended> {
     let tenant = match &job.tenant {
@@ -626,27 +640,92 @@ async fn converse(
     let budget = job.limits.read_budget;
     let mut over_budget = false;
     let mut asked = 0usize;
-    // Read budget reserved for scans in flight; a scan without a reservation
-    // waits in the queue (in arrival order) until a finished one returns its
-    // remainder.
+    let far_target_count = job
+        .targets
+        .iter()
+        .filter(|(_, s)| matches!(s, Serve::Far(_)))
+        .count()
+        .max(1);
+    // Read budget reserved for `Serve::Far` scans in flight (`Serve::Local`
+    // scans share `spent` live via `serve_shared` and do not need reservations).
     let mut reserved = 0u64;
+    let mut inflight_far = 0usize;
     let mut deferred: std::collections::VecDeque<(u64, usize, Scan)> =
+        std::collections::VecDeque::new();
+    // Sliced `Serve::Far` scans that hit `Budget` under a partial slice are
+    // retried once exclusively with the full recovered `budget - spent` once
+    // other in-flight far scans finish returning their unused reservations.
+    let mut retry_far: std::collections::VecDeque<(u64, usize, Scan)> =
         std::collections::VecDeque::new();
     // Scan-answer bytes sent to the child: cap on the rows the node holds for the statement.
     let mut relayed = 0usize;
     type Fut<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = (u64, Pending)> + Send + 'a>>;
     let mut inflight: FuturesUnordered<Fut<'_>> = FuturesUnordered::new();
-    // Grant reservations to waiting scans: each one gets **all** of the budget
-    // nobody holds yet (the meaning of the statement's read cap does not
-    // change); when nothing is left but scans are still in flight, wait for
-    // them to return their remainder; when nothing is left at all ⇒ a budget
-    // error for the child.
+    // Pump waiting `Serve::Far` scans in parallel up to `MAX_IN_FLIGHT` while
+    // keeping `sum(in-flight grants) + spent <= budget`:
+    // - If any sliced scan needs an exclusive retry (`retry_far`), wait for
+    //   `inflight_far == 0` so all unused reservations are returned, then run
+    //   one retry with the full remaining `budget - spent` (no false 422 on
+    //   skewed partitions).
+    // - Otherwise divide the unreserved budget across the parallel far slots so
+    //   remote targets overlap instead of serializing behind one full-budget grant.
     macro_rules! pump {
         () => {
-            while let Some(&(id, _, _)) = deferred.front() {
-                let left = budget
-                    .saturating_sub(spent.load(Ordering::Relaxed))
-                    .saturating_sub(reserved);
+            while !retry_far.is_empty() && inflight.len() < MAX_IN_FLIGHT {
+                if inflight_far > 0 {
+                    break;
+                }
+                let Some((id, target, scan)) = retry_far.pop_front() else {
+                    break;
+                };
+                let left = budget.saturating_sub(spent.load(Ordering::Relaxed));
+                if left == 0 || over_budget {
+                    over_budget = true;
+                    send(&ToWorker::Scan {
+                        id,
+                        reply: Err(WireError::Budget(format!(
+                            "the query read more than {budget} units"
+                        ))),
+                    });
+                    continue;
+                }
+                let Some((t, Serve::Far(remote))) = job.targets.get(target) else {
+                    continue;
+                };
+                reserved = reserved.saturating_add(left);
+                inflight_far += 1;
+                let req = ScanRequest {
+                    v: WIRE_VERSION,
+                    tenant: tenant.clone(),
+                    ranges: t.ranges.clone(),
+                    read_budget: left,
+                    scan,
+                };
+                let (node, ranges) = (t.node.clone(), t.ranges.clone());
+                inflight.push(Box::pin(async move {
+                    let r = remote.scan(req).await;
+                    (
+                        id,
+                        Pending::Scan {
+                            node,
+                            ranges,
+                            grant: left,
+                            charged_live: false,
+                            retry: None,
+                            r,
+                        },
+                    )
+                }));
+                // Only one exclusive retry runs at a time so it holds the full
+                // remaining budget without slicing again.
+                break;
+            }
+            while retry_far.is_empty() && inflight.len() < MAX_IN_FLIGHT {
+                let Some(&(id, _, _)) = deferred.front() else {
+                    break;
+                };
+                let total_unspent = budget.saturating_sub(spent.load(Ordering::Relaxed));
+                let left = total_unspent.saturating_sub(reserved);
                 if left == 0 && !over_budget && reserved > 0 {
                     break;
                 }
@@ -663,30 +742,44 @@ async fn converse(
                     });
                     continue;
                 }
-                let Some((t, serve)) = job.targets.get(target) else {
+                let Some((t, Serve::Far(remote))) = job.targets.get(target) else {
                     continue;
                 };
-                reserved += left;
+                let pending_far = 1 + deferred.len();
+                let max_far = far_target_count.min(MAX_IN_FLIGHT);
+                let slots = max_far
+                    .saturating_sub(inflight_far)
+                    .max(pending_far)
+                    .min(MAX_IN_FLIGHT.saturating_sub(inflight.len()).max(1))
+                    .max(1);
+                let grant = (left / slots as u64).max(1).min(left);
+                let sliced = grant < total_unspent;
+                let retry = if sliced {
+                    Some((target, scan.clone()))
+                } else {
+                    None
+                };
+                reserved = reserved.saturating_add(grant);
+                inflight_far += 1;
                 // The parent rebuilds the request: tenant, ranges, budget are the parent's.
                 let req = ScanRequest {
                     v: WIRE_VERSION,
                     tenant: tenant.clone(),
                     ranges: t.ranges.clone(),
-                    read_budget: left,
+                    read_budget: grant,
                     scan,
                 };
                 let (node, ranges) = (t.node.clone(), t.ranges.clone());
                 inflight.push(Box::pin(async move {
-                    let r = match serve {
-                        Serve::Local(h) => cairn_query::remote::serve(h.clone(), req).await,
-                        Serve::Far(r) => r.scan(req).await,
-                    };
+                    let r = remote.scan(req).await;
                     (
                         id,
                         Pending::Scan {
                             node,
                             ranges,
-                            grant: left,
+                            grant,
+                            charged_live: false,
+                            retry,
                             r,
                         },
                     )
@@ -703,8 +796,41 @@ async fn converse(
                 ))));
             }
             Some((id, done)) = inflight.next(), if !inflight.is_empty() => {
-                if let Pending::Scan { grant, .. } = &done {
+                if let Pending::Scan { grant, charged_live: false, .. } = &done {
                     reserved = reserved.saturating_sub(*grant);
+                    inflight_far = inflight_far.saturating_sub(1);
+                }
+                if let Pending::Scan {
+                    r: Err(QueryError::Budget(_)),
+                    retry: Some((target, scan)),
+                    ..
+                } = done
+                {
+                    if !over_budget && spent.load(Ordering::Relaxed) < budget {
+                        retry_far.push_back((id, target, scan));
+                        pump!();
+                        continue;
+                    }
+                    let done = Pending::Scan {
+                        node: String::new(),
+                        ranges: Vec::new(),
+                        grant: 0,
+                        charged_live: false,
+                        retry: None,
+                        r: Err(QueryError::Budget(format!(
+                            "the query read more than {budget} units"
+                        ))),
+                    };
+                    relayed = relayed.saturating_add(send(&settle(
+                        id,
+                        done,
+                        spent,
+                        budget,
+                        &mut over_budget,
+                        warn,
+                    )));
+                    pump!();
+                    continue;
                 }
                 relayed = relayed.saturating_add(send(&settle(id, done, spent, budget, &mut over_budget, warn)));
                 if relayed > MAX_RELAYED_BYTES {
@@ -715,7 +841,7 @@ async fn converse(
                 }
                 pump!();
             }
-            frame = in_rx.recv(), if inflight.len() + deferred.len() < MAX_IN_FLIGHT => {
+            frame = in_rx.recv(), if inflight.len() + deferred.len() + retry_far.len() < MAX_IN_FLIGHT => {
                 let msg = match frame.flatten() {
                     None => break Err(Ended::Closed),
                     Some(Err(why)) => break Err(Ended::Failed(violation(why))),
@@ -739,14 +865,59 @@ async fn converse(
                         if asked > MAX_REQUESTS {
                             break Err(Ended::Failed(violation("too many requests")));
                         }
-                        if job.targets.get(target as usize).is_none() {
+                        let Some((t, serve)) = job.targets.get(target as usize) else {
                             break Err(Ended::Failed(violation("unknown target")));
-                        }
+                        };
                         if let Err(why) = check_scan(&req.scan) {
                             break Err(Ended::Failed(violation(why)));
                         }
-                        deferred.push_back((id, target as usize, req.scan));
-                        pump!();
+                        match serve {
+                            Serve::Local(handles) => {
+                                if over_budget || spent.load(Ordering::Relaxed) >= budget {
+                                    over_budget = true;
+                                    send(&ToWorker::Scan {
+                                        id,
+                                        reply: Err(WireError::Budget(format!(
+                                            "the query read more than {budget} units"
+                                        ))),
+                                    });
+                                } else {
+                                    let req = ScanRequest {
+                                        v: WIRE_VERSION,
+                                        tenant: tenant.clone(),
+                                        ranges: t.ranges.clone(),
+                                        read_budget: budget,
+                                        scan: req.scan,
+                                    };
+                                    let (node, ranges) = (t.node.clone(), t.ranges.clone());
+                                    let shared = Arc::clone(spent);
+                                    inflight.push(Box::pin(async move {
+                                        let r = cairn_query::remote::serve_shared(
+                                            handles.clone(),
+                                            req,
+                                            shared,
+                                            budget,
+                                        )
+                                        .await;
+                                        (
+                                            id,
+                                            Pending::Scan {
+                                                node,
+                                                ranges,
+                                                grant: 0,
+                                                charged_live: true,
+                                                retry: None,
+                                                r,
+                                            },
+                                        )
+                                    }));
+                                }
+                            }
+                            Serve::Far(_) => {
+                                deferred.push_back((id, target as usize, req.scan));
+                                pump!();
+                            }
+                        }
                     }
                     Msg::Req(FromWorker::View { id, path }) => {
                         asked += 1;
@@ -938,7 +1109,7 @@ mod tests {
         let j = job(remote.clone(), views.clone(), Duration::from_secs(5));
         let (stdin, stdout, evil) = pipes();
         let child = tokio::spawn(play(evil));
-        let spent = AtomicU64::new(0);
+        let spent = Arc::new(AtomicU64::new(0));
         let warn = QueryCtx::new(j.tenant.clone(), Vec::new());
         let r = converse(stdin, stdout, &j, &spent, &warn).await;
         child.abort();
@@ -1247,7 +1418,7 @@ mod tests {
             }
             c.send(&done()).await;
         });
-        let spent = AtomicU64::new(0);
+        let spent = Arc::new(AtomicU64::new(0));
         let warn = QueryCtx::new(j.tenant.clone(), Vec::new());
         let _ = converse(stdin, stdout, &j, &spent, &warn).await;
         child.abort();
@@ -1320,7 +1491,7 @@ mod tests {
             stdin,
             stdout,
             &j,
-            &AtomicU64::new(0),
+            &Arc::new(AtomicU64::new(0)),
             &QueryCtx::new(j.tenant.clone(), Vec::new()),
         )
         .await;
@@ -1333,7 +1504,6 @@ mod tests {
     /// answering — proves `pump!` genuinely executes `Serve::Far` scans in parallel
     /// (sequential execution deadlocks / times out).
     #[tokio::test]
-    #[ignore = "red until M3a.3"]
     async fn parallel_far_scans_truly_overlap_barrier() {
         struct BarrierRemote {
             name: String,
@@ -1413,7 +1583,7 @@ mod tests {
             }
             c.send(&done()).await;
         });
-        let spent = AtomicU64::new(0);
+        let spent = Arc::new(AtomicU64::new(0));
         let warn = QueryCtx::new(j.tenant.clone(), Vec::new());
         let res = converse(stdin, stdout, &j, &spent, &warn).await;
         child.await.unwrap();
@@ -1429,7 +1599,6 @@ mod tests {
     /// is hot and needs 60 units (> 100/8 = 12), while ranges 1..7 use 0 units. Must NOT
     /// return a false 422 `query_budget` error.
     #[tokio::test]
-    #[ignore = "red until M3a.3"]
     async fn skewed_eight_ranges_hot_target_does_not_false_422() {
         struct SkewedRemote {
             name: String,
@@ -1509,7 +1678,7 @@ mod tests {
             }
             c.send(&done()).await;
         });
-        let spent = AtomicU64::new(0);
+        let spent = Arc::new(AtomicU64::new(0));
         let warn = QueryCtx::new(j.tenant.clone(), Vec::new());
         let res = converse(stdin, stdout, &j, &spent, &warn).await;
         child.await.unwrap();

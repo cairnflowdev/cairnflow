@@ -45,6 +45,7 @@ pub struct Credentials {
     authorization: Option<axum::http::HeaderValue>,
     cookie: Vec<axum::http::HeaderValue>,
     host: Option<axum::http::HeaderValue>,
+    forwarded: Option<crate::auth::Forwarded>,
 }
 
 impl Credentials {
@@ -57,17 +58,22 @@ impl Credentials {
                 .cloned()
                 .collect(),
             host: h.get(axum::http::header::HOST).cloned(),
+            forwarded: None,
         }
     }
 
     /// Like [`Self::from_headers`], with `Host` set to the effective hostname
-    /// `host` (already through `--trust-proxy`) when known.
+    /// `host` (already through `--trust-proxy`) when known and the trusted
+    /// proxy's [`crate::auth::Forwarded`] preserved as
+    /// [`crate::auth::RelayedForwarded`] so `__Host-` session cookies validate
+    /// on in-process view-table `GET`s behind TLS proxies.
     pub fn of_request(
         h: &axum::http::HeaderMap,
         auth: &crate::auth::Auth,
         ext: &axum::http::Extensions,
     ) -> Self {
         let mut c = Self::from_headers(h);
+        c.forwarded = auth.forwarded_in(h, ext);
         if let Some(v) = auth
             .request_host(h, ext)
             .and_then(|host| axum::http::HeaderValue::from_str(&host).ok())
@@ -101,9 +107,13 @@ impl ViewSource for RouterSource {
         if let Some(h) = &self.credentials.host {
             req = req.header(axum::http::header::HOST, h.clone());
         }
-        let req = req
+        let mut req = req
             .body(Body::empty())
             .map_err(|e| QueryError::Internal(e.to_string()))?;
+        if let Some(fwd) = &self.credentials.forwarded {
+            req.extensions_mut()
+                .insert(crate::auth::RelayedForwarded(fwd.clone()));
+        }
         let resp = router
             .call(req)
             .await

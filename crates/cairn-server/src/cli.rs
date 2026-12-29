@@ -129,6 +129,13 @@ struct Args {
     /// including `/query` children — cannot read `/proc/<node>/environ` or `mem`, and there
     /// are no core dumps. Only `--profile saas` turns it on.
     non_dumpable: bool,
+    /// `--allow-non-linux-saas` (`CAIRNFLOW_ALLOW_NON_LINUX_SAAS=1`): opt-in to run
+    /// `--profile saas` on non-Linux hosts for local development/tests (otherwise refused
+    /// at startup because query-worker seccomp/Landlock/RLIMIT_AS/PR_SET_DUMPABLE are
+    /// Linux-only).
+    allow_non_linux_saas: bool,
+    /// Node-wide cap on concurrent SSE streams (`--max-open-streams`).
+    max_open_streams: usize,
     /// The cap on long-lived connections (SSE, attach) per tenant per node. `0` = no cap.
     max_open_streams_per_tenant: usize,
     /// The node's default slow log threshold, ms.
@@ -350,7 +357,7 @@ fn parse_args_from(
             }
             continue;
         }
-        // `--lineage-compact-depth 2` hay `--lineage-compact-depth=2`.
+        // `--lineage-compact-depth 2` or `--lineage-compact-depth=2`.
         if crate::lineage::LineageConfig::owns(a.split('=').next().unwrap_or(a)) {
             match a.split_once('=') {
                 Some((flag, v)) => {
@@ -384,6 +391,8 @@ struct Parsing {
     data_dir: Option<PathBuf>,
     max_concurrent_turns_explicit: bool,
     replay_ram_budget_explicit: bool,
+    max_open_streams_explicit: bool,
+    max_open_streams_per_tenant_explicit: bool,
     /// `main_store` here is not used until `finish`.
     args: Args,
 }
@@ -395,6 +404,8 @@ impl Parsing {
             data_dir: None,
             max_concurrent_turns_explicit: false,
             replay_ram_budget_explicit: false,
+            max_open_streams_explicit: false,
+            max_open_streams_per_tenant_explicit: false,
             args: Args {
                 main_store: String::new(),
                 wal_store: None,
@@ -435,6 +446,8 @@ impl Parsing {
                 query_worker: None,
                 query_worker_memory_mb: None,
                 non_dumpable: false,
+                allow_non_linux_saas: false,
+                max_open_streams: crate::streams::StreamConfig::default().sse_max,
                 max_open_streams_per_tenant: crate::streams::StreamConfig::default().tenant_max,
                 schedule_min_period_ms: crate::node::DEFAULT_SCHEDULE_MIN_PERIOD.as_millis() as u64,
                 slow_log_ms: crate::slowlog::DEFAULT_THRESHOLD.as_millis() as u64,
@@ -514,7 +527,11 @@ impl Parsing {
             }
         }
         if args.profile == Some(Profile::Saas) {
-            apply_saas(&mut args)?;
+            apply_saas(
+                &mut args,
+                self.max_open_streams_explicit,
+                self.max_open_streams_per_tenant_explicit,
+            )?;
         }
         // Requiring SDKs to declare compression while dropping compression for every new
         // deployment: every `REQUEST_RESPONSE` registration would be uncompressed, and the
@@ -660,7 +677,18 @@ fn saas_tenant_defaults() -> cairn_engine::TenantLimit {
 /// (`cancel`, `signal`) at the speed of a loop.
 const SAAS_KEY_RATE: &str = "1000/1";
 
-fn apply_saas(a: &mut Args) -> Result<(), String> {
+/// Minimum node-wide SSE stream cap under `--profile saas` (prevents a few
+/// tenants from starving the global `sse_max` pool).
+const SAAS_MAX_OPEN_STREAMS: usize = 8_192;
+
+/// Default per-tenant long-lived stream cap under `--profile saas`.
+const SAAS_MAX_OPEN_STREAMS_PER_TENANT: usize = 64;
+
+fn apply_saas(
+    a: &mut Args,
+    max_open_streams_explicit: bool,
+    max_open_streams_per_tenant_explicit: bool,
+) -> Result<(), String> {
     let mut missing = Vec::new();
     if a.no_auth {
         missing
@@ -763,6 +791,15 @@ fn apply_saas(a: &mut Args) -> Result<(), String> {
     // Every absent cap of the `tenants` registry has a default.
     if a.tenant_defaults.is_empty() {
         a.tenant_defaults = saas_tenant_defaults();
+    }
+    // Prevent a few tenants from exhausting the node-wide SSE stream pool.
+    if !max_open_streams_explicit {
+        a.max_open_streams = SAAS_MAX_OPEN_STREAMS;
+    } else {
+        a.max_open_streams = a.max_open_streams.max(SAAS_MAX_OPEN_STREAMS);
+    }
+    if !max_open_streams_per_tenant_explicit {
+        a.max_open_streams_per_tenant = SAAS_MAX_OPEN_STREAMS_PER_TENANT;
     }
     Ok(())
 }
@@ -1019,9 +1056,33 @@ const ENV: &[EnvVar] = &[
         },
     },
     EnvVar {
+        name: "CAIRNFLOW_MAX_OPEN_STREAMS",
+        apply: |p, v| {
+            if let Ok(n) = v.parse::<usize>() {
+                if n >= 1 {
+                    p.args.max_open_streams = n;
+                    p.max_open_streams_explicit = true;
+                }
+            }
+            Ok(())
+        },
+    },
+    EnvVar {
         name: "CAIRNFLOW_MAX_OPEN_STREAMS_PER_TENANT",
         apply: |p, v| {
-            lenient(&mut p.args.max_open_streams_per_tenant, v);
+            if let Ok(n) = v.parse() {
+                p.args.max_open_streams_per_tenant = n;
+                p.max_open_streams_per_tenant_explicit = true;
+            }
+            Ok(())
+        },
+    },
+    EnvVar {
+        name: "CAIRNFLOW_ALLOW_NON_LINUX_SAAS",
+        apply: |p, v| {
+            if matches!(v, "1" | "true" | "on") {
+                p.args.allow_non_linux_saas = true;
+            }
             Ok(())
         },
     },
@@ -1778,11 +1839,24 @@ const FLAGS: &[Flag] = &[
         }),
     },
     Flag {
+        name: "--max-open-streams",
+        apply: Apply::Value(|p, f, v| {
+            p.args.max_open_streams = at_least_one(f, v)?;
+            p.max_open_streams_explicit = true;
+            Ok(())
+        }),
+    },
+    Flag {
         name: "--max-open-streams-per-tenant",
         apply: Apply::Value(|p, f, v| {
             p.args.max_open_streams_per_tenant = number(f, v)?;
+            p.max_open_streams_per_tenant_explicit = true;
             Ok(())
         }),
+    },
+    Flag {
+        name: "--allow-non-linux-saas",
+        apply: Apply::Switch(|p| p.args.allow_non_linux_saas = true),
     },
     Flag {
         name: "--flush-interval-ms",
@@ -2211,9 +2285,13 @@ fn print_help() {
          keep-alive connections: set it higher than the idle timeout of the proxy in\n\
          front.\n\
          \n\
+         --max-open-streams N  node-wide cap on concurrent SSE streams (default 1024;\n\
+         --profile saas: at least 8192; env CAIRNFLOW_MAX_OPEN_STREAMS). Over it ⇒ 429\n\
+         with Retry-After.\n\
+         \n\
          --max-open-streams-per-tenant N  cap on long-lived connections (SSE streams,\n\
-         waiting attaches) of one tenant on the node (default 256; 0 = no cap; env\n\
-         CAIRNFLOW_MAX_OPEN_STREAMS_PER_TENANT). Over it ⇒ 429\n\
+         waiting attaches) of one tenant on the node (default 256; --profile saas: 64;\n\
+         0 = no cap; env CAIRNFLOW_MAX_OPEN_STREAMS_PER_TENANT). Over it ⇒ 429\n\
          too_many_open_streams.\n\
          \n\
          --schedule-min-period-ms N  smallest period of an everyMs schedule in\n\
@@ -2445,6 +2523,13 @@ async fn run(
     hooks: crate::ext::BinaryHooks,
 ) -> Result<(), node::Error> {
     let args = args?;
+    #[cfg(not(target_os = "linux"))]
+    if args.profile == Some(Profile::Saas) && !args.allow_non_linux_saas {
+        return Err(node::Error::from(
+            "--profile saas requires Linux (query worker seccomp, Landlock, RLIMIT_AS, and PR_SET_DUMPABLE are Linux-only); pass --allow-non-linux-saas or CAIRNFLOW_ALLOW_NON_LINUX_SAAS=1 for local testing"
+                .to_string(),
+        ));
+    }
     if args.non_dumpable {
         make_non_dumpable()?;
     }
@@ -2647,6 +2732,7 @@ async fn run(
         quarantine: args.quarantine,
         quiet_lease: args.quiet_lease,
         streams: crate::streams::StreamConfig {
+            sse_max: args.max_open_streams,
             tenant_max: args.max_open_streams_per_tenant,
             ..Default::default()
         },
@@ -2915,6 +3001,11 @@ mod tests {
             assert_eq!(a.query_isolation, QueryIsolation::Process);
             assert_eq!(a.query_worker_memory_mb, Some(SAAS_QUERY_WORKER_MEMORY_MB));
             assert!(a.non_dumpable);
+            assert_eq!(a.max_open_streams, SAAS_MAX_OPEN_STREAMS);
+            assert_eq!(
+                a.max_open_streams_per_tenant,
+                SAAS_MAX_OPEN_STREAMS_PER_TENANT
+            );
         }
         // No profile: no flag turns on by itself.
         let a = parse(SAAS_ENV, &[]).expect("no profile");
@@ -2928,6 +3019,45 @@ mod tests {
         assert_eq!(a.query_isolation, QueryIsolation::Auto);
         assert_eq!(a.query_worker_memory_mb, None);
         assert!(!a.non_dumpable);
+        assert_eq!(
+            a.max_open_streams,
+            crate::streams::StreamConfig::default().sse_max
+        );
+        assert_eq!(
+            a.max_open_streams_per_tenant,
+            crate::streams::StreamConfig::default().tenant_max
+        );
+        // Explicit --max-open-streams under saas is floored at SAAS_MAX_OPEN_STREAMS,
+        // while larger values are honored.
+        let a = parse(
+            SAAS_ENV,
+            &[
+                "--profile",
+                "saas",
+                "--egress-deny-cidr",
+                "203.0.113.7",
+                "--max-open-streams",
+                "16384",
+                "--max-open-streams-per-tenant",
+                "32",
+            ],
+        )
+        .unwrap();
+        assert_eq!(a.max_open_streams, 16_384);
+        assert_eq!(a.max_open_streams_per_tenant, 32);
+        let a = parse(
+            SAAS_ENV,
+            &[
+                "--profile",
+                "saas",
+                "--egress-deny-cidr",
+                "203.0.113.7",
+                "--max-open-streams",
+                "512",
+            ],
+        )
+        .unwrap();
+        assert_eq!(a.max_open_streams, SAAS_MAX_OPEN_STREAMS);
     }
 
     /// `--query-isolation`: three values, unknown ⇒ an error; `--profile saas` refuses
