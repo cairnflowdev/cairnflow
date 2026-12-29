@@ -385,6 +385,87 @@ async fn run_e2e_mode(bin: &PathBuf, bidi: bool) {
         "expected nested payment_gateway child span in {spans_json}"
     );
 
+    // Typed client: InvocationHandle::output(), SchedulesClient, QueuesClient + EnqueueOptions.
+    let polled: Option<Receipt> = sent.output().await.expect("poll completed output");
+    assert_eq!(polled.expect("output ready").total, 7);
+
+    let sched = client
+        .schedules()
+        .put(
+            "e2e-sched",
+            &cairnflow::ScheduleDefinition {
+                every_ms: Some(60_000),
+                target: Some(cairnflow::ScheduleTarget {
+                    service: "OrderService".to_string(),
+                    handler: "submit".to_string(),
+                    key: Some("sched-key".to_string()),
+                }),
+                input: Some(serde_json::json!({"amount": 1})),
+                paused: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("schedules().put");
+    assert_eq!(sched.name, "e2e-sched");
+    assert!(sched.paused);
+    let got_sched = client
+        .schedules()
+        .get("e2e-sched")
+        .await
+        .expect("schedules().get")
+        .expect("schedule exists");
+    assert_eq!(got_sched.name, "e2e-sched");
+    let sched_list = client.schedules().list().await.expect("schedules().list");
+    assert!(sched_list.schedules.iter().any(|s| s.name == "e2e-sched"));
+    assert!(client
+        .schedules()
+        .delete("e2e-sched")
+        .await
+        .expect("schedules().delete"));
+
+    let qv = client
+        .queues()
+        .put(
+            "e2e-q",
+            &cairnflow::QueueDefinition {
+                target: Some(cairnflow::QueueTarget {
+                    service: "OrderService".to_string(),
+                    handler: "submit".to_string(),
+                    key: Some("q-key".to_string()),
+                }),
+                paused: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("queues().put");
+    assert_eq!(qv.name, "e2e-q");
+    assert!(qv.paused);
+    let ack = client
+        .queue("e2e-q")
+        .enqueue_with(
+            &[cairnflow::QueueMessage {
+                body: Some(serde_json::json!({"amount": 2})),
+                ..Default::default()
+            }],
+            cairnflow::EnqueueOptions::new()
+                .idempotency_key("rust-e2e-enq-1")
+                .match_seq(0),
+        )
+        .await
+        .expect("queue enqueue_with");
+    assert_eq!(ack.start_seq, 0);
+    assert_eq!(ack.end_seq, 1);
+    let qlist = client.queues().list().await.expect("queues().list");
+    assert!(qlist.queues.iter().any(|q| q.name == "e2e-q"));
+    let qdel = client
+        .queues()
+        .delete("e2e-q")
+        .await
+        .expect("queues().delete");
+    assert!(qdel.deleted || qdel.deleting);
+
     let _ = stop_tx.send(());
 }
 

@@ -782,6 +782,16 @@ impl Target {
 
 // ── Invocation, Awakeable, Promise handles ───────────────────────────────
 
+/// Most recent failed attempt error for a still-running/suspended/paused invocation.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LastFailure {
+    pub code: u32,
+    pub message: String,
+    pub attempt: u32,
+    pub at_ms: Option<i64>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InvocationStatusView {
@@ -790,6 +800,7 @@ pub struct InvocationStatusView {
     pub output: Option<String>,
     pub code: Option<u32>,
     pub message: Option<String>,
+    pub last_failure: Option<LastFailure>,
     pub created_at: Option<i64>,
     pub modified_at: Option<i64>,
     pub ended_at: Option<i64>,
@@ -844,6 +855,29 @@ impl InvocationHandle {
 
     pub async fn status(&self) -> Result<InvocationStatusView, ClientError> {
         self.client.do_json(Method::GET, &self.base(), None).await
+    }
+
+    /// Reads the invocation's output if completed without waiting (`Ok(None)` while still running).
+    /// Returns `Err(ClientError::InvocationFailed)` or `Err(ClientError::InvocationPaused)` if failed/paused.
+    pub async fn output<O: DeserializeOwned>(&self) -> Result<Option<O>, ClientError> {
+        let (res, _) = self
+            .client
+            .request_raw(
+                Method::POST,
+                &format!("{}/attach?wait_ms=0", self.base()),
+                None,
+                None,
+            )
+            .await?;
+        match settle(&res)? {
+            Settled::Done(raw) => {
+                let slice = if raw.is_empty() { "null" } else { &raw };
+                let val =
+                    serde_json::from_str(slice).map_err(|e| ClientError::Codec(e.to_string()))?;
+                Ok(Some(val))
+            }
+            Settled::Pending(_) => Ok(None),
+        }
     }
 
     pub async fn attach<O: DeserializeOwned>(
@@ -1285,6 +1319,58 @@ pub struct ScheduleDefinition {
     pub jitter_ms: Option<u64>,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleLast {
+    pub at: i64,
+    pub id: String,
+    pub outcome: String,
+    pub status: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleView {
+    pub name: String,
+    pub id: String,
+    pub scope: Option<String>,
+    pub cron: Option<String>,
+    pub time_zone: Option<String>,
+    pub every_ms: Option<u64>,
+    pub target: ScheduleTarget,
+    pub input: Option<serde_json::Value>,
+    pub limit_key: Option<String>,
+    pub overlap: String,
+    pub paused: bool,
+    pub jitter_ms: u64,
+    pub next_at: Option<i64>,
+    pub fire_at: Option<i64>,
+    pub upcoming: Option<Vec<i64>>,
+    #[serde(default)]
+    pub last: Vec<ScheduleLast>,
+    #[serde(default)]
+    pub fired: u64,
+    #[serde(default)]
+    pub missed: u64,
+    #[serde(default)]
+    pub skipped: u64,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub created: Option<bool>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleList {
+    pub schedules: Vec<ScheduleView>,
+    #[serde(default)]
+    pub partial: bool,
+    #[serde(default)]
+    pub missing: Vec<String>,
+    #[serde(default)]
+    pub missing_ranges: Vec<u32>,
+}
+
 #[derive(Clone)]
 pub struct SchedulesClient {
     client: Client,
@@ -1305,7 +1391,7 @@ impl SchedulesClient {
         &self,
         name: &str,
         def: &ScheduleDefinition,
-    ) -> Result<serde_json::Value, ClientError> {
+    ) -> Result<ScheduleView, ClientError> {
         let body = serde_json::to_vec(def).map_err(|e| ClientError::Codec(e.to_string()))?;
         self.client
             .do_json(
@@ -1316,7 +1402,7 @@ impl SchedulesClient {
             .await
     }
 
-    pub async fn get(&self, name: &str) -> Result<Option<serde_json::Value>, ClientError> {
+    pub async fn get(&self, name: &str) -> Result<Option<ScheduleView>, ClientError> {
         let (res, _) = self
             .client
             .request_raw(
@@ -1341,8 +1427,69 @@ impl SchedulesClient {
         }
     }
 
-    pub async fn list(&self) -> Result<serde_json::Value, ClientError> {
+    pub async fn list(&self) -> Result<ScheduleList, ClientError> {
         self.client.do_json(Method::GET, &self.base(), None).await
+    }
+
+    pub async fn pause(&self, name: &str) -> Result<ScheduleView, ClientError> {
+        self.client
+            .do_json(
+                Method::POST,
+                &format!("{}/{}/pause", self.base(), url_encode(name)),
+                None,
+            )
+            .await
+    }
+
+    pub async fn resume(&self, name: &str) -> Result<ScheduleView, ClientError> {
+        self.client
+            .do_json(
+                Method::POST,
+                &format!("{}/{}/resume", self.base(), url_encode(name)),
+                None,
+            )
+            .await
+    }
+
+    pub async fn trigger(
+        &self,
+        name: &str,
+        idempotency_key: Option<&str>,
+    ) -> Result<InvocationHandle, ClientError> {
+        let mut h = HeaderMap::new();
+        let key = idempotency_key
+            .map(ToString::to_string)
+            .unwrap_or_else(random_uuid_v4);
+        if let Ok(v) = HeaderValue::from_str(&key) {
+            h.insert("idempotency-key", v);
+        }
+        let (res, _) = self
+            .client
+            .request_raw(
+                Method::POST,
+                &format!("{}/{}/trigger", self.base(), url_encode(name)),
+                None,
+                Some(h),
+            )
+            .await?;
+        if (200..300).contains(&res.status) {
+            let v: serde_json::Value =
+                serde_json::from_slice(&res.body).map_err(|e| ClientError::Codec(e.to_string()))?;
+            let id = v
+                .get("id")
+                .and_then(|s| s.as_str())
+                .unwrap_or_default()
+                .to_string();
+            Ok(InvocationHandle {
+                client: self.client.clone(),
+                id,
+            })
+        } else {
+            Err(ClientError::Http {
+                status: res.status,
+                body: String::from_utf8_lossy(&res.body).into_owned(),
+            })
+        }
     }
 
     pub async fn delete(&self, name: &str) -> Result<bool, ClientError> {
@@ -1426,6 +1573,28 @@ pub struct QueueMessage {
     pub event_timestamp_ms: Option<u64>,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct EnqueueOptions {
+    pub idempotency_key: Option<String>,
+    pub match_seq: Option<u64>,
+}
+
+impl EnqueueOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn idempotency_key(mut self, key: impl Into<String>) -> Self {
+        self.idempotency_key = Some(key.into());
+        self
+    }
+
+    pub fn match_seq(mut self, seq: u64) -> Self {
+        self.match_seq = Some(seq);
+        self
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnqueueAck {
@@ -1433,6 +1602,69 @@ pub struct EnqueueAck {
     pub end_seq: u64,
     pub tail_seq: u64,
     pub deduplicated: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueView {
+    pub name: String,
+    pub id: String,
+    pub scope: Option<String>,
+    pub target: QueueTarget,
+    pub limit_key: Option<String>,
+    pub rate_per_sec: u32,
+    pub burst: u32,
+    pub rate_unit: String,
+    pub batch_size: u32,
+    pub batch_window_ms: u64,
+    pub max_in_flight: u32,
+    pub max_backlog_bytes: u64,
+    pub paused: bool,
+    pub deleting: bool,
+    pub tail_seq: u64,
+    pub cursor_seq: u64,
+    pub backlog: u64,
+    pub in_flight: u32,
+    pub backlog_bytes: u64,
+    pub chunk_count: u64,
+    pub last_error: Option<String>,
+    pub dead_letter_queue: Option<String>,
+    pub on_failure: Option<QueueTarget>,
+    pub debounce_ms: Option<u64>,
+    pub debounce_max_wait_ms: Option<u64>,
+    pub singleton_mode: Option<String>,
+    pub created_at: Option<i64>,
+    pub updated_at: Option<i64>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueList {
+    pub queues: Vec<QueueView>,
+    #[serde(default)]
+    pub partial: bool,
+    #[serde(default)]
+    pub missing: Vec<String>,
+    #[serde(default)]
+    pub missing_ranges: Vec<u32>,
+    #[serde(default)]
+    pub truncated_ranges: Option<Vec<u32>>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueDeleteAck {
+    pub deleted: bool,
+    pub deleting: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueAdvanceAck {
+    pub applied: bool,
+    pub start_seq: u64,
+    pub cursor_seq: u64,
+    pub backlog: u64,
 }
 
 #[derive(Clone)]
@@ -1451,11 +1683,7 @@ impl QueuesClient {
         format!("{}/queues", scope_prefix(self.scope.as_deref()))
     }
 
-    pub async fn put(
-        &self,
-        name: &str,
-        def: &QueueDefinition,
-    ) -> Result<serde_json::Value, ClientError> {
+    pub async fn put(&self, name: &str, def: &QueueDefinition) -> Result<QueueView, ClientError> {
         let body = serde_json::to_vec(def).map_err(|e| ClientError::Codec(e.to_string()))?;
         self.client
             .do_json(
@@ -1466,8 +1694,65 @@ impl QueuesClient {
             .await
     }
 
-    pub async fn list(&self) -> Result<serde_json::Value, ClientError> {
+    pub async fn get(&self, name: &str) -> Result<Option<QueueView>, ClientError> {
+        let (res, _) = self
+            .client
+            .request_raw(
+                Method::GET,
+                &format!("{}/{}", self.base(), url_encode(name)),
+                None,
+                None,
+            )
+            .await?;
+        if res.status == 404 {
+            return Ok(None);
+        }
+        if (200..300).contains(&res.status) {
+            let v =
+                serde_json::from_slice(&res.body).map_err(|e| ClientError::Codec(e.to_string()))?;
+            Ok(Some(v))
+        } else {
+            Err(ClientError::Http {
+                status: res.status,
+                body: String::from_utf8_lossy(&res.body).into_owned(),
+            })
+        }
+    }
+
+    pub async fn list(&self) -> Result<QueueList, ClientError> {
         self.client.do_json(Method::GET, &self.base(), None).await
+    }
+
+    pub async fn pause(&self, name: &str) -> Result<QueueView, ClientError> {
+        self.client
+            .do_json(
+                Method::POST,
+                &format!("{}/{}/pause", self.base(), url_encode(name)),
+                None,
+            )
+            .await
+    }
+
+    pub async fn resume(&self, name: &str) -> Result<QueueView, ClientError> {
+        self.client
+            .do_json(
+                Method::POST,
+                &format!("{}/{}/resume", self.base(), url_encode(name)),
+                None,
+            )
+            .await
+    }
+
+    pub async fn advance(&self, name: &str, to_seq: u64) -> Result<QueueAdvanceAck, ClientError> {
+        let body = serde_json::to_vec(&serde_json::json!({ "cursorSeq": to_seq }))
+            .map_err(|e| ClientError::Codec(e.to_string()))?;
+        self.client
+            .do_json(
+                Method::POST,
+                &format!("{}/{}/advance", self.base(), url_encode(name)),
+                Some(body),
+            )
+            .await
     }
 
     pub async fn enqueue(
@@ -1475,10 +1760,24 @@ impl QueuesClient {
         name: &str,
         messages: &[QueueMessage],
     ) -> Result<EnqueueAck, ClientError> {
-        let body = serde_json::to_vec(&serde_json::json!({ "messages": messages }))
-            .map_err(|e| ClientError::Codec(e.to_string()))?;
+        self.enqueue_with(name, messages, EnqueueOptions::default())
+            .await
+    }
+
+    pub async fn enqueue_with(
+        &self,
+        name: &str,
+        messages: &[QueueMessage],
+        opts: EnqueueOptions,
+    ) -> Result<EnqueueAck, ClientError> {
+        let mut payload = serde_json::json!({ "messages": messages });
+        if let Some(seq) = opts.match_seq {
+            payload["matchSeq"] = serde_json::json!(seq);
+        }
+        let body = serde_json::to_vec(&payload).map_err(|e| ClientError::Codec(e.to_string()))?;
         let mut h = HeaderMap::new();
-        if let Ok(v) = HeaderValue::from_str(&random_uuid_v4()) {
+        let key = opts.idempotency_key.unwrap_or_else(random_uuid_v4);
+        if let Ok(v) = HeaderValue::from_str(&key) {
             h.insert("idempotency-key", v);
         }
         let (res, _) = self
@@ -1500,7 +1799,7 @@ impl QueuesClient {
         }
     }
 
-    pub async fn delete(&self, name: &str) -> Result<serde_json::Value, ClientError> {
+    pub async fn delete(&self, name: &str) -> Result<QueueDeleteAck, ClientError> {
         self.client
             .do_json(
                 Method::DELETE,
@@ -1525,11 +1824,19 @@ impl QueueHandle {
     }
 
     pub async fn enqueue(&self, messages: &[QueueMessage]) -> Result<EnqueueAck, ClientError> {
+        self.enqueue_with(messages, EnqueueOptions::default()).await
+    }
+
+    pub async fn enqueue_with(
+        &self,
+        messages: &[QueueMessage],
+        opts: EnqueueOptions,
+    ) -> Result<EnqueueAck, ClientError> {
         QueuesClient {
             client: self.client.clone(),
             scope: self.scope.clone(),
         }
-        .enqueue(&self.name, messages)
+        .enqueue_with(&self.name, messages, opts)
         .await
     }
 }
