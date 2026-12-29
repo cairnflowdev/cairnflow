@@ -270,7 +270,11 @@ pub(super) async fn drive_one(
             }
         }
         // SDK ≤ v5 reads inline: assemble before encoding; v6 receives refs +
-        // read URLs.
+        // read URLs. On BIDI_STREAM turns extend URL TTL to cover long-running
+        // turns (capped at `value_urls::MAX_TTL`).
+        let bidi_min_ttl = (deployment.protocol_mode == ProtocolMode::BidiStream)
+            .then(|| ctx.sdk_timeout.map(|t| t.saturating_mul(2)))
+            .flatten();
         super::values::prepare_down(
             engine,
             &ctx.clients.values,
@@ -278,6 +282,7 @@ pub(super) async fn drive_one(
             &inv,
             &mut opening,
             super::values::Down::Opening,
+            bidi_min_ttl,
         )
         .await?;
 
@@ -1008,6 +1013,7 @@ pub(super) async fn drive_rr(
     let frames = reply.frames;
     let v6 = deployment.wire_version >= crate::discovery::WIRE_SEGMENTED;
     let mut pending: Vec<Event> = Vec::new();
+    let mut step_meter = StepMeterGuard::new(inv.target.tenant.clone());
     let warn_custom = |out: Vec<Message>| {
         // The service protocol: `0xFC00+` must be forwarded. Here **there is
         // nowhere to forward it to** — there is only one SDK at the other end and
@@ -1072,7 +1078,7 @@ pub(super) async fn drive_rr(
             }
         }
         if f.ty.kind() == MessageKind::Command {
-            crate::metering::steps(inv.target.tenant.as_str(), 1);
+            step_meter.bump();
             crate::stats::note_step();
         }
         let needs_single = rt.enabled() || super::values::may_need_seal(engine, inv, &f, v6);
@@ -1110,6 +1116,31 @@ pub(super) async fn drive_rr(
         warn_custom(engine.step_batch(inv, pending).await?);
     }
     Ok(settle_turn(inv))
+}
+
+/// Batches `crate::metering::steps` per turn so hot-path frame loops never contend
+/// on the global `METER` mutex on every single SDK command frame.
+struct StepMeterGuard {
+    tenant: cairn_store::TenantId,
+    steps: u64,
+}
+
+impl StepMeterGuard {
+    fn new(tenant: cairn_store::TenantId) -> Self {
+        Self { tenant, steps: 0 }
+    }
+
+    fn bump(&mut self) {
+        self.steps += 1;
+    }
+}
+
+impl Drop for StepMeterGuard {
+    fn drop(&mut self) {
+        if self.steps > 0 {
+            crate::metering::steps(self.tenant.as_str(), self.steps);
+        }
+    }
 }
 
 /// One `BIDI_STREAM` turn: one h2c connection, both directions running in parallel.
@@ -1186,6 +1217,8 @@ pub(super) async fn drive_bidi(
     // ended mid-batch (the SDK kept writing on the same stream); the next turn
     // on this stream reads them first.
     let mut queued: std::collections::VecDeque<cairn_protocol::Frame> = Default::default();
+    let bidi_min_ttl = ctx.sdk_timeout.map(|t| t.saturating_mul(2));
+    let mut step_meter = StepMeterGuard::new(inv.target.tenant.clone());
     for _ in 0..MAX_TURNS {
         loop {
             // Waiting for a frame is where a bidi turn stands the longest — the
@@ -1304,7 +1337,7 @@ pub(super) async fn drive_bidi(
                 // ContinueAsNew (v3) ends the turn — and the invocation — here;
                 // it does not enter the state machine.
                 if frame.ty.kind() == MessageKind::Command {
-                    crate::metering::steps(inv.target.tenant.as_str(), 1);
+                    step_meter.bump();
                     crate::stats::note_step();
                 }
                 if frame.ty == cairn_protocol::MessageType::CONTINUE_AS_NEW
@@ -1394,6 +1427,7 @@ pub(super) async fn drive_bidi(
                     &inv,
                     &mut out,
                     super::values::Down::Mid,
+                    bidi_min_ttl,
                 )
                 .await?;
                 let durable = engine.sync().await?;
@@ -1452,6 +1486,7 @@ pub(super) async fn drive_bidi(
                         &inv,
                         &mut tail,
                         super::values::Down::Mid,
+                        bidi_min_ttl,
                     )
                     .await?;
                     let durable = engine.sync().await?;

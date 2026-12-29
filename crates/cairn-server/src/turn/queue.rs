@@ -72,6 +72,10 @@ pub enum QueueFireOutcome {
     /// State changed while fetching chunks (e.g., concurrent advance or epoch change); retry
     /// immediately without entering the in-RAM backoff map.
     RetryNow,
+    /// Missing/corrupt segment chunk seen before exhausting [`CHUNK_GRACE_DELAYS`]: defer
+    /// ONLY this queue for `delay` in `queue_feeder_loop` without blocking other due queues
+    /// in the same range.
+    ChunkGraceRetry { delay: Duration },
     /// Missing/corrupt chunk (after grace retries) or permanent target misconfiguration: the
     /// queue has been paused fail-closed with `last_error` and `Index::QueueDue = u64::MAX`.
     PausedError,
@@ -225,50 +229,48 @@ enum ChunkFetchError {
     TransientIo(String),
 }
 
-async fn fetch_segment_with_grace(
+async fn fetch_segment_once(
     store: &QueueChunkStore,
     chunk_ref: &QueueChunkRef,
     expected_bytes: u64,
     expected_sha: &[u8; 32],
     expected_count: u32,
     start_seq: u64,
+    evict_first: bool,
 ) -> std::result::Result<Arc<[ChunkItem]>, ChunkFetchError> {
-    let mut last_err = ChunkFetchError::Missing {
-        chunk_gen: chunk_ref.chunk_gen,
-    };
-    for attempt in 0..=CHUNK_GRACE_DELAYS.len() {
-        if attempt > 0 {
-            store.evict(chunk_ref);
-            cairn_store::pace::retry_pause(CHUNK_GRACE_DELAYS[attempt - 1]).await;
-        }
-        match store
-            .get_decoded_verified(chunk_ref, expected_bytes, expected_sha)
-            .await
-        {
-            Ok(Some(items)) => {
-                if items.len() as u32 == expected_count {
-                    return Ok(items);
-                }
-                last_err = ChunkFetchError::Corrupt {
-                    chunk_gen: Some(chunk_ref.chunk_gen),
-                    start_seq,
-                };
-            }
-            Ok(None) => {
-                last_err = ChunkFetchError::Missing {
-                    chunk_gen: chunk_ref.chunk_gen,
-                };
-            }
-            Err(cairn_store::StoreError::Corrupt(_)) => {
-                last_err = ChunkFetchError::Corrupt {
-                    chunk_gen: Some(chunk_ref.chunk_gen),
-                    start_seq,
-                };
-            }
-            Err(e) => return Err(ChunkFetchError::TransientIo(e.to_string())),
-        }
+    if evict_first {
+        store.evict(chunk_ref);
     }
-    Err(last_err)
+    match store
+        .get_decoded_verified(chunk_ref, expected_bytes, expected_sha)
+        .await
+    {
+        Ok(Some(items)) => {
+            if items.len() as u32 == expected_count {
+                Ok(items)
+            } else {
+                store.evict(chunk_ref);
+                Err(ChunkFetchError::Corrupt {
+                    chunk_gen: Some(chunk_ref.chunk_gen),
+                    start_seq,
+                })
+            }
+        }
+        Ok(None) => {
+            store.evict(chunk_ref);
+            Err(ChunkFetchError::Missing {
+                chunk_gen: chunk_ref.chunk_gen,
+            })
+        }
+        Err(cairn_store::StoreError::Corrupt(_)) => {
+            store.evict(chunk_ref);
+            Err(ChunkFetchError::Corrupt {
+                chunk_gen: Some(chunk_ref.chunk_gen),
+                start_seq,
+            })
+        }
+        Err(e) => Err(ChunkFetchError::TransientIo(e.to_string())),
+    }
 }
 
 fn compute_due_after_fire(
@@ -328,11 +330,15 @@ async fn fail_closed(
 }
 
 /// Drives one fire (or deletion step) for due queue `id`.
+///
+/// `grace_attempt` counts prior missing/corrupt chunk retries tracked per queue in
+/// `queue_feeder_loop` so [`CHUNK_GRACE_DELAYS`] never block other due queues in the range.
 pub async fn fire_one_queue(
     engine: &mut Lease,
     ctx: &Ctx<'_>,
     clock: &dyn cairn_store::clock::Clock,
     id: InvocationId,
+    grace_attempt: usize,
 ) -> Result<QueueFireOutcome> {
     let now_ms = clock.wall_ms();
     let plan = engine.queue_plan_feed(&id, now_ms).await?;
@@ -510,13 +516,14 @@ pub async fn fire_one_queue(
                                     epoch: planned_epoch,
                                     chunk_gen: *chunk_gen,
                                 };
-                                let items = fetch_segment_with_grace(
+                                let items = fetch_segment_once(
                                     store,
                                     &chunk_ref,
                                     *stored_bytes,
                                     sha256,
                                     chunk_row.count,
                                     start_seq,
+                                    grace_attempt > 0,
                                 )
                                 .await?;
                                 Ok((start_seq, chunk_row, items))
@@ -541,6 +548,9 @@ pub async fn fire_one_queue(
             return Ok(QueueFireOutcome::HoldInRam);
         }
         Err(ChunkFetchError::Missing { chunk_gen }) => {
+            if let Some(&delay) = CHUNK_GRACE_DELAYS.get(grace_attempt) {
+                return Ok(QueueFireOutcome::ChunkGraceRetry { delay });
+            }
             return fail_closed(
                 engine,
                 &id,
@@ -554,6 +564,9 @@ pub async fn fire_one_queue(
             chunk_gen: Some(chunk_gen),
             ..
         }) => {
+            if let Some(&delay) = CHUNK_GRACE_DELAYS.get(grace_attempt) {
+                return Ok(QueueFireOutcome::ChunkGraceRetry { delay });
+            }
             return fail_closed(
                 engine,
                 &id,

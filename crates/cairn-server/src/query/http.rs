@@ -131,13 +131,33 @@ struct Buckets {
     inner: Mutex<BTreeMap<String, (f64, Instant)>>,
 }
 
+/// Cap on per-tenant query token buckets kept in RAM; full-capacity idle buckets
+/// are evicted above this threshold so ephemeral tenants cannot grow the map unboundedly.
+const MAX_BUCKETS: usize = 4_096;
+
 impl Buckets {
     fn level(&self, tenant: &str, spend: u64) -> f64 {
         let now = Instant::now();
         let mut m = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let cap = self.budget.capacity as f64;
+        let rate = self.budget.per_second as f64;
+        if m.len() >= MAX_BUCKETS && !m.contains_key(tenant) {
+            m.retain(|_, (left, at)| {
+                let refilled = *left + now.duration_since(*at).as_secs_f64() * rate;
+                refilled < cap
+            });
+            if m.len() >= MAX_BUCKETS {
+                if let Some(oldest) = m
+                    .iter()
+                    .min_by_key(|(_, (_, at))| *at)
+                    .map(|(k, _)| k.clone())
+                {
+                    m.remove(&oldest);
+                }
+            }
+        }
         let (left, at) = m.entry(tenant.to_string()).or_insert((cap, now));
-        let refill = now.duration_since(*at).as_secs_f64() * self.budget.per_second as f64;
+        let refill = now.duration_since(*at).as_secs_f64() * rate;
         *left = (*left + refill).min(cap) - spend as f64;
         *at = now;
         *left

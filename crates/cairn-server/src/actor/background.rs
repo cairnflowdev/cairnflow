@@ -1174,6 +1174,10 @@ impl QueueDeferrals {
         wait
     }
 
+    fn defer_for(&mut self, id: InvocationId, now: tokio::time::Instant, wait: Duration) {
+        self.entries.insert(id, (now + wait, wait));
+    }
+
     fn remove(&mut self, id: &InvocationId) {
         self.entries.remove(id);
     }
@@ -1215,6 +1219,7 @@ pub(super) async fn queue_feeder_loop(sh: Shared) {
     const MAX_IDEMP_SCRUB_CHUNKS_PER_TICK: usize = 16;
 
     let mut deferred = QueueDeferrals::default();
+    let mut chunk_grace: BTreeMap<InvocationId, usize> = BTreeMap::new();
     let mut reconcile_seen: BTreeMap<InvocationId, tokio::time::Instant> = BTreeMap::new();
     let mut maint_cursor: Option<(u64, InvocationId)> = None;
     let mut cycle_had_more = false;
@@ -1276,11 +1281,18 @@ pub(super) async fn queue_feeder_loop(sh: Shared) {
                     if deferred.is_deferred(&id, now_mono) {
                         continue;
                     }
+                    let grace_attempt = chunk_grace.get(&id).copied().unwrap_or(0);
                     let outcome = {
                         let mut engine = Lease::acquire(&sh.engine).await;
                         let deployments = sh.registry.snapshot();
-                        fire_one_queue(&mut engine, &sh.ctx(&deployments), sh.clock.as_ref(), id)
-                            .await
+                        fire_one_queue(
+                            &mut engine,
+                            &sh.ctx(&deployments),
+                            sh.clock.as_ref(),
+                            id,
+                            grace_attempt,
+                        )
+                        .await
                     };
                     match outcome {
                         Ok(QueueFireOutcome::Fired {
@@ -1290,6 +1302,7 @@ pub(super) async fn queue_feeder_loop(sh: Shared) {
                             more_due_now,
                         }) => {
                             deferred.remove(&id);
+                            chunk_grace.remove(&id);
                             if retired_bytes > 0 {
                                 if let Some(tl) = &sh.tenant_limits {
                                     tl.note_queue_delta(&tenant, 0, -(retired_bytes as i64));
@@ -1303,6 +1316,7 @@ pub(super) async fn queue_feeder_loop(sh: Shared) {
                         }
                         Ok(QueueFireOutcome::DeletedStep { finished }) => {
                             deferred.remove(&id);
+                            chunk_grace.remove(&id);
                             reconcile_seen.remove(&id);
                             if !finished {
                                 sh.queue_wake.wake_now();
@@ -1311,6 +1325,7 @@ pub(super) async fn queue_feeder_loop(sh: Shared) {
                         }
                         Ok(QueueFireOutcome::DeferredDb) => {
                             deferred.remove(&id);
+                            chunk_grace.remove(&id);
                         }
                         Ok(QueueFireOutcome::HoldInRam) => {
                             deferred.record_backoff(id, now_mono);
@@ -1319,8 +1334,13 @@ pub(super) async fn queue_feeder_loop(sh: Shared) {
                         Ok(QueueFireOutcome::RetryNow) => {
                             sh.queue_wake.wake_now();
                         }
+                        Ok(QueueFireOutcome::ChunkGraceRetry { delay }) => {
+                            *chunk_grace.entry(id).or_insert(0) += 1;
+                            deferred.defer_for(id, now_mono, delay);
+                        }
                         Ok(QueueFireOutcome::PausedError) => {
                             deferred.remove(&id);
+                            chunk_grace.remove(&id);
                             crate::metrics::queues::fire("error", 0);
                         }
                         Err(e) if e.is_fenced() => {

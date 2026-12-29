@@ -178,7 +178,21 @@ impl ReplayHints {
     /// attempt) and the turn's full body bytes (`full`) — the byte-based
     /// auto-off counter.
     pub(super) fn note(&self, deployment: &str, sent: u64, full: u64, now_ms: u64) {
+        const MAX_WINDOWS: usize = 4_096;
         let mut inner = self.inner.borrow_mut();
+        if inner.windows.len() >= MAX_WINDOWS && !inner.windows.contains_key(deployment) {
+            inner
+                .windows
+                .retain(|_, w| w.off_until_ms > now_ms || w.turns > 0);
+            if inner.windows.len() >= MAX_WINDOWS {
+                inner.windows.retain(|_, w| w.off_until_ms > now_ms);
+            }
+            if inner.windows.len() >= MAX_WINDOWS {
+                if let Some(first) = inner.windows.keys().next().cloned() {
+                    inner.windows.remove(&first);
+                }
+            }
+        }
         let w = inner.windows.entry(deployment.to_string()).or_default();
         w.turns += 1;
         w.delta_bytes += sent;
