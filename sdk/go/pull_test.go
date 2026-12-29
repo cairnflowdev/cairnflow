@@ -308,3 +308,85 @@ func TestConnectWorkerReconnectsAfterDrop(t *testing.T) {
 			connects.Load(), disconnects.Load(), upgrades.Load())
 	}
 }
+
+func TestPullRevisionBidiDefaultAndFatalCloseCode(t *testing.T) {
+	u, err := buildWorkerWSURL("https://api.example.com", "orders", true, "", "sha-abc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u != "wss://api.example.com/workers/connect?pool=orders&revision=sha-abc" {
+		t.Fatalf("unexpected ws url: %s", u)
+	}
+
+	// Verify ConnectWorker defaults to BIDI_STREAM and RequestResponse() overrides it.
+	svc := NewService("Dummy", Handler("ok", func(_ Context, _ struct{}) (int, error) { return 1, nil }))
+	epBidi, err := newEndpoint([]ServeOption{Bidi(), svc})
+	if err != nil || !epBidi.cfg.bidi {
+		t.Fatalf("expected bidi=true, err=%v", err)
+	}
+	epRR, err := newEndpoint([]ServeOption{Bidi(), svc, RequestResponse()})
+	if err != nil || epRR.cfg.bidi {
+		t.Fatalf("expected RequestResponse() to override Bidi(), bidi=%v err=%v", epRR.cfg.bidi, err)
+	}
+
+	// Server accepts upgrade then immediately sends WS Close 4401 ("key revoked").
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	var upgrades atomic.Int32
+	var seenQuery atomic.Value
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				req, err := http.ReadRequest(bufio.NewReader(conn))
+				if err != nil {
+					return
+				}
+				seenQuery.Store(req.URL.RawQuery)
+				wsKey := req.Header.Get("Sec-WebSocket-Key")
+				sum := sha1.Sum([]byte(wsKey + wsGUID))
+				accept := base64.StdEncoding.EncodeToString(sum[:])
+				_, _ = fmt.Fprintf(conn,
+					"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\nSec-WebSocket-Protocol: %s\r\n\r\n",
+					accept, PullSubprotocol,
+				)
+				upgrades.Add(1)
+				reason := []byte("key revoked")
+				frame := make([]byte, 2+2+len(reason))
+				frame[0] = 0x88
+				frame[1] = byte(2 + len(reason))
+				binary.BigEndian.PutUint16(frame[2:4], 4401)
+				copy(frame[4:], reason)
+				_, _ = conn.Write(frame)
+			}(c)
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err = ConnectWorker(ctx, PullConfig{
+		URL:                 "http://" + ln.Addr().String(),
+		Pool:                "rev-close",
+		Revision:            "v42",
+		ReconnectMinBackoff: 20 * time.Millisecond,
+		ReconnectMaxBackoff: 50 * time.Millisecond,
+	}, svc)
+	var pe *PullError
+	if !errors.As(err, &pe) || pe.Code != PullErrorRejected || pe.Status != 4401 || pe.Body != "key revoked" {
+		t.Fatalf("expected fatal PullError 4401 'key revoked', got %#v", err)
+	}
+	if upgrades.Load() != 1 {
+		t.Fatalf("expected 1 upgrade (no reconnect on 4401), got %d", upgrades.Load())
+	}
+	if q, _ := seenQuery.Load().(string); !strings.Contains(q, "revision=v42") {
+		t.Fatalf("expected revision=v42 in query, got %q", q)
+	}
+}

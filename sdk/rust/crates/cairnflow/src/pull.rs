@@ -60,6 +60,7 @@ pub struct WorkerOptions {
     pub pool: String,
     pub api_key: Option<String>,
     pub tenant: Option<String>,
+    pub revision: Option<String>,
     pub activate: bool,
     pub max_concurrency: u32,
     pub reconnect_min_backoff: Duration,
@@ -69,11 +70,19 @@ pub struct WorkerOptions {
 
 impl WorkerOptions {
     /// Creates options for the named worker pool (`pull://<pool>`).
+    ///
+    /// Automatically reads `CAIRNFLOW_WORKER_REVISION` from the environment as the default
+    /// `revision` tag when present and non-empty.
     pub fn new(pool: impl Into<String>) -> Self {
+        let revision = std::env::var("CAIRNFLOW_WORKER_REVISION")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
         Self {
             pool: pool.into(),
             api_key: None,
             tenant: None,
+            revision,
             activate: true,
             max_concurrency: 100,
             reconnect_min_backoff: Duration::from_millis(250),
@@ -89,6 +98,16 @@ impl WorkerOptions {
 
     pub fn tenant(mut self, tenant: impl Into<String>) -> Self {
         self.tenant = Some(tenant.into());
+        self
+    }
+
+    pub fn revision(mut self, revision: impl Into<String>) -> Self {
+        let trimmed = revision.into().trim().to_string();
+        self.revision = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        };
         self
     }
 
@@ -126,7 +145,7 @@ impl Endpoint {
 impl PullWorker {
     pub fn new(endpoint: Endpoint, server_url: impl Into<String>, opts: WorkerOptions) -> Self {
         Self {
-            endpoint,
+            endpoint: endpoint.with_pull_defaults(),
             server_url: server_url.into(),
             opts,
         }
@@ -240,7 +259,8 @@ impl PullWorker {
                 let ep = ep.clone();
                 async move { Ok::<_, Infallible>(ep.handle_hyper(req).await) }
             });
-            let io = TokioIo::new(ClientWsByteStream::new(ws));
+            let close_info = std::sync::Arc::new(std::sync::Mutex::new(None::<(u16, String)>));
+            let io = TokioIo::new(ClientWsByteStream::new(ws, close_info.clone()));
             let mut h2 = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
             h2.timer(TokioTimer::new())
                 .max_concurrent_streams(self.opts.max_concurrency)
@@ -260,6 +280,14 @@ impl PullWorker {
                 res = &mut conn => {
                     if let Err(e) = res {
                         tracing::debug!(pool = %self.opts.pool, error = %e, "pull worker tunnel ended");
+                    }
+                    if let Some((code, reason)) = close_info.lock().unwrap().clone() {
+                        if matches!(code, 4401 | 4403 | 4410) {
+                            return Err(PullError::Rejected {
+                                status: code,
+                                body: reason,
+                            });
+                        }
                     }
                     if connected_at.elapsed() >= HEALTHY_SESSION_MIN {
                         attempt = 1;
@@ -321,6 +349,18 @@ fn build_worker_ws_url(server_url: &str, opts: &WorkerOptions) -> Result<String,
     } else {
         format!("{trimmed_path}/workers/connect")
     };
+    if let Some(ref rev) = opts.revision {
+        if rev.is_empty()
+            || rev.len() > 128
+            || !rev
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return Err(PullError::InvalidConfig(
+                "revision must be 1..=128 ASCII characters in [A-Za-z0-9._-]".into(),
+            ));
+        }
+    }
     url.set_path(&next_path);
     {
         let mut q = url.query_pairs_mut();
@@ -328,6 +368,9 @@ fn build_worker_ws_url(server_url: &str, opts: &WorkerOptions) -> Result<String,
         q.append_pair("activate", if opts.activate { "true" } else { "false" });
         if let Some(ref tenant) = opts.tenant {
             q.append_pair("tenant", tenant);
+        }
+        if let Some(ref rev) = opts.revision {
+            q.append_pair("revision", rev);
         }
     }
     Ok(url.into())
@@ -396,14 +439,19 @@ struct ClientWsByteStream {
     ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
     read_buf: Bytes,
     eof: bool,
+    close_info: std::sync::Arc<std::sync::Mutex<Option<(u16, String)>>>,
 }
 
 impl ClientWsByteStream {
-    fn new(ws: WebSocketStream<MaybeTlsStream<TcpStream>>) -> Self {
+    fn new(
+        ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
+        close_info: std::sync::Arc<std::sync::Mutex<Option<(u16, String)>>>,
+    ) -> Self {
         Self {
             ws,
             read_buf: Bytes::new(),
             eof: false,
+            close_info,
         }
     }
 }
@@ -447,7 +495,13 @@ impl AsyncRead for ClientWsByteStream {
                     }
                     return Poll::Ready(Ok(()));
                 }
-                Poll::Ready(Some(Ok(WsMessage::Close(_)))) => {
+                Poll::Ready(Some(Ok(WsMessage::Close(frame)))) => {
+                    if let Some(cf) = frame {
+                        let mut guard = self.close_info.lock().unwrap();
+                        if guard.is_none() {
+                            *guard = Some((u16::from(cf.code), cf.reason.to_string()));
+                        }
+                    }
                     self.eof = true;
                     return Poll::Ready(Ok(()));
                 }
@@ -532,6 +586,36 @@ mod tests {
         assert!(
             build_worker_ws_url("https://api.example.com", &WorkerOptions::new("bad/pool"))
                 .is_err()
+        );
+        let with_rev = WorkerOptions::new("orders-1").revision("sha-abc");
+        assert_eq!(
+            build_worker_ws_url("https://api.example.com", &with_rev).unwrap(),
+            "wss://api.example.com/workers/connect?pool=orders-1&activate=true&revision=sha-abc"
+        );
+        assert!(build_worker_ws_url(
+            "https://api.example.com",
+            &WorkerOptions::new("orders-1").revision("bad/rev"),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn pull_worker_defaults_to_bidi_without_breaking_explicit_rr() {
+        let svc = crate::service::ServiceBuilder::new("S")
+            .handler_no_input("h", |_| async { Ok("ok".to_string()) })
+            .build();
+        let default_ep = Endpoint::builder().bind(svc.clone()).build().unwrap();
+        assert!(
+            !default_ep.is_bidi(),
+            "HTTP push default remains REQUEST_RESPONSE"
+        );
+        let pull_ep = default_ep.with_pull_defaults();
+        assert!(pull_ep.is_bidi(), "pull worker defaults to BIDI_STREAM");
+
+        let explicit_rr = Endpoint::builder().bind(svc).bidi(false).build().unwrap();
+        assert!(
+            !explicit_rr.with_pull_defaults().is_bidi(),
+            "explicit bidi(false) is preserved"
         );
     }
 }

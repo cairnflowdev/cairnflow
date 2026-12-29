@@ -92,12 +92,19 @@ def build_worker_ws_url(
     pool: str,
     activate: bool = True,
     tenant: str | None = None,
+    revision: str | None = None,
 ) -> str:
     """Validates inputs and builds the ``ws://`` or ``wss://`` URL for ``GET /workers/connect``."""
     if not _POOL_RE.match(pool):
         raise PullWorkerError(
             "INVALID_CONFIG",
             "pool name must be 1..=128 ASCII characters in [A-Za-z0-9._-]",
+        )
+    rev = revision.strip() if revision is not None else None
+    if rev and not _POOL_RE.match(rev):
+        raise PullWorkerError(
+            "INVALID_CONFIG",
+            "revision must be 1..=128 ASCII characters in [A-Za-z0-9._-]",
         )
     trimmed_url = server_url.strip()
     if _has_control_or_space(trimmed_url):
@@ -138,6 +145,8 @@ def build_worker_ws_url(
         params.append(("activate", "false"))
     if tenant:
         params.append(("tenant", tenant))
+    if rev:
+        params.append(("revision", rev))
     query = urllib.parse.urlencode(params)
     return urllib.parse.urlunsplit((ws_scheme, host_netloc, next_path, query, ""))
 
@@ -465,6 +474,22 @@ async def _ws_pump_incoming(
                     if length == 1:
                         ws_writer.send_close(1002)
                         return "invalid 1-byte WebSocket close frame"
+                    if length >= 2:
+                        (code,) = struct.unpack("!H", payload[:2])
+                        close_reason = payload[2:].decode("utf-8", errors="replace")
+                        ws_writer.send_close(1000)
+                        if code in (4401, 4403, 4410):
+                            raise PullWorkerError(
+                                "REJECTED",
+                                f"server closed pull worker with code {code}: {close_reason}",
+                                status=code,
+                                body=close_reason,
+                            )
+                        return (
+                            f"server closed WebSocket ({code}: {close_reason})"
+                            if close_reason
+                            else "server closed WebSocket"
+                        )
                     ws_writer.send_close(1000)
                     return "server closed WebSocket"
                 if opcode == 0x9:  # Ping -> Pong
@@ -686,14 +711,25 @@ class PullWorker:
                     return
 
                 stop_wait.cancel()
+                fatal_close: PullWorkerError | None = None
                 if pump_task in done and not pump_task.cancelled():
-                    reason = pump_task.result()
+                    try:
+                        reason = pump_task.result()
+                    except PullWorkerError as e:
+                        fatal_close = e
+                        reason = str(e)
                 else:
                     pump_task.cancel()
                 h2_task.cancel()
                 await asyncio.gather(pump_task, h2_task, return_exceptions=True)
                 ws_writer.close()
                 await ws_writer.wait_closed()
+
+                if fatal_close is not None:
+                    self._fatal = fatal_close
+                    if self._on_disconnect is not None:
+                        self._on_disconnect(reason, None)
+                    raise fatal_close
 
                 if self._stop.is_set():
                     if self._on_disconnect is not None:
@@ -720,6 +756,7 @@ async def connect_worker(
     pool: str,
     api_key: str | None = None,
     tenant: str | None = None,
+    revision: str | None = None,
     activate: bool = True,
     max_concurrency: int = 100,
     reconnect_min_backoff: float = 0.25,
@@ -734,14 +771,13 @@ async def connect_worker(
     """Connects services outbound to Cairnflow's ``GET /workers/connect`` (RFC 0009).
 
     Defaults ``protocol_mode`` to ``'BIDI_STREAM'`` when passing raw ``services`` (pull tunnels
-    carry HTTP/2 natively with no TLS proxy buffering). Requires the ``h2`` extra
-    (``pip install 'cairnflow[bidi]'``).
+    carry HTTP/2 natively with no TLS proxy buffering).
     """
-    # Fail fast with a clear ImportError if the optional `h2` dependency is missing.
     from ._h2 import _Session as _check_h2  # noqa: F401
 
     _validate_api_key(api_key)
-    ws_url = build_worker_ws_url(url, pool=pool, activate=activate, tenant=tenant)
+    eff_rev = revision if revision is not None else (os.environ.get("CAIRNFLOW_WORKER_REVISION") or "").strip() or None
+    ws_url = build_worker_ws_url(url, pool=pool, activate=activate, tenant=tenant, revision=eff_rev)
     if isinstance(services, Endpoint):
         endpoint = services
     else:
