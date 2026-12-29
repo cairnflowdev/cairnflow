@@ -316,7 +316,6 @@ func TestEndpointRequestIdentity(t *testing.T) {
 }
 
 func TestAuthBeforeRouteAndWireVersion(t *testing.T) {
-	t.Skip("red until M4a.1")
 	key := newSigner(t)
 	svc := NewService("Echo", Handler("hello", NoInput(func(Context) (string, error) {
 		return "hi", nil

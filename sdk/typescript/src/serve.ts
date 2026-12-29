@@ -614,19 +614,24 @@ export function attachH2(
       return;
     }
 
-    const handler = core.route(bare, method);
-    if (handler === undefined) {
+    if (!core.isInvokePath(bare, method)) {
       if (!respondIfOpen(stream, { ":status": 404, "content-type": "application/json" })) return;
       stream.end(JSON.stringify({ error: `no route for ${method} ${path}` }));
       return;
     }
 
-    // Identity headers are verified at once (signature, path, expiry); `jti` is compared
-    // with `Start` when the first frame arrives — see [`JtiGate`].
+    // Identity headers are verified at once (signature, path, expiry) BEFORE route lookup
+    // or wire-version checks; `jti` is compared with `Start` when the first frame arrives.
     void checkIdentity(verifier, headerOf(headers), bare, () => true, h2Bound(headers)).then((id) => {
       if (!id.ok) {
         if (!respondIfOpen(stream, { ":status": 401, "content-type": "application/json" })) return;
         stream.end(JSON.stringify({ error: id.why }));
+        return;
+      }
+      const handler = core.route(bare, method);
+      if (handler === undefined) {
+        if (!respondIfOpen(stream, { ":status": 404, "content-type": "application/json" })) return;
+        stream.end(JSON.stringify({ error: `no route for ${method} ${path}` }));
         return;
       }
       // One JWT, one stream: keyed by its signature (the third part).

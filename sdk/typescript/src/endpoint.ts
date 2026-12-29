@@ -598,6 +598,11 @@ export class EndpointCore {
     return `the runtime speaks wire v${asked}, this SDK supports up to v${this.maxWire}; register the deployment again`;
   }
 
+  /** Whether `method path` matches the `/invoke/{service}/{handler}` shape. */
+  isInvokePath(path: string, method: string): boolean {
+    return method === "POST" && /^\/invoke\/([^/]+)\/([^/]+)$/.test(path);
+  }
+
   /** Handler for `POST /invoke/{service}/{handler}`, with its declared log level. */
   route(path: string, method: string): AnyHandler | undefined {
     const m = /^\/invoke\/([^/]+)\/([^/]+)$/.exec(path);
@@ -642,14 +647,16 @@ export class EndpointCore {
       if (!id.ok) return jsonAnswer(401, { error: id.why });
       return jsonAnswer(200, this.manifest(), DISCOVERY_V1);
     }
-    const handler = this.route(route, method);
-    if (handler !== undefined) {
-      const tooNew = this.tooNew(header("content-type"));
-      if (tooNew !== undefined) return jsonAnswer(415, { error: tooNew });
-      // Header signature **before** reading the body: a stranger cannot push a body
-      // of any size into the endpoint's RAM. The body (`bsh`, `jti`) is checked afterwards.
+    if (this.isInvokePath(route, method)) {
+      // Authenticate BEFORE wire-version or route lookup so unauthenticated callers
+      // cannot enumerate services/handlers or probe supported wire versions, and cannot
+      // push a request body into RAM. The body (`bsh`, `jti`) is checked afterwards.
       const pre = await checkIdentity(this.verifier, header, signedPath, () => true, this.bound(header));
       if (!pre.ok) return jsonAnswer(401, { error: pre.why });
+      const tooNew = this.tooNew(header("content-type"));
+      if (tooNew !== undefined) return jsonAnswer(415, { error: tooNew });
+      const handler = this.route(route, method);
+      if (handler === undefined) return jsonAnswer(404, { error: `no route for ${method} ${route}` });
       const declared = Number(header("content-length") ?? Number.NaN);
       if (Number.isFinite(declared) && declared > MAX_REQUEST_BODY) {
         return jsonAnswer(413, { error: `body exceeds ${MAX_REQUEST_BODY} bytes` });

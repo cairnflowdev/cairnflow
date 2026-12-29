@@ -714,12 +714,11 @@ fn p1_1_replay_and_segment_caches_handle_churn_cleanly() {
 }
 
 #[test]
-#[ignore = "red until M4a.1"]
 fn m4a1_artifact_ref_json_parity() {
     let sha = "a".repeat(64);
     let r = cairnflow::ArtifactRef {
         sha256: sha.clone(),
-        bytes: 42,
+        size: 42,
         content_type: "text/plain".to_string(),
     };
     let val = serde_json::to_value(&r).unwrap();
@@ -731,6 +730,14 @@ fn m4a1_artifact_ref_json_parity() {
             "contentType": "text/plain",
         })
     );
+    // Backward-compatible deserialization for legacy `bytes` or snake_case `content_type`.
+    let legacy: cairnflow::ArtifactRef = serde_json::from_value(serde_json::json!({
+        "sha256": sha,
+        "bytes": 42,
+        "content_type": "text/plain",
+    }))
+    .unwrap();
+    assert_eq!(legacy, r);
 }
 
 // ── P1-5: Generic macro impl & 3-arm select! ─────────────────────────────

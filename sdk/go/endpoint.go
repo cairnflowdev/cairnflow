@@ -535,28 +535,32 @@ func (e *endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == http.MethodPost {
-		if svc, h, ok := e.route(path); ok {
-			e.invoke(w, r, svc, h)
+		if svcName, hName, ok := parseInvokePath(path); ok {
+			e.invoke(w, r, svcName, hName)
 			return
 		}
 	}
 	writeError(w, http.StatusNotFound, "no route for "+r.Method+" "+path)
 }
 
-func (e *endpoint) route(path string) (*ServiceDef, *HandlerDef, bool) {
+func parseInvokePath(path string) (string, string, bool) {
 	rest, ok := strings.CutPrefix(path, "/invoke/")
 	if !ok {
-		return nil, nil, false
+		return "", "", false
 	}
 	parts := strings.Split(rest, "/")
 	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-		return nil, nil, false
+		return "", "", false
 	}
 	svcName, err1 := url.PathUnescape(parts[0])
 	hName, err2 := url.PathUnescape(parts[1])
 	if err1 != nil || err2 != nil {
-		return nil, nil, false
+		return "", "", false
 	}
+	return svcName, hName, true
+}
+
+func (e *endpoint) lookup(svcName, hName string) (*ServiceDef, *HandlerDef, bool) {
 	svc, ok := e.byName[svcName]
 	if !ok {
 		return nil, nil, false
@@ -565,8 +569,16 @@ func (e *endpoint) route(path string) (*ServiceDef, *HandlerDef, bool) {
 	return svc, h, ok
 }
 
-// invoke runs one REQUEST_RESPONSE turn.
-func (e *endpoint) invoke(w http.ResponseWriter, r *http.Request, svc *ServiceDef, h *HandlerDef) {
+// invoke runs one REQUEST_RESPONSE turn (or dispatches to BIDI_STREAM over HTTP/2).
+func (e *endpoint) invoke(w http.ResponseWriter, r *http.Request, svcName, hName string) {
+	signed := signedPath(r)
+	// Authenticate BEFORE wire-version or route lookup so unauthenticated callers
+	// cannot enumerate services/handlers, probe wire versions, or push bodies into memory.
+	claims, err := identity.Check(e.verifier, r.Header.Get, signed, func(string) bool { return true }, e.bound(r), time.Now())
+	if err != nil {
+		writeError(w, http.StatusUnauthorized, err.Error())
+		return
+	}
 	asked := wireVersionOf(r.Header.Get("Content-Type"))
 	if asked > e.cfg.maxWire {
 		// The deployment settled on a version this build does not speak (the process was
@@ -576,15 +588,13 @@ func (e *endpoint) invoke(w http.ResponseWriter, r *http.Request, svc *ServiceDe
 			"the runtime speaks wire v%d, this SDK supports up to v%d; register the deployment again", asked, e.cfg.maxWire))
 		return
 	}
-	if e.cfg.bidi && r.ProtoMajor >= 2 {
-		e.stream(w, r, svc, h, min(asked, e.cfg.maxWire))
+	svc, h, ok := e.lookup(svcName, hName)
+	if !ok {
+		writeError(w, http.StatusNotFound, "no route for "+r.Method+" "+r.URL.EscapedPath())
 		return
 	}
-	signed := signedPath(r)
-	// The header signature before reading the body: a stranger cannot push a body of any
-	// size into memory. The jti and bsh are checked against the body afterwards.
-	if _, err := identity.Check(e.verifier, r.Header.Get, signed, func(string) bool { return true }, e.bound(r), time.Now()); err != nil {
-		writeError(w, http.StatusUnauthorized, err.Error())
+	if e.cfg.bidi && r.ProtoMajor >= 2 {
+		e.stream(w, r, svc, h, min(asked, e.cfg.maxWire), claims)
 		return
 	}
 	if r.ContentLength > maxRequestBody {

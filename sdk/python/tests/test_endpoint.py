@@ -337,7 +337,6 @@ class UnverifiedTest(unittest.IsolatedAsyncioTestCase):
 
 
 class CrossSdkParityTest(unittest.IsolatedAsyncioTestCase):
-    @unittest.skip("red until M4a.1")
     def test_artifact_ref_json_parity(self) -> None:
         from dataclasses import dataclass
         from cairnflow import ArtifactRef
@@ -366,7 +365,6 @@ class CrossSdkParityTest(unittest.IsolatedAsyncioTestCase):
             ref,
         )
 
-    @unittest.skip("red until M4a.1")
     async def test_auth_before_route_and_wire_version(self) -> None:
         rt = Signer()
         ep = Endpoint([svc], identity_keys=[rt.kid])

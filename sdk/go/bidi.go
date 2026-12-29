@@ -20,25 +20,18 @@ import (
 
 // stream serves one BIDI_STREAM invocation: an HTTP/2 stream that stays open across turns
 // (docs/protocol-v1.md §4, "Turns on one stream").
-func (e *endpoint) stream(w http.ResponseWriter, r *http.Request, svc *ServiceDef, h *HandlerDef, wireVersion int) {
-	// Request identity: the headers now (signature, path, expiry, host). One JWT opens one
-	// stream, keyed by its signature: only the turn-opening body is bound to it, so a
-	// second stream with the same JWT could carry a forged continuation. The jti and the
+func (e *endpoint) stream(w http.ResponseWriter, r *http.Request, svc *ServiceDef, h *HandlerDef, wireVersion int, claims *identity.Claims) {
+	// Request identity headers were already verified in invoke (signature, path, expiry, host).
+	// One JWT opens one stream, keyed by its signature: only the turn-opening body is bound to it,
+	// so a second stream with the same JWT could carry a forged continuation. The jti and the
 	// body hash are checked when Start and the replayed entries arrive, after the response
 	// headers went out.
-	var claims *identity.Claims
-	if e.verifier != nil {
-		c, err := identity.Check(e.verifier, r.Header.Get, signedPath(r), func(string) bool { return true }, e.bound(r), time.Now())
-		if err != nil {
-			writeError(w, http.StatusUnauthorized, err.Error())
-			return
-		}
+	if e.verifier != nil && claims != nil {
 		token := r.Header.Get(identity.JWTHeader)
-		if !e.used.Claim(token[strings.LastIndexByte(token, '.')+1:], c.Exp, time.Now()) {
+		if !e.used.Claim(token[strings.LastIndexByte(token, '.')+1:], claims.Exp, time.Now()) {
 			writeError(w, http.StatusUnauthorized, "this request identity token has already opened a stream")
 			return
 		}
-		claims = c
 	}
 	gzipped := false
 	if enc := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Encoding"))); enc != "" && enc != "identity" {
