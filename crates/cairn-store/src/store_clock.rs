@@ -72,13 +72,15 @@ impl Default for StoreClockConfig {
 }
 
 /// One sample: the store's `Date` stamp (`store`, since `UNIX_EPOCH`, resolution `res`)
-/// stamped inside the `[sent, recv]` interval of our monotonic clock.
+/// stamped inside the `[sent, recv]` interval of our monotonic clock, together with our
+/// node's wall clock (`local_wall`, since `UNIX_EPOCH`) at `recv`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sample {
     pub store: Duration,
     pub res: Duration,
     pub sent: Instant,
     pub recv: Instant,
+    pub local_wall: Duration,
 }
 
 /// Rate of the node's monotonic clock relative to the store clock, with bounds:
@@ -177,6 +179,25 @@ impl StoreClock {
     /// Records a sample (dropped if [`StoreClockConfig::sample_every`] has not passed
     /// since the previous sample, or the request exceeded [`StoreClockConfig::max_rtt`]).
     pub fn record(&self, store: Duration, res: Duration, sent: Instant, recv: Instant) {
+        self.record_with_wall(
+            store,
+            res,
+            sent,
+            recv,
+            Duration::from_millis(crate::entropy::now_ms()),
+        );
+    }
+
+    /// Like [`Self::record`], supplying the node's wall clock timestamp (`local_wall`,
+    /// since `UNIX_EPOCH`) explicitly — used by tests to inject wall-clock skew.
+    pub fn record_with_wall(
+        &self,
+        store: Duration,
+        res: Duration,
+        sent: Instant,
+        recv: Instant,
+        local_wall: Duration,
+    ) {
         let cfg = &self.0.cfg;
         if recv < sent || recv - sent > cfg.max_rtt {
             return;
@@ -202,6 +223,7 @@ impl StoreClock {
             res,
             sent,
             recv,
+            local_wall,
         });
         // Keep enough for one window, plus one window so the oldest sample always remains.
         let keep = cfg.window * 2;
@@ -211,6 +233,30 @@ impl StoreClock {
         {
             s.pop_front();
         }
+    }
+
+    /// Certain lower bound on `|local_wall - store_wall|` from the newest sample in
+    /// [`StoreClockConfig::window`], accounting for the `Date` header resolution (`res`) and
+    /// request RTT. Returns `None` when no recent sample exists (non-HTTP store or stale).
+    pub fn wall_offset_abs(&self) -> Option<Duration> {
+        let cfg = &self.0.cfg;
+        let now = self.now();
+        let s = self.0.samples.lock().ok()?;
+        let j = *s.back()?;
+        if now.saturating_duration_since(j.recv) > cfg.window {
+            return None;
+        }
+        let rtt = j.recv.saturating_duration_since(j.sent);
+        let lo = j.store.saturating_sub(rtt);
+        let hi = j.store.saturating_add(j.res).saturating_add(rtt);
+        let skew = if j.local_wall > hi {
+            j.local_wall - hi
+        } else if j.local_wall < lo {
+            lo - j.local_wall
+        } else {
+            Duration::ZERO
+        };
+        Some(skew)
     }
 
     /// Rate over a pair of samples: the newest one and the oldest one still in the
@@ -356,6 +402,45 @@ impl HttpService for DateSampler {
     }
 }
 
+/// SlateDB [`slatedb::GcFilter`] that pauses GC object deletions whenever the node's
+/// wall clock diverges from the object store's `Date` header by more than `max_skew`
+/// (`gc_min_age / 4`).
+#[derive(Clone, Debug)]
+pub struct ClockSkewGcFilter {
+    clock: StoreClock,
+    max_skew: Duration,
+}
+
+impl ClockSkewGcFilter {
+    pub fn new(clock: StoreClock, max_skew: Duration) -> Self {
+        Self { clock, max_skew }
+    }
+}
+
+#[async_trait::async_trait]
+impl slatedb::GcFilter for ClockSkewGcFilter {
+    async fn filter(
+        &self,
+        candidates: std::collections::HashSet<slatedb_common::ObjectMetadata>,
+    ) -> std::collections::HashSet<slatedb_common::ObjectMetadata> {
+        if self.max_skew.is_zero() || candidates.is_empty() {
+            return candidates;
+        }
+        if let Some(skew) = self.clock.wall_offset_abs() {
+            if skew > self.max_skew {
+                tracing::warn!(
+                    skew_ms = skew.as_millis() as u64,
+                    max_skew_ms = self.max_skew.as_millis() as u64,
+                    suppressed = candidates.len(),
+                    "pausing SlateDB GC: node wall clock skew against store Date exceeds gc_min_age / 4"
+                );
+                return std::collections::HashSet::new();
+            }
+        }
+        candidates
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use {super::*, crate::clock::ManualClock};
@@ -399,6 +484,7 @@ mod tests {
             res: Duration::from_secs(1),
             sent,
             recv: sent + Duration::from_millis(rtt_ms),
+            local_wall: Duration::from_secs_f64(store_s),
         }
     }
 
@@ -517,5 +603,87 @@ mod tests {
         assert!(r.span <= cfg.window, "{r:?}");
         manual.advance(cfg.window * 2);
         assert_eq!(c.rate(), None, "sample is stale");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wall_offset_abs_and_gc_filter_pause_on_skew() {
+        use {
+            chrono::{DateTime, Utc},
+            slatedb::GcFilter,
+            slatedb_common::ObjectMetadata,
+            std::collections::HashSet,
+        };
+        let manual = Arc::new(ManualClock::new(0));
+        let cfg = StoreClockConfig {
+            window: Duration::from_secs(60),
+            sample_every: Duration::from_secs(1),
+            max_rtt: Duration::from_secs(2),
+            ..StoreClockConfig::default()
+        };
+        let clock = StoreClock::new(manual.clone(), cfg);
+        let filter = ClockSkewGcFilter::new(clock.clone(), Duration::from_secs(75));
+        let meta = ObjectMetadata {
+            location: slatedb::object_store::path::Path::from("ranges/0/compacted/1.sst"),
+            last_modified: DateTime::<Utc>::UNIX_EPOCH,
+            size: 128,
+            e_tag: None,
+            version: None,
+        };
+        let candidates: HashSet<_> = [meta.clone()].into_iter().collect();
+
+        // No samples yet ⇒ GC allowed.
+        assert_eq!(clock.wall_offset_abs(), None);
+        assert_eq!(filter.filter(candidates.clone()).await.len(), 1);
+
+        // Local wall within store [S, S + 1s + rtt] ⇒ 0 skew, GC allowed.
+        let sent = clock.now();
+        let recv = sent + Duration::from_millis(50);
+        clock.record_with_wall(
+            Duration::from_secs(1_000_000),
+            Duration::from_secs(1),
+            sent,
+            recv,
+            Duration::from_secs(1_000_000) + Duration::from_millis(500),
+        );
+        assert_eq!(clock.wall_offset_abs(), Some(Duration::ZERO));
+        assert_eq!(filter.filter(candidates.clone()).await.len(), 1);
+
+        // Local wall skewed +120s ahead (> 75s limit) ⇒ GC paused (empty set).
+        manual.advance(Duration::from_secs(2));
+        let sent2 = clock.now();
+        let recv2 = sent2 + Duration::from_millis(20);
+        clock.record_with_wall(
+            Duration::from_secs(1_000_002),
+            Duration::from_secs(1),
+            sent2,
+            recv2,
+            Duration::from_secs(1_000_122),
+        );
+        let skew = clock.wall_offset_abs().expect("recent sample");
+        assert!(skew > Duration::from_secs(115), "skew={skew:?}");
+        assert!(filter.filter(candidates.clone()).await.is_empty());
+
+        // Local wall skewed -120s behind (> 75s limit) ⇒ GC also paused.
+        manual.advance(Duration::from_secs(2));
+        let sent3 = clock.now();
+        let recv3 = sent3 + Duration::from_millis(20);
+        clock.record_with_wall(
+            Duration::from_secs(1_000_004),
+            Duration::from_secs(1),
+            sent3,
+            recv3,
+            Duration::from_secs(999_884),
+        );
+        let skew_behind = clock.wall_offset_abs().expect("recent sample");
+        assert!(
+            skew_behind > Duration::from_secs(115),
+            "skew={skew_behind:?}"
+        );
+        assert!(filter.filter(candidates.clone()).await.is_empty());
+
+        // Sample becomes stale (> window) ⇒ returns None (GC not wedged forever).
+        manual.advance(cfg.window * 2);
+        assert_eq!(clock.wall_offset_abs(), None);
+        assert_eq!(filter.filter(candidates).await.len(), 1);
     }
 }

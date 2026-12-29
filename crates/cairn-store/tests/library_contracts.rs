@@ -2456,7 +2456,6 @@ async fn prefix_bloom_skips_unrelated_l0_ssts_on_scan_prefix() -> Result<()> {
 /// node's SlateDB GarbageCollector to delete recent manifests/SSTs or expire active checkpoints
 /// early (M1.2: GC and boundary_trust_window must run on the node's own clock, not FloorClock).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "red until M1.2"]
 async fn floor_clock_failover_does_not_accelerate_gc_or_freeze_boundary_trust() -> Result<()> {
     use {
         chrono::{DateTime, Duration as ChronoDuration, Utc},
@@ -2598,5 +2597,102 @@ async fn floor_clock_failover_does_not_accelerate_gc_or_freeze_boundary_trust() 
             "recent compacted SST {s} (< 5s old, gc_min_age=300s) was prematurely deleted by GC!"
         );
     }
+
+    // 4. Verify boundary_trust_window expires on real node_clock even while FloorClock is
+    //    pinned +1h ahead: with gc_min_age=100ms (trust window = 50ms) and manifest poll =
+    //    120ms, each manifest poll must exceed the 50ms trust window and re-GET `manifest.boundary`.
+    let boundary_gets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let bg_counter = Arc::clone(&boundary_gets);
+    #[derive(Debug)]
+    struct BoundaryCounter {
+        inner: Arc<dyn ObjectStore>,
+        gets: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl std::fmt::Display for BoundaryCounter {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "BoundaryCounter")
+        }
+    }
+    #[async_trait::async_trait]
+    impl ObjectStore for BoundaryCounter {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: slatedb::object_store::PutPayload,
+            opts: slatedb::object_store::PutOptions,
+        ) -> slatedb::object_store::Result<slatedb::object_store::PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: slatedb::object_store::PutMultipartOptions,
+        ) -> slatedb::object_store::Result<Box<dyn slatedb::object_store::MultipartUpload>>
+        {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: slatedb::object_store::GetOptions,
+        ) -> slatedb::object_store::Result<slatedb::object_store::GetResult> {
+            if location.as_ref().ends_with("manifest.boundary") {
+                self.gets.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            self.inner.get_opts(location, options).await
+        }
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<'static, slatedb::object_store::Result<Path>>,
+        ) -> futures::stream::BoxStream<'static, slatedb::object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> futures::stream::BoxStream<
+            'static,
+            slatedb::object_store::Result<slatedb::object_store::ObjectMeta>,
+        > {
+            self.inner.list(prefix)
+        }
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> slatedb::object_store::Result<slatedb::object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: slatedb::object_store::CopyOptions,
+        ) -> slatedb::object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+    let counted: Arc<dyn ObjectStore> = Arc::new(BoundaryCounter {
+        inner: Arc::clone(&raw),
+        gets: bg_counter,
+    });
+    let fast_trust_polls = cairn_store::PollIntervals {
+        gc: Duration::from_secs(60),
+        gc_min_age: Duration::from_millis(100), // boundary_trust_window = 50ms
+        compactor: Duration::from_millis(120),
+        compaction_worker: Duration::from_secs(60),
+        manifest: Duration::from_millis(120),
+        ..cairn_store::DEFAULT_POLLS
+    };
+    let counted_stores = ObjectStores::single(StoreLocation::from_store(counted, "", "memory://"))
+        .with_polls(fast_trust_polls);
+    let db2 = counted_stores.open_db(0).await?;
+    let after_open = boundary_gets.load(std::sync::atomic::Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    let after_polls = boundary_gets.load(std::sync::atomic::Ordering::Relaxed);
+    db2.close().await?;
+    ensure!(
+        after_polls > after_open,
+        "boundary_trust_window froze under +1h FloorClock: manifest.boundary GETs stayed at {after_open}"
+    );
     Ok(())
 }
