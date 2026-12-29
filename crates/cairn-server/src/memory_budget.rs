@@ -17,13 +17,13 @@ pub const AUTO_RAM_PERCENT: u64 = 70;
 ///
 /// | Subsystem | Share |
 /// |---|---:|
-/// | SlateDB shared Foyer cache (block + SST metadata) | 40% |
+/// | SlateDB shared Foyer cache (block + SST metadata) | 32% |
 /// | Replay RAM budget (`ReplayBudget::NODE`) | 20% |
+/// | Node-wide unflushed memtable budget | 13% |
 /// | StreamHub RAM (`StreamConfig::node_ram`) | 10% |
 /// | Shared `ArtifactCache` | 10% |
 /// | Shared `ValueStore` segment cache | 10% |
 /// | Shared `QueueChunkCache` | 5% |
-/// | Node-wide unflushed memtable budget | 5% |
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MemoryBudget {
     pub total_bytes: u64,
@@ -47,7 +47,7 @@ impl MemoryBudget {
         let artifact_cache_bytes = pct(10);
         let value_cache_bytes = pct(10);
         let queue_cache_bytes = pct(5);
-        let unflushed_memtable_bytes = pct(5);
+        let unflushed_memtable_bytes = pct(13);
         // Assign any sub-100-byte integer-division remainder to the primary DB cache so
         // the seven slices always sum to `total_bytes` exactly.
         let db_cache_bytes = total.saturating_sub(
@@ -78,7 +78,7 @@ impl MemoryBudget {
         Self::from_bytes(target.max(MIN_MEMORY_BUDGET_BYTES))
     }
 
-    /// Per-range `Settings::max_unflushed_bytes` derived from the 5% node-wide
+    /// Per-range `Settings::max_unflushed_bytes` derived from the 13% node-wide
     /// unflushed memtable share and the expected number of active ranges on this node,
     /// clamped to `[8 MiB, 128 MiB]`.
     pub fn per_range_max_unflushed_bytes(&self, expected_ranges: usize) -> u64 {
@@ -210,14 +210,14 @@ mod tests {
             + b.queue_cache_bytes
             + b.unflushed_memtable_bytes;
         assert_eq!(sum, b.total_bytes);
-        assert!(b.db_cache_bytes >= (2 << 30) * 40 / 100);
-        assert!(b.db_cache_bytes <= (2 << 30) * 40 / 100 + 10);
+        assert!(b.db_cache_bytes >= (2 << 30) * 32 / 100);
+        assert!(b.db_cache_bytes <= (2 << 30) * 32 / 100 + 10);
         assert_eq!(b.replay_ram_bytes, (2 << 30) * 20 / 100);
         assert_eq!(b.stream_ram_bytes, (2 << 30) * 10 / 100);
         assert_eq!(b.artifact_cache_bytes, (2 << 30) * 10 / 100);
         assert_eq!(b.value_cache_bytes, (2 << 30) * 10 / 100);
         assert_eq!(b.queue_cache_bytes, (2 << 30) * 5 / 100);
-        assert_eq!(b.unflushed_memtable_bytes, (2 << 30) * 5 / 100);
+        assert_eq!(b.unflushed_memtable_bytes, (2 << 30) * 13 / 100);
     }
 
     #[test]
@@ -259,14 +259,13 @@ mod tests {
     #[test]
     fn per_range_memtable_clamps_reasonably() {
         let small = MemoryBudget::from_bytes(1 << 30);
-        assert_eq!(small.per_range_max_unflushed_bytes(16), 8 << 20);
-        assert_eq!(small.per_range_max_unflushed_bytes(1), (1 << 30) * 5 / 100);
+        assert_eq!(small.per_range_max_unflushed_bytes(32), 8 << 20);
+        assert_eq!(small.per_range_max_unflushed_bytes(1), 128 << 20);
         let huge = MemoryBudget::from_bytes(64 << 30);
         assert_eq!(huge.per_range_max_unflushed_bytes(1), 128 << 20);
     }
 
     #[test]
-    #[ignore = "red until M1.4a"]
     fn rebalanced_budget_gives_13_percent_to_memtable_and_32_percent_to_db_cache() {
         let b = MemoryBudget::from_bytes(2 << 30);
         assert_eq!(b.unflushed_memtable_bytes, (2 << 30) * 13 / 100);

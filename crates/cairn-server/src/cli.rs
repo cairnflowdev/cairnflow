@@ -45,6 +45,10 @@ struct Args {
     disk_cache_dir: Option<std::path::PathBuf>,
     /// `--disk-cache-bytes`: the disk cache cap (default 16 GiB).
     disk_cache_bytes: u64,
+    /// `--allow-saas-disk-cache`: explicit opt-in to combine `--disk-cache-dir` with
+    /// `--profile saas` (otherwise refused because SlateDB's local disk cache lacks TTL
+    /// eviction for deleted tenants).
+    allow_saas_disk_cache: bool,
     /// `--cluster` / `CAIRNFLOW_CLUSTER`: **no longer has any effect** — every node runs
     /// the lease layer, a node without peers is a one-node cluster. Still accepted so old
     /// commands and environment variables keep working; it only leaves a note on the
@@ -397,6 +401,7 @@ impl Parsing {
                 wal_atomic_put: None,
                 disk_cache_dir: None,
                 disk_cache_bytes: cairn_store::disk_cache::DEFAULT_MAX_BYTES,
+                allow_saas_disk_cache: false,
                 cluster: false,
                 node_id: None,
                 lease_ttl_ms: 10_000,
@@ -497,6 +502,9 @@ impl Parsing {
             main_store,
             ..self.args
         };
+        if args.profile == Some(Profile::Saas) && args.memory_budget.is_none() {
+            args.memory_budget = Some(crate::memory_budget::MemoryBudget::auto());
+        }
         if let Some(budget) = args.memory_budget {
             if !self.replay_ram_budget_explicit {
                 args.replay_ram_budget_bytes = budget.replay_ram_bytes;
@@ -701,6 +709,12 @@ fn apply_saas(a: &mut Args) -> Result<(), String> {
     if a.inactivity_timeout_ms == 0 {
         missing.push(
             "--inactivity-timeout-ms 0 is not allowed: an SDK wait without a limit really hangs when the edge between the cell and the SDK stops answering (same for CAIRNFLOW_INACTIVITY_TIMEOUT_MS)"
+                .to_string(),
+        );
+    }
+    if a.disk_cache_dir.is_some() && !a.allow_saas_disk_cache {
+        missing.push(
+            "--disk-cache-dir is not allowed under --profile saas without --allow-saas-disk-cache (local SST disk cache uses deprecated CachedObjectStore without TTL eviction)"
                 .to_string(),
         );
     }
@@ -1868,6 +1882,10 @@ const FLAGS: &[Flag] = &[
         }),
     },
     Flag {
+        name: "--allow-saas-disk-cache",
+        apply: Apply::Switch(|p| p.args.allow_saas_disk_cache = true),
+    },
+    Flag {
         name: "--quiet-lease",
         apply: Apply::Value(|p, f, v| {
             p.args.quiet_lease = quiet_lease(f, v)?;
@@ -2259,7 +2277,8 @@ fn print_help() {
          copies of every range's SSTs under DIR, capped by --disk-cache-bytes N\n\
          (default 16 GiB). WAL and manifests never go there. DIR holds customer data:\n\
          use an encrypted volume and wipe it when the node leaves the cluster\n\
-         (docs/self-hosting.md).\n\
+         (docs/self-hosting.md). Under --profile saas, requires explicit opt-in via\n\
+         --allow-saas-disk-cache.\n\
          \n\
          --shutdown-timeout-ms N cap of a graceful shutdown (default 20000).\n\
          SIGTERM/SIGINT ⇒ the node stops accepting connections, seals each range and\n\
@@ -3841,7 +3860,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "red until M1.4a"]
     fn saas_profile_defaults_memory_budget_and_guards_disk_cache() {
         let deny = ["--egress-deny-cidr", "203.0.113.7"];
         let saas = parse(SAAS_ENV, &[&["--profile", "saas"][..], &deny].concat()).unwrap();
