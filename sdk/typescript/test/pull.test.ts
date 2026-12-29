@@ -621,7 +621,6 @@ test("pull worker revision query param and fatal WS close codes (4401/4403/4410)
 
 test(
   "pull worker keeps standalone Node event loop alive across reconnect backoff",
-  { skip: "red until sleepAbortable removes t.unref()" },
   async () => {
     const { spawn } = await import("node:child_process");
     const { fileURLToPath } = await import("node:url");

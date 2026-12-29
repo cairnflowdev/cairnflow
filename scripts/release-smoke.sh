@@ -249,18 +249,11 @@ start_node() {
     wait_node
     return 0
   fi
-  CAIRNFLOW_ADMIN_KEY="$KEY" "$BIN_DIR/cairnflow" --data-dir "$WORK/data" --port 0 >"$1" 2>&1 &
+  CAIRNFLOW_ADMIN_KEY="$KEY" "$BIN_DIR/cairnflow" --data-dir "$WORK/data" --port "$NODE_PORT" --internal-port 0 >"$1" 2>&1 &
   NODE_PID=$!
   PIDS="$PIDS $NODE_PID"
   disown "$NODE_PID" 2>/dev/null || true # no "Killed" line when it is killed
-  NODE_URL=""
-  for ((i = 0; i < 240; i++)); do
-    NODE_URL="$(grep 'cairnflow listening on' "$1" 2>/dev/null | grep -o -E 'http://[0-9.]+:[0-9]+' | head -n 1 || true)"
-    [ -n "$NODE_URL" ] && break
-    kill -0 "$NODE_PID" 2>/dev/null || fail "cairnflow exited at startup"
-    sleep 0.25
-  done
-  [ -n "$NODE_URL" ] || fail "cairnflow did not print the address it listens on"
+  NODE_URL="http://127.0.0.1:$NODE_PORT"
   wait_node
 }
 
@@ -273,7 +266,7 @@ kill_node() {
   fi
 }
 
-if [ -n "$IMAGE" ]; then NODE_PORT="$(free_port)"; fi
+NODE_PORT="$(free_port)"
 start_node "$WORK/node.log"
 ok "node up: $NODE_URL (auth on)"
 
@@ -386,13 +379,14 @@ const pullOrders = service("PullOrderService", {
 }, { type: "VIRTUAL_OBJECT" });
 
 const worker = connectWorker({
-  server: process.env.SMOKE_SERVER,
-  token: process.env.SMOKE_TOKEN,
+  url: process.env.SMOKE_SERVER,
+  apiKey: process.env.SMOKE_TOKEN,
   pool: "smoke-pull",
   revision: "smoke-r1",
   services: [pullOrders],
 });
 await worker.ready;
+await worker.done;
 EOF
 
 SMOKE_SERVER="$NODE_URL" SMOKE_TOKEN="$KEY" SMOKE_CHARGES="$WORK/charges.log" \
