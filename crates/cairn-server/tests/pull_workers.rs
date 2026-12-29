@@ -1175,7 +1175,6 @@ async fn pull_concurrent_replicas_audit_isolation_subprotocol_and_replay() -> Re
 /// closes connected pull workers with explicit WS close codes `4401`, `4403`, and `4410`
 /// (including cross-node via `POST /internal/registry/apply`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "red until M3a.1"]
 async fn pull_worker_revocation_closes_with_4401_4403_4410_and_cross_node_sync() -> Result<()> {
     within(TEST_DEADLINE, "pull worker revocation close codes", async {
         let bucket = common::bucket();
@@ -1209,7 +1208,34 @@ async fn pull_worker_revocation_closes_with_4401_4403_4410_and_cross_node_sync()
             .json()
             .await?;
         let k1_id = k1["id"].as_str().unwrap().to_string();
-        let k1_secret = k1["key"].as_str().unwrap().to_string();
+        let k1_secret = k1["secret"].as_str().unwrap().to_string();
+
+        // Wait until node_b's refresh loop observes the newly created key.
+        let wait_key_ready = |url: &str, secret: &str| {
+            let http = http.clone();
+            let url = url.to_string();
+            let secret = secret.to_string();
+            async move {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                loop {
+                    let r = http
+                        .get(format!("{url}/auth/whoami"))
+                        .bearer_auth(&secret)
+                        .send()
+                        .await?;
+                    if r.status() == StatusCode::OK {
+                        return Ok::<(), anyhow::Error>(());
+                    }
+                    ensure!(
+                        tokio::time::Instant::now() < deadline,
+                        "key did not propagate to {url}: {}",
+                        r.status()
+                    );
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }
+        };
+        wait_key_ready(&node_b.node.url(), &k1_secret).await?;
 
         // Connect worker to node_b using k1.
         let w1 = connect_test_worker(
@@ -1252,7 +1278,8 @@ async fn pull_worker_revocation_closes_with_4401_4403_4410_and_cross_node_sync()
             .await?
             .json()
             .await?;
-        let k2_secret = k2["key"].as_str().unwrap().to_string();
+        let k2_secret = k2["secret"].as_str().unwrap().to_string();
+        wait_key_ready(&node_b.node.url(), &k2_secret).await?;
         let w2 = connect_test_worker(
             &node_b.node.url(),
             &k2_secret,
@@ -1306,7 +1333,13 @@ async fn pull_worker_revocation_closes_with_4401_4403_4410_and_cross_node_sync()
             Some("BIDI_STREAM"),
         )
         .await?;
-        let dp_old_id = dps1[0]["id"].as_str().unwrap().to_string();
+        let dp_old_id = dps1
+            .iter()
+            .find(|d| d["endpoint"] == "pull://del-pool")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
 
         let w_new = connect_test_worker_with(
             &node_a.node.url(),
@@ -1334,7 +1367,7 @@ async fn pull_worker_revocation_closes_with_4401_4403_4410_and_cross_node_sync()
             let cur = svcs
                 .as_array()
                 .and_then(|a| a.iter().find(|s| s["name"] == "DelSvc"))
-                .and_then(|s| s["deployment"].as_str());
+                .and_then(|s| s["deploymentId"].as_str());
             if cur.is_some() && cur != Some(dp_old_id.as_str()) {
                 break;
             }
@@ -1373,7 +1406,6 @@ async fn pull_worker_revocation_closes_with_4401_4403_4410_and_cross_node_sync()
 /// draining v1 pod reconnects while v2 is healthy, supports intentional rollback (`activate=force`
 /// and `PUT /services/{s}/revision`), and `GET /workers` reports `attachedToNonCurrent`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "red until M3a.1"]
 async fn pull_worker_revision_safe_rolling_deploy_rollback_and_get_workers() -> Result<()> {
     within(
         TEST_DEADLINE,
@@ -1461,7 +1493,7 @@ async fn pull_worker_revision_safe_rolling_deploy_rollback_and_get_workers() -> 
                 Ok::<Option<String>, anyhow::Error>(
                     svcs.into_iter()
                         .find(|s| s["name"] == "RollSvc")
-                        .and_then(|s| s["deployment"].as_str().map(str::to_string)),
+                        .and_then(|s| s["deploymentId"].as_str().map(str::to_string)),
                 )
             };
             ensure!(current_dp().await?.as_deref() == Some(dp_v2.as_str()));

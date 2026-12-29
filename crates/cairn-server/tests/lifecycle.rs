@@ -321,6 +321,7 @@ async fn spawn_two_sleeps(st: TwoSleeps) -> Result<Deployment> {
         rr_compression: None,
         replay_cache: false,
         transport: None,
+        revision: None,
         services: vec![ServiceManifest {
             name: "Timers".into(),
             ty: ServiceType::Service,
@@ -1041,6 +1042,7 @@ async fn spawn_nap_once(st: NapOnce) -> Result<Deployment> {
         rr_compression: None,
         replay_cache: false,
         transport: None,
+        revision: None,
         services: vec![ServiceManifest {
             name: "Nap".into(),
             ty: ServiceType::Service,
@@ -1231,6 +1233,7 @@ async fn retry_after_error_follows_handler_policy() -> Result<()> {
         rr_compression: None,
         replay_cache: false,
         transport: None,
+        revision: None,
         services: vec![ServiceManifest {
             name: "Work".into(),
             ty: ServiceType::Service,
@@ -1338,6 +1341,7 @@ async fn spawn_waiter(st: Waiter) -> Result<Deployment> {
         rr_compression: None,
         replay_cache: false,
         transport: None,
+        revision: None,
         services: vec![ServiceManifest {
             name: "Waiter".into(),
             ty: ServiceType::Service,

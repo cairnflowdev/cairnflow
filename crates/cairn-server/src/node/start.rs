@@ -918,6 +918,8 @@ pub async fn start(cfg: NodeConfig) -> Result<RunningNode, Error> {
             ),
             extensions: extensions.clone(),
             ext_ctx,
+            tunnels: tunnels.clone(),
+            auth_required: state.auth().required,
         }
         .spawn(),
     );

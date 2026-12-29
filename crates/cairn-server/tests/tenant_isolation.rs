@@ -127,6 +127,7 @@ const MATRIX: &[(&str, &str, Rule)] = &[
     ("GET", "/identity", Tenant(OWN)),
     ("GET", "/tenant", Tenant(OWN)),
     ("POST", "/deployments", Tenant(&[400])),
+    ("GET", "/workers", Tenant(OWN)),
     ("GET", "/workers/connect", Tenant(&[400, 426])),
     ("GET", "/deployments", Tenant(OWN)),
     ("GET", "/deployments/{deploymentId}", Tenant(NF)),

@@ -682,6 +682,7 @@ pub(super) async fn delete_deployment(
         ));
     }
     st.registry.remove(&id);
+    st.tunnels.evict_deployment(tenant.as_str(), &id);
     Ok(StatusCode::NO_CONTENT)
 }
 

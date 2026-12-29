@@ -908,6 +908,7 @@ pub fn router(state: AppState) -> HttpRouter {
         .route("/tenant", get(get_tenant))
         .route("/audit", get(audit::get_audit))
         .route("/deployments", post(register).get(list_deployments))
+        .route("/workers", get(workers::list_workers))
         .route("/workers/connect", get(workers::connect_worker))
         .route(
             "/deployments/{deploymentId}",
@@ -1301,6 +1302,10 @@ pub fn internal_router(state: AppState) -> HttpRouter {
         .route(
             "/internal/pull/workers",
             get(workers::internal_pull_workers),
+        )
+        .route(
+            "/internal/pull/workers/details",
+            get(workers::internal_pull_worker_details),
         )
         .route("/internal/pull/rr", post(workers::internal_pull_rr))
         .route("/internal/pull/bidi", get(workers::internal_pull_bidi))

@@ -5442,6 +5442,133 @@
           }
         }
       }
+    },
+    "/workers": {
+      "get": {
+        "summary": "Lists live RFC 0009 pull-mode workers for the acting tenant, flagging attachedToNonCurrent when the current deployment has zero online workers",
+        "tags": [
+          "Deployments"
+        ],
+        "parameters": [
+          {
+            "name": "scope",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "local",
+                "cluster"
+              ]
+            }
+          },
+          {
+            "name": "tenant",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Connected pull-mode workers",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "scope",
+                    "partial",
+                    "missing",
+                    "workers"
+                  ],
+                  "properties": {
+                    "scope": {
+                      "type": "string",
+                      "enum": [
+                        "local",
+                        "cluster"
+                      ]
+                    },
+                    "partial": {
+                      "type": "boolean"
+                    },
+                    "missing": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "workers": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "workerId",
+                          "node",
+                          "pool",
+                          "deploymentId",
+                          "services",
+                          "inflight",
+                          "maxConcurrency",
+                          "connectedAtMs",
+                          "attachedToNonCurrent"
+                        ],
+                        "properties": {
+                          "workerId": {
+                            "type": "string"
+                          },
+                          "node": {
+                            "type": "string"
+                          },
+                          "pool": {
+                            "type": "string"
+                          },
+                          "deploymentId": {
+                            "type": "string"
+                          },
+                          "revision": {
+                            "type": "string"
+                          },
+                          "services": {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          },
+                          "inflight": {
+                            "type": "integer",
+                            "minimum": 0
+                          },
+                          "maxConcurrency": {
+                            "type": "integer",
+                            "minimum": 1
+                          },
+                          "connectedAtMs": {
+                            "type": "integer",
+                            "minimum": 0
+                          },
+                          "attachedToNonCurrent": {
+                            "type": "boolean"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
     }
   },
   "components": {
