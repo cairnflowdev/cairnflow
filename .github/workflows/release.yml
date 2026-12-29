@@ -1,20 +1,23 @@
 # Release build: binaries for Linux (static musl, x86_64 and aarch64) and macOS
-# (aarch64), a multi-arch container image on ghcr.io, and a draft GitHub Release.
-# Triggered by a `v*` tag. `workflow_dispatch` is the dry run: the same `ui` and
-# `build` jobs, and the image built natively on both architectures — on amd64
-# with the quickstart run against it (`scripts/release-smoke.sh --image`) — and
-# nothing pushed: no Release, no image under its tag (RELEASING.md, step 0). Run
-# it from a ref whose name has no `/`: the archive names and the image tag are
-# built from the ref name, and a Docker tag cannot contain a slash.
+# (aarch64), a multi-arch container image on ghcr.io (with SBOM, SLSA provenance,
+# Trivy scan and Cosign keyless signature), a draft GitHub Release, and OIDC
+# Trusted Publishing for npm (`@cairnflow/sdk`), PyPI (`cairnflow`) and crates.io
+# (`cairnflow-*`).
 #
-# Binaries are built on GitHub runners only: a local build would embed local
-# paths (registry, home directory) in panic messages. The three binary builds
-# passed their first dry run on 2026-11-30, the `-sys` crates included.
+# Triggered by a `v*` tag. `workflow_dispatch` is the dry run: builds binaries and
+# images natively on both architectures and runs `scripts/release-smoke.sh` (Push +
+# Pull + query worker) and Trivy without pushing any tag or package (RELEASING.md).
+#
+# Gate order on `push: tags: ["v*"]`:
+#   1. `ui`: version sync check, console build, THIRD_PARTY_LICENSES.
+#   2. `build`, `image-amd64` (includes release-smoke Push+Pull+query + Trivy),
+#      `image-arm64` — ALL run BEFORE the `release` environment approval gate.
+#   3. `image` (environment: release): joins digests under the tag, signs with
+#      Cosign keyless, attests provenance.
+#   4. `publish`, `publish-npm`, `publish-pypi`, `publish-crates` (environment:
+#      release): GitHub draft release + artifact provenance + OIDC SDK publishing.
+#
 # Third-party actions are pinned by commit SHA (tag in the trailing comment).
-#
-# On a tag the `image` job runs in the `release` environment: give that
-# environment required reviewers in the repository settings, so that pushing a
-# `v*` tag alone cannot publish a container image under its tag (RELEASING.md).
 
 name: release
 
@@ -46,6 +49,13 @@ jobs:
           node-version: "24"
           cache: npm
           cache-dependency-path: ui/package-lock.json
+      - name: version sync check
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            node scripts/bump-version.ts --check --tag "${GITHUB_REF_NAME}"
+          else
+            node scripts/bump-version.ts --check
+          fi
       # crate cairn-ui embeds ui/dist at compile time; without it the release
       # binary only has a placeholder page.
       - name: build console (ui/)
@@ -157,12 +167,9 @@ jobs:
             dist/*.sha256
 
   # The image is built natively on each architecture — amd64 on `ubuntu-24.04`,
-  # arm64 on `ubuntu-24.04-arm` — never through QEMU: the console build
-  # (`npm run build`, paraglide) fails under the emulator. On a tag each job
-  # pushes its image by digest, without a tag of its own, and the `image` job
-  # joins the two under the tag, after the `release` environment's approval. A
-  # dry run pushes nothing: the amd64 image is loaded into the daemon with the
-  # quickstart run against it, the arm64 image is only built.
+  # arm64 on `ubuntu-24.04-arm` — never through QEMU. On BOTH tags and dry runs,
+  # `image-amd64` runs `scripts/release-smoke.sh` (Push + Pull + query worker) and
+  # a Trivy HIGH/CRITICAL scan BEFORE pushing the digest or requesting approval.
   image-amd64:
     needs: ui
     runs-on: ubuntu-24.04
@@ -174,6 +181,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: true
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: third-party-licenses
@@ -186,14 +196,40 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # A tag: the image by digest, kept for the `image` job.
-      - name: build the image
+      # Build and load locally first so smoke tests and Trivy run BEFORE anything
+      # is pushed or reaches the approval gate.
+      - name: build local image for verification
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: cairnflow:verify-amd64
+      - name: image smoke test (Push + Pull + query worker)
+        run: |
+          (cd sdk/typescript && npm ci --no-audit --no-fund)
+          scripts/release-smoke.sh --image cairnflow:verify-amd64
+      - name: Trivy vulnerability scan (HIGH/CRITICAL, fixable)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: cairnflow:verify-amd64
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: CRITICAL,HIGH
+
+      # A tag: push the verified image by digest (reusing buildx cache) with SBOM
+      # and SLSA provenance attached.
+      - name: push verified image by digest
         id: build
         if: github.event_name == 'push'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: linux/amd64
+          sbom: true
+          provenance: mode=max
           outputs: type=image,name=ghcr.io/cairnflowdev/cairnflow,push-by-digest=true,name-canonical=true,push=true
       - name: keep the digest
         if: github.event_name == 'push'
@@ -208,23 +244,6 @@ jobs:
           path: /tmp/digests/*
           if-no-files-found: error
           retention-days: 1
-
-      # A dry run: the image is loaded into the daemon, with the quickstart run
-      # against it — the check step 7 of RELEASING.md makes on the published image.
-      - name: build the image (dry run)
-        if: github.event_name == 'workflow_dispatch'
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          platforms: linux/amd64
-          load: true
-          push: false
-          tags: cairnflow:dry-run
-      - name: image smoke test (dry run)
-        if: github.event_name == 'workflow_dispatch'
-        run: |
-          (cd sdk/typescript && npm ci --no-audit --no-fund)
-          scripts/release-smoke.sh --image cairnflow:dry-run
 
   image-arm64:
     needs: ui
@@ -255,6 +274,8 @@ jobs:
         with:
           context: .
           platforms: linux/arm64
+          sbom: true
+          provenance: mode=max
           outputs: type=image,name=ghcr.io/cairnflowdev/cairnflow,push-by-digest=true,name-canonical=true,push=true
       - name: keep the digest
         if: github.event_name == 'push'
@@ -278,8 +299,8 @@ jobs:
           push: false
 
   # The approval gate of a tag: a `v*` tag alone cannot put an image under its
-  # tag. The two images already exist in ghcr.io by digest; nothing carries the
-  # tag until this job runs. A dry run has nothing to join, and skips it.
+  # tag or publish SDKs. The two images already passed smoke + Trivy and exist
+  # in ghcr.io by digest; nothing carries the tag until this job is approved.
   image:
     if: github.event_name == 'push'
     needs: [image-amd64, image-arm64]
@@ -288,6 +309,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write
+      attestations: write
     steps:
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -301,25 +324,46 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: join the two images under the tag
+        id: join
         working-directory: /tmp/digests
         run: |
-          docker buildx imagetools create -t ghcr.io/cairnflowdev/cairnflow:${{ github.ref_name }} \
+          tags=(-t "ghcr.io/cairnflowdev/cairnflow:${GITHUB_REF_NAME}")
+          # Tag `:latest` for stable GA releases (`vX.Y.Z` without a prerelease suffix).
+          if [[ "${GITHUB_REF_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            tags+=(-t "ghcr.io/cairnflowdev/cairnflow:latest")
+          fi
+          docker buildx imagetools create "${tags[@]}" \
             $(printf 'ghcr.io/cairnflowdev/cairnflow@sha256:%s ' *)
-      - name: inspect the image
-        run: |
-          docker buildx imagetools inspect ghcr.io/cairnflowdev/cairnflow:${{ github.ref_name }}
+          digest="$(docker buildx imagetools inspect "ghcr.io/cairnflowdev/cairnflow:${GITHUB_REF_NAME}" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Cosign keyless sign multi-arch image
+        run: cosign sign --yes "ghcr.io/cairnflowdev/cairnflow@${{ steps.join.outputs.digest }}"
+      - name: Attest image build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/cairnflowdev/cairnflow
+          subject-digest: ${{ steps.join.outputs.digest }}
+          push-to-registry: true
 
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [build, image]
     runs-on: ubuntu-24.04
+    environment: release
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
           merge-multiple: true
+      - name: Attest release archive build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*.tar.gz
       # Draft release: a maintainer reads it and publishes it by hand (RELEASING.md).
       - uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
         with:
@@ -328,3 +372,68 @@ jobs:
             dist/*.tar.gz
             dist/*.sha256
             dist/THIRD_PARTY_LICENSES
+
+  # OIDC Trusted Publishing for the TypeScript SDK (`@cairnflow/sdk` on npm).
+  publish-npm:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, image]
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+      - name: publish @cairnflow/sdk with npm provenance (OIDC)
+        working-directory: sdk/typescript
+        run: |
+          npm ci --no-audit --no-fund
+          node scripts/publish.ts --yes --skip-smoke
+
+  # OIDC Trusted Publishing for the Python SDK (`cairnflow` on PyPI).
+  publish-pypi:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, image]
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: taiki-e/install-action@86f7a0ffb25f40114606501a311ebcfaf882ea32 # v2.88.0
+        with:
+          tool: uv
+      - name: build and publish cairnflow to PyPI (OIDC)
+        working-directory: sdk/python
+        run: |
+          uv build
+          uv publish
+
+  # OIDC Trusted Publishing for the Rust SDK (`sdk/rust` workspace on crates.io).
+  # Note: crates.io Trusted Publishing requires each crate to exist first — see
+  # RELEASING.md for the one-time `v1.0.0-rc.1` manual bootstrap procedure.
+  publish-crates:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, image]
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rust toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: authenticate with crates.io (OIDC)
+        id: crates_auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      - name: publish Rust SDK crates in dependency order
+        working-directory: sdk/rust
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates_auth.outputs.token }}
+        run: cargo publish --workspace --exclude orderservice --locked

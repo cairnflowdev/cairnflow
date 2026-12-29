@@ -71,7 +71,7 @@ const orders = service("OrderService", {
       chargeCard(input.amount)
     );
 
-    await ctx.set("total", soFar + input.amount);
+    ctx.set("total", soFar + input.amount);
     return { receipt, total: soFar + input.amount };
   },
 }, { type: "VIRTUAL_OBJECT" });                     // state needs an object — call with a key
@@ -92,7 +92,7 @@ Node.js 22.18 or newer runs the `.ts` file as it is; on 22.6 to 22.17, run it wi
 
 State and promises only exist on **virtual objects** and **workflows** — they belong to the object with that key. A handler of a plain service (`service(name, handlers)` with no `type`) gets a `ServiceContext`, without `ctx.get`/`set`/`promise`; the runtime refuses them too (terminal error 574) because a service with no key and no scope has no object for the state to belong to.
 
-**Python** — `pip install cairnflow` (Python ≥ 3.11, no runtime dependencies; `BIDI_STREAM` needs the `cairnflow[bidi]` extra). Save this as `order_service.py` and run `python order_service.py`:
+**Python** — `pip install cairnflow` (Python ≥ 3.11; `h2` is included by default so both `REQUEST_RESPONSE` and `BIDI_STREAM` work out of the box). Save this as `order_service.py` and run `python order_service.py`:
 
 ```python
 import asyncio

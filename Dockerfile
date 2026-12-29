@@ -105,4 +105,7 @@ WORKDIR /var/lib/cairnflow
 # try (docs/self-hosting.md §8).
 EXPOSE 8080 8081
 
+HEALTHCHECK --interval=10s --timeout=3s --start-period=10s --retries=3 \
+  CMD curl -fsS "http://127.0.0.1:${CAIRNFLOW_PORT:-8080}/health" || exit 1
+
 ENTRYPOINT ["cairnflow"]

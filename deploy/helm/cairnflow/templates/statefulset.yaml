@@ -76,6 +76,11 @@ spec:
           readinessProbe:
             httpGet: { path: /health, port: ingress }
             periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /health, port: ingress }
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            failureThreshold: 6
           resources: {{- toYaml .Values.resources | nindent 12 }}
           {{- if .Values.diskCache.enabled }}
           volumeMounts:

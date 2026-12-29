@@ -1,18 +1,24 @@
 # Compatibility
 
-What Cairnflow promises across versions, and what it does not. Cairnflow is
-pre-1.0: the rules below are the minimum we hold ourselves to; anything not
-listed can change in a minor release, with a migration note.
+What Cairnflow promises across versions, and what it does not. Starting with
+`v1.0.0`, Cairnflow follows Semantic Versioning for the HTTP API, wire protocol,
+CLI flags, metric names, and all four SDKs.
 
 ## Version numbers
 
-Releases are tagged `vX.Y.Z` (semver). Before 1.0:
+Releases are tagged `vX.Y.Z` (semver):
 
-- `0.Y.0` (minor) may change APIs, flags and defaults; every such change has a
-  migration note in the release notes.
-- `0.Y.Z` (patch) fixes bugs only and never changes data or the wire.
-- `vX.Y.Z-beta.N` is a beta of that version: it may change up to the release of
-  `X.Y.Z`, and the rules above apply from that release on.
+- **`1.Y.0` (minor)** adds features in a backwards-compatible way: existing HTTP
+  routes, JSON fields, CLI flags, metrics, wire versions, and public SDK APIs
+  continue to work.
+- **`1.Y.Z` (patch)** fixes bugs and security issues only and never changes data
+  formats or the wire protocol.
+- **`vX.Y.Z-rc.N` / `vX.Y.Z-beta.N`** are pre-releases: behavior may still
+  adjust before the final `vX.Y.Z` tag.
+- **Upgrading from `v0.1.0-beta.2` to `v1.0.0`** is supported in place (both
+  on-bucket Format 10 data and rolling upgrades between `v0.1.0-beta.2` and
+  `v1.0.0`). See [`release-notes/v1.0.0.md`](../release-notes/v1.0.0.md) for
+  SDK migration notes.
 
 ## Data on the bucket
 

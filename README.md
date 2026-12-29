@@ -101,7 +101,7 @@ const orders = service("OrderService", {
     const soFar = (await ctx.get<number>("total")) ?? 0;
     await ctx.sleep(1_000, "await confirmation");               // durable: wakes up in the right place after a crash
     const receipt = await ctx.run("charge", () => chargeCard(input.amount)); // the side effect runs exactly once
-    await ctx.set("total", soFar + input.amount);
+    ctx.set("total", soFar + input.amount);
     return { receipt, total: soFar + input.amount };
   },
 }, { type: "VIRTUAL_OBJECT" });                     // state needs an object — call with a key
