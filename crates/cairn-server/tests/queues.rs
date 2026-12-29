@@ -3413,7 +3413,6 @@ async fn held_queue_exponentially_backs_off_instead_of_resetting() -> Result<()>
 /// inside the engine), and `--profile saas` defaults `maxBacklogBytes` to a non-zero cap
 /// while rejecting explicit `"maxBacklogBytes": 0`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "red until M3a.2"]
 async fn debounced_queue_enforces_max_queue_bytes_and_saas_max_backlog_bytes() -> Result<()> {
     let sdk = FakeSdk::builder()
         .service("DebCap", "run", vec![Step::output("ok")])

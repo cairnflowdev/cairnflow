@@ -94,6 +94,7 @@ pub(super) async fn get_segment(
         &crate::metrics::agent::VALUE_PROXY_BYTES,
         bytes.len() as u64,
     );
+    crate::metering::sdk_bytes(tenant.as_str(), bytes.len() as u64, 0);
     // The slot is held until the body has been sent: the body is a one-chunk stream
     // carrying the slot; hyper only asks for the next chunk (and the stream is only
     // dropped — releasing the slot) once the write buffer has drained, or when the
