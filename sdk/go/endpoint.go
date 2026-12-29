@@ -119,6 +119,12 @@ func Bidi() ServeOption {
 	return serveOptionFunc(func(c *endpointConfig) { c.bidi = true })
 }
 
+// RequestResponse explicitly selects `protocolMode: REQUEST_RESPONSE` (useful to override
+// [ConnectWorker]'s default `BIDI_STREAM` mode when desired).
+func RequestResponse() ServeOption {
+	return serveOptionFunc(func(c *endpointConfig) { c.bidi = false })
+}
+
 // MaxProtocolVersion pins the highest wire version the endpoint declares (1 to 6), for a
 // deployment that must keep talking to an older runtime the same way. The default is the
 // highest version this SDK serves (6) when the endpoint has [IdentityKeys] or

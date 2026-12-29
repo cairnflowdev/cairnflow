@@ -18,6 +18,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -82,6 +83,10 @@ type PullConfig struct {
 	APIKey string
 	// Tenant is an optional `?tenant=` query parameter (for cluster-admin keys).
 	Tenant string
+	// Revision is an optional explicit deployment revision tag sent as `?revision=...`
+	// on `/workers/connect`. Defaults to the `CAIRNFLOW_WORKER_REVISION` environment variable
+	// when empty, allowing code-only rolling deploys to isolate in-flight invocations.
+	Revision string
 	// Activate controls whether a new manifest revision advances the tenant's catalog.
 	// Nil defaults to true.
 	Activate *bool
@@ -156,10 +161,21 @@ func hasHeaderToken(vals []string, want string) bool {
 // BuildWorkerWSURL validates inputs and builds the `ws://` or `wss://` URL for
 // `GET /workers/connect`.
 func BuildWorkerWSURL(serverURL, pool string, activate bool, tenant string) (string, error) {
+	return buildWorkerWSURL(serverURL, pool, activate, tenant, "")
+}
+
+func buildWorkerWSURL(serverURL, pool string, activate bool, tenant, revision string) (string, error) {
 	if !isValidPoolName(pool) {
 		return "", &PullError{
 			Code: PullErrorInvalidConfig,
 			Msg:  "cairn: pool name must be 1..=128 ASCII characters in [A-Za-z0-9._-]",
+		}
+	}
+	rev := strings.TrimSpace(revision)
+	if rev != "" && !isValidPoolName(rev) {
+		return "", &PullError{
+			Code: PullErrorInvalidConfig,
+			Msg:  "cairn: revision must be 1..=128 ASCII characters in [A-Za-z0-9._-]",
 		}
 	}
 	trimmedURL := strings.TrimSpace(serverURL)
@@ -222,16 +238,24 @@ func BuildWorkerWSURL(serverURL, pool string, activate bool, tenant string) (str
 	if tenant != "" {
 		q.Set("tenant", tenant)
 	}
+	if rev != "" {
+		q.Set("revision", rev)
+	}
 	u.RawQuery = q.Encode()
 	return u.String(), nil
 }
 
 // ConnectWorker connects the services configured by opts outbound to a Cairnflow runtime
-// over HTTP/2-over-WebSocket (`cairnflow.pull.v1`, RFC 0009). It reconnects automatically
-// on transient disconnects and drains in-flight turns via HTTP/2 GOAWAY when ctx is
-// cancelled. Fatal configuration or 400/401/403/404 rejections return a [*PullError].
+// over HTTP/2-over-WebSocket (`cairnflow.pull.v1`, RFC 0009). It defaults to [Bidi]
+// (`BIDI_STREAM`; pass [RequestResponse] in opts to override), reconnects automatically
+// on transient disconnects, and drains in-flight turns via HTTP/2 GOAWAY when ctx is
+// cancelled. Fatal configuration errors, HTTP 400/401/403/404 rejections, or fatal
+// WebSocket close codes (4401/4403/4410) return a [*PullError].
 func ConnectWorker(ctx context.Context, cfg PullConfig, opts ...ServeOption) error {
-	ep, err := newEndpoint(opts)
+	withDefaults := make([]ServeOption, 0, len(opts)+1)
+	withDefaults = append(withDefaults, Bidi())
+	withDefaults = append(withDefaults, opts...)
+	ep, err := newEndpoint(withDefaults)
 	if err != nil {
 		return err
 	}
@@ -239,7 +263,11 @@ func ConnectWorker(ctx context.Context, cfg PullConfig, opts ...ServeOption) err
 	if cfg.Activate != nil {
 		activate = *cfg.Activate
 	}
-	wsURL, err := BuildWorkerWSURL(cfg.URL, cfg.Pool, activate, cfg.Tenant)
+	rev := strings.TrimSpace(cfg.Revision)
+	if rev == "" {
+		rev = strings.TrimSpace(os.Getenv("CAIRNFLOW_WORKER_REVISION"))
+	}
+	wsURL, err := buildWorkerWSURL(cfg.URL, cfg.Pool, activate, cfg.Tenant, rev)
 	if err != nil {
 		return err
 	}
@@ -303,6 +331,18 @@ func ConnectWorker(ctx context.Context, cfg PullConfig, opts ...ServeOption) err
 		}
 
 		reason := servePullConn(ctx, ep, conn, maxConc, drainTimeout)
+		if closeCode, closeReason := conn.CloseStatus(); closeCode == 4401 || closeCode == 4403 || closeCode == 4410 {
+			err := &PullError{
+				Code:   PullErrorRejected,
+				Status: int(closeCode),
+				Body:   closeReason,
+				Msg:    fmt.Sprintf("cairn: server closed pull worker with code %d: %s", closeCode, closeReason),
+			}
+			if cfg.OnDisconnect != nil {
+				cfg.OnDisconnect(err.Error(), 0)
+			}
+			return err
+		}
 		if ctx.Err() != nil {
 			if cfg.OnDisconnect != nil {
 				cfg.OnDisconnect(reason, 0)
@@ -621,10 +661,12 @@ type wsByteConn struct {
 	closeSent bool
 	pongBusy  atomic.Bool
 
-	closedOnce sync.Once
-	closedCh   chan struct{}
-	errMu      sync.Mutex
-	firstErr   error
+	closedOnce  sync.Once
+	closedCh    chan struct{}
+	errMu       sync.Mutex
+	firstErr    error
+	closeCode   uint16
+	closeReason string
 }
 
 func newWSByteConn(raw net.Conn, br *bufio.Reader) *wsByteConn {
@@ -636,6 +678,12 @@ func newWSByteConn(raw net.Conn, br *bufio.Reader) *wsByteConn {
 }
 
 func (c *wsByteConn) Closed() <-chan struct{} { return c.closedCh }
+
+func (c *wsByteConn) CloseStatus() (uint16, string) {
+	c.errMu.Lock()
+	defer c.errMu.Unlock()
+	return c.closeCode, c.closeReason
+}
 
 func (c *wsByteConn) Err() error {
 	c.errMu.Lock()
@@ -795,6 +843,16 @@ func (c *wsByteConn) Read(p []byte) (int, error) {
 			case 0x8: // Close
 				if length == 1 {
 					return 0, c.failProtocol(1002, errors.New("cairn: invalid 1-byte WebSocket close frame"))
+				}
+				if length >= 2 {
+					code := binary.BigEndian.Uint16(payload[:2])
+					reason := string(payload[2:])
+					c.errMu.Lock()
+					if c.closeCode == 0 {
+						c.closeCode = code
+						c.closeReason = reason
+					}
+					c.errMu.Unlock()
 				}
 				c.trySendClose(1000)
 				_ = c.raw.Close()

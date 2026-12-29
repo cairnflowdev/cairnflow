@@ -564,3 +564,40 @@ class TestPullWorkerE2E(unittest.IsolatedAsyncioTestCase):
                 await w2.close()
         finally:
             await w1.close()
+
+
+class PullRevisionAndCloseCodesTest(unittest.IsolatedAsyncioTestCase):
+    async def test_revision_param_and_fatal_close_codes(self) -> None:
+        import struct
+        from cairnflow.pull import _BoundedBytePipe, _WsByteWriter, _ws_pump_incoming
+
+        url = build_worker_ws_url("https://api.example.com", pool="orders", revision="sha-abc")
+        self.assertEqual(url, "wss://api.example.com/workers/connect?pool=orders&revision=sha-abc")
+        with self.assertRaises(PullWorkerError):
+            build_worker_ws_url("https://api.example.com", pool="orders", revision="bad/rev")
+
+        for fatal_code in (4401, 4403, 4410):
+            raw_reader = asyncio.StreamReader()
+
+            class _FakeWriter:
+                def write(self, _data: bytes) -> None:
+                    pass
+
+                async def drain(self) -> None:
+                    return None
+
+                def is_closing(self) -> bool:
+                    return False
+
+                def close(self) -> None:
+                    return None
+
+            reason = b"revoked"
+            payload = struct.pack("!H", fatal_code) + reason
+            raw_reader.feed_data(bytes([0x88, len(payload)]) + payload)
+            raw_reader.feed_eof()
+            with self.assertRaises(PullWorkerError) as cm:
+                await _ws_pump_incoming(raw_reader, _BoundedBytePipe(), _WsByteWriter(_FakeWriter()))  # type: ignore[arg-type]
+            self.assertEqual(cm.exception.code, "REJECTED")
+            self.assertEqual(cm.exception.status, fatal_code)
+            self.assertEqual(cm.exception.body, "revoked")

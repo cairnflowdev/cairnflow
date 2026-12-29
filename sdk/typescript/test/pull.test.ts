@@ -559,3 +559,62 @@ test("pull worker close() called inside onConnect exits promptly and IPv6 loopba
     server.close();
   }
 });
+
+test("pull worker revision query param and fatal WS close codes (4401/4403/4410) stop reconnect", async () => {
+  assert.equal(
+    buildWorkerWsUrl("https://api.example.com", { pool: "orders", revision: "sha-abc123" }),
+    "wss://api.example.com/workers/connect?pool=orders&revision=sha-abc123",
+  );
+  assert.throws(
+    () => buildWorkerWsUrl("https://api.example.com", { pool: "orders", revision: "bad/rev" }),
+    PullWorkerError,
+  );
+
+  let upgrades = 0;
+  let seenPath = "";
+  const server = createServer();
+  server.on("upgrade", (req, socket) => {
+    upgrades += 1;
+    seenPath = req.url ?? "";
+    const key = String(req.headers["sec-websocket-key"] ?? "");
+    const accept = createHash("sha1")
+      .update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+      .digest("base64");
+    const reason = Buffer.from("key revoked", "utf8");
+    const closePayload = Buffer.alloc(2 + reason.length);
+    closePayload.writeUInt16BE(4401, 0);
+    reason.copy(closePayload, 2);
+    const closeFrame = Buffer.concat([Buffer.from([0x88, closePayload.length]), closePayload]);
+    socket.write(
+      `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\nSec-WebSocket-Protocol: cairnflow.pull.v1\r\n\r\n`,
+    );
+    socket.write(closeFrame);
+    socket.end();
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const port = (server.address() as AddressInfo).port;
+
+  try {
+    const svc = service("Dummy", { async ok() { return 1; } });
+    const w = connectWorker({
+      url: `http://127.0.0.1:${port}`,
+      pool: "rev-close",
+      revision: "v42",
+      services: [svc],
+      reconnectMinBackoffMs: 20,
+      reconnectMaxBackoffMs: 50,
+    });
+    await assert.rejects(w.done, (err: unknown) => {
+      assert.ok(err instanceof PullWorkerError);
+      assert.equal(err.code, "REJECTED");
+      assert.equal(err.status, 4401);
+      assert.equal(err.body, "key revoked");
+      return true;
+    });
+    assert.equal(upgrades, 1, "fatal WS close code 4401 must not reconnect");
+    assert.match(seenPath, /revision=v42/);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+});

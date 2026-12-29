@@ -131,7 +131,7 @@ impl SegmentTransport for ReqwestSegmentTransport {
 /// Builder for a Cairnflow [`Endpoint`].
 pub struct EndpointBuilder {
     services: Vec<ServiceDef>,
-    bidi: bool,
+    bidi: Option<bool>,
     identity_configured: bool,
     identity_keys: Vec<String>,
     identity_hosts: Vec<String>,
@@ -157,7 +157,7 @@ impl EndpointBuilder {
     pub fn new() -> Self {
         Self {
             services: Vec::new(),
-            bidi: false,
+            bidi: None,
             identity_configured: false,
             identity_keys: Vec::new(),
             identity_hosts: Vec::new(),
@@ -179,9 +179,11 @@ impl EndpointBuilder {
         self
     }
 
-    /// Enables `BIDI_STREAM` over HTTP/2 h2c (default is `REQUEST_RESPONSE`).
+    /// Enables or disables `BIDI_STREAM` over HTTP/2 h2c.
+    /// Defaults to `false` (`REQUEST_RESPONSE`) for HTTP/1.1 push / Lambda endpoints,
+    /// and `true` (`BIDI_STREAM`) when connected in pull mode via [`Endpoint::connect`].
     pub fn bidi(mut self, enabled: bool) -> Self {
-        self.bidi = enabled;
+        self.bidi = Some(enabled);
         self
     }
 
@@ -345,20 +347,23 @@ impl EndpointBuilder {
             }
         };
 
+        let bidi_explicit = self.bidi.is_some();
+        let bidi = self.bidi.unwrap_or(false);
+
         let replay_cache = match self.replay_cache_opt {
             Some(None) => None,
             Some(Some(limits)) => {
                 if !has_identity && !self.allow_unverified_replay_cache {
                     return Err(ConfigError("replay_cache requires identity_keys".into()));
                 }
-                if self.bidi || max_wire < REPLAY_DELTA_VERSION {
+                if bidi || max_wire < REPLAY_DELTA_VERSION {
                     None
                 } else {
                     Some(Arc::new(ReplayCache::new(limits)))
                 }
             }
             None => {
-                if has_identity && !self.bidi && max_wire >= REPLAY_DELTA_VERSION {
+                if has_identity && !bidi && max_wire >= REPLAY_DELTA_VERSION {
                     Some(Arc::new(ReplayCache::new(ReplayCacheLimits::default())))
                 } else {
                     None
@@ -377,7 +382,7 @@ impl EndpointBuilder {
 
         let manifest = manifest_json(
             &ManifestOptions {
-                bidi: self.bidi,
+                bidi,
                 max_protocol_version: max_wire,
                 request_identity: has_identity,
                 compression: self.compression,
@@ -394,7 +399,8 @@ impl EndpointBuilder {
         Ok(Endpoint {
             inner: Arc::new(EndpointInner {
                 services: self.services,
-                bidi: self.bidi,
+                bidi,
+                bidi_explicit,
                 max_wire,
                 manifest: Bytes::from(manifest),
                 verifier,
@@ -466,6 +472,7 @@ fn validate_services(services: &[ServiceDef]) -> Result<(), ConfigError> {
 struct EndpointInner {
     services: Vec<ServiceDef>,
     bidi: bool,
+    bidi_explicit: bool,
     max_wire: u32,
     manifest: Bytes,
     verifier: Option<IdentityVerifier>,
@@ -515,6 +522,45 @@ impl Endpoint {
 
     pub fn is_bidi(&self) -> bool {
         self.inner.bidi
+    }
+
+    /// Returns a view of this endpoint with `BIDI_STREAM` enabled when the caller did not
+    /// explicitly call [`EndpointBuilder::bidi`], preserving explicit `.bidi(false)` overrides.
+    pub(crate) fn with_pull_defaults(&self) -> Self {
+        if self.inner.bidi_explicit || self.inner.bidi {
+            return self.clone();
+        }
+        let manifest = manifest_json(
+            &ManifestOptions {
+                bidi: true,
+                max_protocol_version: self.inner.max_wire,
+                request_identity: self.inner.verifier.is_some(),
+                compression: self.inner.compression,
+                replay_cache: false,
+            },
+            &self.inner.services,
+        );
+        Endpoint {
+            inner: Arc::new(EndpointInner {
+                services: self.inner.services.clone(),
+                bidi: true,
+                bidi_explicit: false,
+                max_wire: self.inner.max_wire,
+                manifest: Bytes::from(manifest),
+                verifier: self.inner.verifier.clone(),
+                used_tokens: UsedTokens::new(0),
+                identity_hosts: self.inner.identity_hosts.clone(),
+                replay_cache: None,
+                segment_cache: self.inner.segment_cache.clone(),
+                segment_origins: self.inner.segment_origins.clone(),
+                value_limits: self.inner.value_limits,
+                segment_transport: self.inner.segment_transport.clone(),
+                compression: self.inner.compression,
+                clock: self.inner.clock.clone(),
+                fetch_artifact: self.inner.fetch_artifact.clone(),
+                affinity: self.inner.affinity.clone(),
+            }),
+        }
     }
 
     pub fn manifest_bytes(&self) -> Bytes {

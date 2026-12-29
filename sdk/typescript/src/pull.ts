@@ -72,6 +72,12 @@ export interface PullWorkerOptions extends Omit<ServeOptions, "port" | "hostname
   /** Optional tenant query parameter (for cluster-admin keys acting on a specific tenant). */
   readonly tenant?: string;
   /**
+   * Optional explicit deployment revision tag sent as `?revision=...` on `/workers/connect`.
+   * Defaults to `process.env.CAIRNFLOW_WORKER_REVISION` when set, allowing code-only rolling
+   * deploys to isolate in-flight invocations from older revisions.
+   */
+  readonly revision?: string;
+  /**
    * Whether connecting a new manifest revision automatically advances the tenant's catalog
    * pointers. Default `true`.
    */
@@ -106,12 +112,19 @@ export interface PullWorker {
 /** Validates and builds the `ws://` or `wss://` URL for `GET /workers/connect`. */
 export function buildWorkerWsUrl(
   serverUrl: string,
-  opts: Pick<PullWorkerOptions, "pool" | "activate" | "tenant">,
+  opts: Pick<PullWorkerOptions, "pool" | "activate" | "tenant" | "revision">,
 ): string {
   if (!POOL_RE.test(opts.pool)) {
     throw new PullWorkerError(
       "INVALID_CONFIG",
       "pool name must be 1..=128 ASCII characters in [A-Za-z0-9._-]",
+    );
+  }
+  const revision = opts.revision?.trim();
+  if (revision !== undefined && revision !== "" && !POOL_RE.test(revision)) {
+    throw new PullWorkerError(
+      "INVALID_CONFIG",
+      "revision must be 1..=128 ASCII characters in [A-Za-z0-9._-]",
     );
   }
   let parsed: URL;
@@ -149,6 +162,9 @@ export function buildWorkerWsUrl(
   if (opts.activate === false) parsed.searchParams.set("activate", "false");
   if (opts.tenant !== undefined && opts.tenant !== "") {
     parsed.searchParams.set("tenant", opts.tenant);
+  }
+  if (revision !== undefined && revision !== "") {
+    parsed.searchParams.set("revision", revision);
   }
   return parsed.toString();
 }
@@ -204,6 +220,9 @@ class ClientWsByteStream extends Duplex {
   private ended = false;
   private readPaused = false;
   private writePaused = false;
+  /** Close code & reason parsed from the server's RFC 6455 Close frame (opcode 0x8). */
+  closeCode?: number;
+  closeReason?: string;
 
   constructor(socket: Socket, head: Buffer) {
     super();
@@ -375,10 +394,14 @@ class ClientWsByteStream extends Duplex {
           return;
         }
         if (opcode === 0x8) {
-          // RFC 6455 §5.5.1: Close body is either empty or ≥ 2 bytes (status code + reason).
+          // RFC 6455 §5.5.1: Close body is either empty or ≥ 2 bytes (2-byte BE status code + UTF-8 reason).
           if (len === 1) {
             this.failProtocol(1002, "invalid 1-byte WebSocket close frame");
             return;
+          }
+          if (len >= 2) {
+            this.closeCode = payload.readUInt16BE(0);
+            this.closeReason = payload.subarray(2).toString("utf8");
           }
           this.sendClose(1000);
           this.finishReadable();
@@ -720,7 +743,9 @@ function finiteInt(value: number | undefined, fallback: number, min: number): nu
  * in-flight turns via HTTP/2 `GOAWAY` when `close()` is called or `opts.signal` aborts.
  */
 export function connectWorker(opts: PullWorkerOptions): PullWorker {
-  const wsUrl = buildWorkerWsUrl(opts.url, opts);
+  const envRev = process.env.CAIRNFLOW_WORKER_REVISION?.trim();
+  const effectiveRevision = opts.revision ?? (envRev && envRev.length > 0 ? envRev : undefined);
+  const wsUrl = buildWorkerWsUrl(opts.url, { ...opts, ...(effectiveRevision !== undefined ? { revision: effectiveRevision } : {}) });
   const mode: ProtocolMode = opts.protocolMode ?? "BIDI_STREAM";
   const maxConcurrency = finiteInt(opts.maxConcurrency, 100, 1);
   const minBackoffMs = finiteInt(opts.reconnectMinBackoffMs, 250, 10);
@@ -980,6 +1005,21 @@ export function connectWorker(opts: PullWorkerOptions): PullWorker {
         if (activeSession !== undefined && !activeSession.destroyed) activeSession.destroy();
         if (!wsStream.destroyed) wsStream.destroy();
         h2.close();
+
+        // Fatal application close codes (RFC 0009 §7): stop reconnecting immediately.
+        const closeCode = wsStream.closeCode;
+        if (closeCode === 4401 || closeCode === 4403 || closeCode === 4410) {
+          const closeReason = wsStream.closeReason ?? reason;
+          const err = new PullWorkerError(
+            "REJECTED",
+            `server closed pull worker with code ${closeCode}: ${closeReason}`,
+            closeCode,
+            closeReason,
+          );
+          opts.onDisconnect?.({ reason: err.message });
+          failReady(err);
+          throw err;
+        }
 
         if (stop.signal.aborted) {
           opts.onDisconnect?.({ reason });
