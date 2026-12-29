@@ -292,6 +292,7 @@ mod tests {
             rr_compression: None,
             replay_cache: false,
             transport: None,
+            revision: None,
             services: services
                 .iter()
                 .map(|s| ServiceManifest {

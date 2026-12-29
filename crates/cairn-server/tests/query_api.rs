@@ -921,6 +921,10 @@ const QUERY_ENDPOINTS: &[(&str, &str)] = &[
     ),
     ("/deployments", "sys_deployment"),
     ("/deployments/{deploymentId}", "sys_deployment"),
+    (
+        "/workers",
+        "— live ephemeral pull-mode worker tunnels, not persisted in range DB",
+    ),
     ("/services", "sys_service"),
     (
         "/workflow/{service}/{key}/output",

@@ -363,6 +363,15 @@ pub(super) async fn registry_apply(
     };
     match tokio::time::timeout(Duration::from_secs(2), both).await {
         Ok(Ok(())) => {
+            // Synchronously evict pull-mode workers whose key was revoked, tenant was
+            // suspended/deleting, or deployment was deleted BEFORE returning 204 so the
+            // caller's synchronous-revocation invariant holds cluster-wide.
+            st.tunnels.evict_stale(
+                st.auth.required,
+                &st.auth.keys,
+                st.tenant_settings.as_ref(),
+                &st.registry,
+            );
             if let Some(s) = &st.registry_sync {
                 s.confirm(t0);
             }

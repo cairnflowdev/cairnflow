@@ -475,6 +475,11 @@ pub struct Deployment {
     /// deployments registered before this field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transport: Option<Transport>,
+    /// Optional first-class revision identifier (e.g. git SHA or container image digest)
+    /// supplied by pull-mode workers via `?revision=<rev>` so code-only rolling deploys
+    /// mint distinct immutable deployment IDs and avoid `JournalMismatch`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
 }
 
 /// The policy choosing the transport mode at registration.
@@ -704,6 +709,7 @@ impl Deployment {
     pub fn same_pull_revision(&self, other: &Deployment) -> bool {
         self.tenant == other.tenant
             && self.endpoint == other.endpoint
+            && self.revision == other.revision
             && self.wire_version == other.wire_version
             && self.protocol_mode == other.protocol_mode
             && self.services == other.services
@@ -852,6 +858,7 @@ pub fn accept(endpoint: &str, manifest: EndpointManifest) -> Result<Deployment, 
         rr_compression: None,
         replay_cache: false,
         transport: None,
+        revision: None,
     })
 }
 

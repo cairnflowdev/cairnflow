@@ -61,6 +61,8 @@ pub(super) struct RefreshLoop {
     ),
     pub(super) extensions: Vec<Arc<dyn crate::ext::NodeExtension>>,
     pub(super) ext_ctx: Option<crate::ext::ExtensionContext>,
+    pub(super) tunnels: crate::tunnel::TunnelPool,
+    pub(super) auth_required: bool,
 }
 
 impl RefreshLoop {
@@ -82,6 +84,8 @@ impl RefreshLoop {
             pricing_store,
             extensions,
             ext_ctx,
+            tunnels,
+            auth_required,
         } = self;
         let node = session.node_id().to_string();
         let body = async move {
@@ -180,6 +184,7 @@ impl RefreshLoop {
                         // the only confirmation that reopens a new incarnation
                         // (`registry_gen::SessionGate`).
                         sync.confirm_full(t0);
+                        tunnels.evict_stale(auth_required, &keys, Some(&settings), &registry);
                     }
                     if !failed {
                         if let (Some(g), Some(r)) = (gen.as_mut(), reading) {

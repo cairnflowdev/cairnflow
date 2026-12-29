@@ -418,6 +418,8 @@ pub fn declared_caps(method: &Method, path: &str) -> Option<Need> {
         // Pull-mode workers (RFC 0009): opening a worker tunnel registers/attaches a
         // deployment for the caller's tenant — same permission as `POST /deployments`.
         ["workers", "connect"] if get => OPERATE,
+        // Listing connected pull-mode workers for the caller's tenant.
+        ["workers"] if get => READ,
         // The archive holds the tenant's purged invocations — read like the journal.
         ["invocations", ..]
         | ["deployments", ..]

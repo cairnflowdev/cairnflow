@@ -5162,6 +5162,62 @@ export interface paths {
     head?: never;
     options?: never;
   };
+  "/workers": {
+    get: {
+      parameters: {
+        query?: {
+          scope?: "local" | "cluster";
+          tenant?: string;
+        };
+        header?: never;
+        path?: never;
+        cookie?: never;
+      };
+      requestBody?: never;
+      responses: {
+        200: {
+          headers: { [name: string]: unknown };
+          content: {
+            "application/json": {
+              scope: "local" | "cluster";
+              partial: boolean;
+              missing: (string)[];
+              workers: ({
+                workerId: string;
+                node: string;
+                pool: string;
+                deploymentId: string;
+                revision?: string;
+                services: (string)[];
+                inflight: number;
+                maxConcurrency: number;
+                connectedAtMs: number;
+                attachedToNonCurrent: boolean;
+              })[];
+            };
+          };
+        };
+        401: {
+          headers: { [name: string]: unknown };
+          content: {
+            "application/json": components["schemas"]["ErrorBody"];
+          };
+        };
+        403: {
+          headers: { [name: string]: unknown };
+          content: {
+            "application/json": components["schemas"]["ErrorBody"];
+          };
+        };
+      };
+    };
+    put?: never;
+    post?: never;
+    delete?: never;
+    patch?: never;
+    head?: never;
+    options?: never;
+  };
 }
 
 export interface components {

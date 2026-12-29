@@ -142,7 +142,10 @@ pub(super) async fn delete_key(
         .await
         .map_err(key_error)?
     {
-        Deleted::Deleted => Ok(StatusCode::NO_CONTENT),
+        Deleted::Deleted => {
+            st.tunnels.evict_key(&id);
+            Ok(StatusCode::NO_CONTENT)
+        }
         Deleted::Absent => Err(ApiError(StatusCode::NOT_FOUND, format!("no API key {id}"))),
         Deleted::Refused(r) => Err(ApiError(
             StatusCode::FORBIDDEN,
@@ -1055,6 +1058,13 @@ pub(super) async fn put_tenant_state(
                 format!("tenant {tenant} was purged — the id is not reused"),
             ),
         });
+    }
+    if state.refuses_turns() {
+        st.tunnels.evict_tenant(
+            tenant.as_str(),
+            crate::tunnel::WS_CLOSE_TENANT_FORBIDDEN,
+            "tenant_suspended",
+        );
     }
     tracing::info!(tenant = %tenant, state = state.as_str(), "tenant state changed");
     Ok(StatusCode::NO_CONTENT)

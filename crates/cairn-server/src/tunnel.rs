@@ -28,7 +28,7 @@ use {
         routing::RoutingTable,
     },
     axum::{
-        extract::ws::{Message as WsMessage, WebSocket},
+        extract::ws::{CloseFrame, Message as WsMessage, WebSocket},
         http::{header, HeaderMap, Request, StatusCode},
     },
     bytes::{Bytes, BytesMut},
@@ -49,9 +49,23 @@ use {
     },
     tokio::{
         io::{AsyncRead, AsyncWrite, ReadBuf},
-        sync::{mpsc, watch, Notify},
+        sync::{mpsc, oneshot, watch, Notify},
     },
 };
+
+/// RFC 6455 application close codes sent to pull-mode workers (RFC 0009 §7).
+pub const WS_CLOSE_KEY_REVOKED: u16 = 4401;
+pub const WS_CLOSE_TENANT_FORBIDDEN: u16 = 4403;
+pub const WS_CLOSE_CONFLICT: u16 = 4409;
+pub const WS_CLOSE_DEPLOYMENT_DELETED: u16 = 4410;
+pub const WS_CLOSE_GOING_AWAY: u16 = 1001;
+
+/// Reason attached to a server-initiated WebSocket Close frame on a worker tunnel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CloseReason {
+    pub code: u16,
+    pub reason: &'static str,
+}
 
 /// URI scheme for pull-mode deployments stored in `Deployment::endpoint`.
 pub const PULL_SCHEME: &str = "pull://";
@@ -170,6 +184,23 @@ pub fn validate_pool_name(pool: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Validates an optional pull worker `revision` identifier (1–128 ASCII chars in
+/// `[A-Za-z0-9._:@/-]`, such as a git SHA or container image digest).
+pub fn validate_revision_name(rev: &str) -> Result<(), &'static str> {
+    if rev.is_empty() || rev.len() > 128 {
+        return Err("revision must be between 1 and 128 characters");
+    }
+    if !rev
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'@' | b'/' | b'-'))
+    {
+        return Err(
+            "revision may contain only ASCII letters, digits, '.', '_', ':', '@', '/' and '-'",
+        );
+    }
+    Ok(())
+}
+
 /// Copies ONLY Cairnflow Ed25519 request-identity headers into a worker-bound request.
 /// Never copies `x-cairn-timestamp` / `x-cairn-signature` / `x-cairn-content-sha256`
 /// (those carry internal `ClusterSecret` HMACs and must never be exposed to customer workers).
@@ -254,19 +285,77 @@ impl HttpBody for TunnelReqBody {
 
 // ── WebSocket → AsyncRead + AsyncWrite adapter ────────────────────────────
 
+enum WsCloseState {
+    Open,
+    Sending(CloseReason),
+    Flushing,
+    Done,
+}
+
 /// Adapts an axum [`WebSocket`] into a continuous binary byte stream for HTTP/2.
+/// Watches `evict_rx` so server-initiated evictions send an explicit RFC 6455 Close
+/// frame with a 2-byte application code (`4401`/`4403`/`4409`/`4410`) before closing.
 pub(crate) struct WsByteStream {
     ws: WebSocket,
     read_buf: Bytes,
     eof: bool,
+    evict_rx: oneshot::Receiver<CloseReason>,
+    close_state: WsCloseState,
 }
 
 impl WsByteStream {
-    pub(crate) fn new(ws: WebSocket) -> Self {
+    pub(crate) fn new(ws: WebSocket, evict_rx: oneshot::Receiver<CloseReason>) -> Self {
         Self {
             ws,
             read_buf: Bytes::new(),
             eof: false,
+            evict_rx,
+            close_state: WsCloseState::Open,
+        }
+    }
+
+    fn poll_evict(&mut self, cx: &mut Context<'_>) -> Option<Poll<std::io::Result<()>>> {
+        loop {
+            match self.close_state {
+                WsCloseState::Open => {
+                    if let Poll::Ready(Ok(reason)) =
+                        std::future::Future::poll(Pin::new(&mut self.evict_rx), cx)
+                    {
+                        self.close_state = WsCloseState::Sending(reason);
+                    } else {
+                        return None;
+                    }
+                }
+                WsCloseState::Sending(reason) => {
+                    match Pin::new(&mut self.ws).poll_ready(cx) {
+                        Poll::Pending => return Some(Poll::Pending),
+                        Poll::Ready(Err(_)) => {
+                            self.close_state = WsCloseState::Done;
+                            self.eof = true;
+                            return Some(Poll::Ready(Ok(())));
+                        }
+                        Poll::Ready(Ok(())) => {}
+                    }
+                    let frame = CloseFrame {
+                        code: reason.code,
+                        reason: reason.reason.into(),
+                    };
+                    let _ = Pin::new(&mut self.ws).start_send(WsMessage::Close(Some(frame)));
+                    self.close_state = WsCloseState::Flushing;
+                }
+                WsCloseState::Flushing => match Pin::new(&mut self.ws).poll_flush(cx) {
+                    Poll::Pending => return Some(Poll::Pending),
+                    Poll::Ready(_) => {
+                        self.close_state = WsCloseState::Done;
+                        self.eof = true;
+                        return Some(Poll::Ready(Ok(())));
+                    }
+                },
+                WsCloseState::Done => {
+                    self.eof = true;
+                    return Some(Poll::Ready(Ok(())));
+                }
+            }
         }
     }
 }
@@ -277,6 +366,9 @@ impl AsyncRead for WsByteStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
+        if let Some(p) = self.poll_evict(cx) {
+            return p;
+        }
         if !self.read_buf.is_empty() {
             let n = self.read_buf.len().min(buf.remaining());
             buf.put_slice(&self.read_buf.split_to(n));
@@ -372,12 +464,18 @@ impl AsyncWrite for WsByteStream {
 /// One live HTTP/2-over-WebSocket worker connection attached to a deployment.
 pub struct WorkerConn {
     id: u64,
+    tenant: String,
+    key_id: Option<String>,
     pool: String,
     max_concurrency: usize,
+    connected_at_ms: u64,
+    revision: RwLock<Option<String>>,
+    services: RwLock<Vec<String>>,
     inflight: Arc<AtomicUsize>,
     inflight_zero: Arc<Notify>,
     sender: hyper::client::conn::http2::SendRequest<TunnelReqBody>,
     closed: Arc<AtomicBool>,
+    evict_tx: Mutex<Option<oneshot::Sender<CloseReason>>>,
 }
 
 impl WorkerConn {
@@ -385,8 +483,29 @@ impl WorkerConn {
         self.id
     }
 
+    pub fn tenant(&self) -> &str {
+        &self.tenant
+    }
+
+    pub fn key_id(&self) -> Option<&str> {
+        self.key_id.as_deref()
+    }
+
     pub fn pool(&self) -> &str {
         &self.pool
+    }
+
+    pub fn max_concurrency(&self) -> usize {
+        self.max_concurrency
+    }
+
+    pub fn connected_at_ms(&self) -> u64 {
+        self.connected_at_ms
+    }
+
+    pub fn set_attached(&self, revision: Option<String>, services: Vec<String>) {
+        *self.revision.write().unwrap() = revision;
+        *self.services.write().unwrap() = services;
     }
 
     pub fn inflight(&self) -> usize {
@@ -409,9 +528,35 @@ impl WorkerConn {
         self.closed.store(true, Ordering::Release);
     }
 
+    /// Marks the worker closed and triggers an explicit RFC 6455 WebSocket Close frame on
+    /// the tunnel driver.
+    pub fn evict(&self, reason: CloseReason) {
+        self.mark_closed();
+        if let Some(tx) = self.evict_tx.lock().unwrap().take() {
+            let _ = tx.send(reason);
+        }
+    }
+
     pub fn is_alive(&self) -> bool {
         !self.closed.load(Ordering::Acquire) && !self.sender.is_closed()
     }
+}
+
+/// Detailed snapshot of one connected pull worker returned by `GET /workers` (RFC 0009 §7).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PullWorkerDetail {
+    pub worker_id: String,
+    pub node: String,
+    pub pool: String,
+    pub deployment_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    pub services: Vec<String>,
+    pub inflight: usize,
+    pub max_concurrency: usize,
+    pub connected_at_ms: u64,
+    pub attached_to_non_current: bool,
 }
 
 pub struct InflightGuard {
@@ -620,6 +765,156 @@ impl TunnelPool {
         map.clear();
     }
 
+    /// Synchronously evicts all connected workers authenticated with `key_id` using WS close
+    /// code `4401` (`key_revoked`).
+    pub fn evict_key(&self, key_id: &str) -> usize {
+        let mut evicted = 0usize;
+        let mut map = self.inner.workers.write().unwrap();
+        map.retain(|_, list| {
+            list.retain(|w| {
+                if w.key_id() == Some(key_id) {
+                    w.evict(CloseReason {
+                        code: WS_CLOSE_KEY_REVOKED,
+                        reason: "key_revoked",
+                    });
+                    evicted += 1;
+                    false
+                } else {
+                    w.is_alive()
+                }
+            });
+            !list.is_empty()
+        });
+        evicted
+    }
+
+    /// Synchronously evicts all connected workers belonging to `tenant`.
+    pub fn evict_tenant(&self, tenant: &str, code: u16, reason: &'static str) -> usize {
+        let mut evicted = 0usize;
+        let mut map = self.inner.workers.write().unwrap();
+        map.retain(|(t, _), list| {
+            if t == tenant {
+                for w in list.iter() {
+                    w.evict(CloseReason { code, reason });
+                    evicted += 1;
+                }
+                false
+            } else {
+                true
+            }
+        });
+        evicted
+    }
+
+    /// Synchronously evicts all connected workers attached to `(tenant, deployment_id)` using
+    /// WS close code `4410` (`deployment_deleted`).
+    pub fn evict_deployment(&self, tenant: &str, deployment_id: &str) -> usize {
+        let mut evicted = 0usize;
+        let mut map = self.inner.workers.write().unwrap();
+        if let Some(list) = map.remove(&(tenant.to_string(), deployment_id.to_string())) {
+            for w in list {
+                w.evict(CloseReason {
+                    code: WS_CLOSE_DEPLOYMENT_DELETED,
+                    reason: "deployment_deleted",
+                });
+                evicted += 1;
+            }
+        }
+        evicted
+    }
+
+    /// Re-validates every connected worker against the current key registry, tenant states,
+    /// and deployment registry, synchronously evicting any revoked/suspended/deleted tunnels.
+    /// Env/bootstrap keys (`key_id == None`) are never evicted as missing from the key book.
+    pub fn evict_stale(
+        &self,
+        auth_required: bool,
+        keys: &crate::auth::Keys,
+        settings: Option<&crate::tenants::TenantSettings>,
+        registry: &crate::registry::Registry,
+    ) -> usize {
+        let mut evicted = 0usize;
+        let mut map = self.inner.workers.write().unwrap();
+        map.retain(|(tenant, deployment_id), list| {
+            let tenant_forbidden = settings.is_some_and(|s| {
+                cairn_store::TenantId::new(tenant)
+                    .ok()
+                    .is_some_and(|tid| s.flags(&tid).state().refuses_turns())
+            });
+            let deployment_gone = !registry.contains(deployment_id);
+            list.retain(|w| {
+                if auth_required {
+                    if let Some(kid) = w.key_id() {
+                        if keys.identify(kid).is_none() {
+                            w.evict(CloseReason {
+                                code: WS_CLOSE_KEY_REVOKED,
+                                reason: "key_revoked",
+                            });
+                            evicted += 1;
+                            return false;
+                        }
+                    }
+                }
+                if tenant_forbidden {
+                    w.evict(CloseReason {
+                        code: WS_CLOSE_TENANT_FORBIDDEN,
+                        reason: "tenant_suspended",
+                    });
+                    evicted += 1;
+                    return false;
+                }
+                if deployment_gone {
+                    w.evict(CloseReason {
+                        code: WS_CLOSE_DEPLOYMENT_DELETED,
+                        reason: "deployment_deleted",
+                    });
+                    evicted += 1;
+                    return false;
+                }
+                w.is_alive()
+            });
+            !list.is_empty()
+        });
+        evicted
+    }
+
+    /// Returns detailed snapshots of live local workers for `GET /workers` and cluster fan-out.
+    pub fn local_worker_details(&self, node: &str, tenant: Option<&str>) -> Vec<PullWorkerDetail> {
+        let map = self.inner.workers.read().unwrap();
+        let mut out = Vec::new();
+        for ((t, deployment_id), list) in map.iter() {
+            if let Some(want) = tenant {
+                if t != want {
+                    continue;
+                }
+            }
+            for w in list.iter().filter(|w| w.is_alive()) {
+                out.push(PullWorkerDetail {
+                    worker_id: format!("{node}-{}", w.id),
+                    node: node.to_string(),
+                    pool: w.pool.clone(),
+                    deployment_id: deployment_id.clone(),
+                    revision: w.revision.read().unwrap().clone(),
+                    services: w.services.read().unwrap().clone(),
+                    inflight: w.inflight(),
+                    max_concurrency: w.max_concurrency,
+                    connected_at_ms: w.connected_at_ms,
+                    attached_to_non_current: false,
+                });
+            }
+        }
+        out
+    }
+
+    /// Returns `true` if `(tenant, deployment_id)` has at least one live worker locally or on
+    /// any cluster peer (refreshes peer map on local miss).
+    pub async fn has_any_workers(&self, tenant: &str, deployment_id: &str) -> bool {
+        if self.worker_count(tenant, deployment_id) > 0 {
+            return true;
+        }
+        !self.find_peers_for(tenant, deployment_id).await.is_empty()
+    }
+
     /// Gracefully shuts down all connected pull workers and internal BIDI bridges, awaiting
     /// clean closure up to `max_wait` so workers immediately fail over to surviving nodes and
     /// `AppState` references drop cleanly (RFC 0009 §5).
@@ -650,11 +945,14 @@ impl TunnelPool {
     pub async fn handshake_and_discover(
         &self,
         ws: WebSocket,
+        tenant: &str,
+        key_id: Option<String>,
         pool: &str,
         max_concurrency: usize,
         signing: Option<(&crate::identity::Identity, &str)>,
     ) -> Result<(Arc<WorkerConn>, Deployment, tokio::task::JoinHandle<()>), DiscoveryError> {
-        let io = TokioIo::new(WsByteStream::new(ws));
+        let (evict_tx, evict_rx) = oneshot::channel();
+        let io = TokioIo::new(WsByteStream::new(ws, evict_rx));
         let mut h2_builder = hyper::client::conn::http2::Builder::new(TokioExecutor::new());
         h2_builder
             .timer(TokioTimer::new())
@@ -683,12 +981,18 @@ impl TunnelPool {
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let worker = Arc::new(WorkerConn {
             id,
+            tenant: tenant.to_string(),
+            key_id,
             pool: pool.to_string(),
             max_concurrency: max_concurrency.clamp(1, MAX_WORKER_CONCURRENCY),
+            connected_at_ms: cairn_store::entropy::now_ms(),
+            revision: RwLock::new(None),
+            services: RwLock::new(Vec::new()),
             inflight: Arc::new(AtomicUsize::new(0)),
             inflight_zero: Arc::new(Notify::new()),
             sender,
             closed,
+            evict_tx: Mutex::new(Some(evict_tx)),
         });
 
         let deployment = match discover_over_worker(&worker, pool, signing).await {

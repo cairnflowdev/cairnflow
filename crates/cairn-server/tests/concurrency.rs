@@ -250,6 +250,7 @@ async fn spawn_runtime_with(
         rr_compression: None,
         replay_cache: false,
         transport: None,
+        revision: None,
         services: manifest().services,
     });
 

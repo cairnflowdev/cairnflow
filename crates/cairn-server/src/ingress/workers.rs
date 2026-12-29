@@ -6,9 +6,10 @@
 use {
     super::*,
     crate::tunnel::{
-        self, InternalBidiOpenReply, PullWorkerSummary, DEFAULT_MAX_CONCURRENCY,
-        INTERNAL_PULL_PROXY_ERR_HEADER, INTERNAL_PULL_PROXY_ERR_TOO_LARGE,
+        self, CloseReason, InternalBidiOpenReply, PullWorkerDetail, PullWorkerSummary,
+        DEFAULT_MAX_CONCURRENCY, INTERNAL_PULL_PROXY_ERR_HEADER, INTERNAL_PULL_PROXY_ERR_TOO_LARGE,
         INTERNAL_PULL_PROXY_ERR_TRANSPORT, MAX_WORKER_CONCURRENCY, PULL_SUBPROTOCOL,
+        WS_CLOSE_CONFLICT, WS_CLOSE_GOING_AWAY, WS_CLOSE_KEY_REVOKED, WS_CLOSE_TENANT_FORBIDDEN,
         WS_MAX_FRAME_SIZE, WS_MAX_MESSAGE_SIZE, WS_MAX_WRITE_BUFFER_SIZE,
     },
     axum::{
@@ -24,6 +25,22 @@ use {
 /// dropping the tunnel.
 const WORKER_SHUTDOWN_INFLIGHT_GRACE: Duration = Duration::from_secs(2);
 const WORKER_SHUTDOWN_DRIVER_GRACE: Duration = Duration::from_millis(500);
+/// Periodic auth + tenant-state re-validation cadence on open worker tunnels (<= 30 s).
+const WORKER_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+/// Maximum tunnel lifetime before graceful GOAWAY + jittered reconnect (4 hours).
+const WORKER_MAX_LIFETIME_BASE: Duration = Duration::from_secs(4 * 3600);
+const WORKER_MAX_LIFETIME_JITTER_MS: u64 = 15 * 60 * 1000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActivateMode {
+    /// Activate new revisions; only activate an existing older revision if the current
+    /// deployment has zero healthy online workers (prevents silent rollback during drain).
+    Auto,
+    /// Never move current service pointers.
+    False,
+    /// Always promote the matching revision to current (supports intentional rollback).
+    Force,
+}
 
 /// Aborts a spawned `JoinHandle` if dropped before finishing (prevents detached H2 driver
 /// tasks from outliving a cancelled `run_worker_session`).
@@ -56,7 +73,7 @@ fn offers_pull_subprotocol(headers: &HeaderMap) -> bool {
         .any(|tok| tok.trim() == PULL_SUBPROTOCOL)
 }
 
-/// `GET /workers/connect?pool=<name>[&activate=true|false]`
+/// `GET /workers/connect?pool=<name>[&activate=true|false|force][&revision=<rev>]`
 ///
 /// Upgrades an authenticated worker connection to WebSocket (`cairnflow.pull.v1`), runs
 /// HTTP/2 `/discover` inside the reverse tunnel, attaches to an existing matching
@@ -68,6 +85,7 @@ pub(super) async fn connect_worker(
     meta: Meta,
     Query(q): Query<HashMap<String, String>>,
     headers: HeaderMap,
+    ext: axum::http::Extensions,
     ws: WebSocketUpgrade,
 ) -> ApiResult<Response> {
     if st.tunnels.is_shutting_down() {
@@ -88,6 +106,15 @@ pub(super) async fn connect_worker(
         .map_err(|why| ApiError(StatusCode::BAD_REQUEST, why.to_string()))?;
     let pool = pool.to_string();
 
+    let revision = match q.get("revision").map(String::as_str) {
+        None => None,
+        Some(rev) => {
+            tunnel::validate_revision_name(rev)
+                .map_err(|why| ApiError(StatusCode::BAD_REQUEST, why.to_string()))?;
+            Some(rev.to_string())
+        }
+    };
+
     if !offers_pull_subprotocol(&headers) {
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
@@ -96,12 +123,13 @@ pub(super) async fn connect_worker(
     }
 
     let activate = match q.get("activate").map(String::as_str) {
-        None | Some("true") => true,
-        Some("false") => false,
+        None | Some("true") => ActivateMode::Auto,
+        Some("false") => ActivateMode::False,
+        Some("force") => ActivateMode::Force,
         Some(v) => {
             return Err(ApiError(
                 StatusCode::BAD_REQUEST,
-                format!("activate must be true or false, not {v:?}"),
+                format!("activate must be true, false, or force, not {v:?}"),
             ));
         }
     };
@@ -151,6 +179,10 @@ pub(super) async fn connect_worker(
     };
 
     let req_meta = meta.map(|axum::Extension(m)| m);
+    let mut auth_ext = axum::http::Extensions::new();
+    if let Some(ci) = ext.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>() {
+        auth_ext.insert(*ci);
+    }
     Ok(ws
         .protocols([PULL_SUBPROTOCOL])
         .max_frame_size(WS_MAX_FRAME_SIZE)
@@ -163,8 +195,11 @@ pub(super) async fn connect_worker(
                 st,
                 who,
                 req_meta,
+                headers,
+                auth_ext,
                 tenant,
                 pool,
+                revision,
                 activate,
                 max_concurrency,
                 socket,
@@ -178,9 +213,12 @@ async fn run_worker_session(
     st: AppState,
     who: crate::auth::Identity,
     meta: Option<crate::audit::RequestMeta>,
+    req_headers: HeaderMap,
+    req_ext: axum::http::Extensions,
     tenant: cairn_store::TenantId,
     pool: String,
-    activate: bool,
+    revision: Option<String>,
+    activate: ActivateMode,
     max_concurrency: usize,
     socket: axum::extract::ws::WebSocket,
 ) {
@@ -198,6 +236,8 @@ async fn run_worker_session(
             _ = stop_wait => return,
             res = st.tunnels.handshake_and_discover(
                 socket,
+                tenant.as_str(),
+                who.key_id.clone(),
                 &pool,
                 max_concurrency,
                 Some((&st.identity, tenant.as_str())),
@@ -226,7 +266,13 @@ async fn run_worker_session(
             pool = %pool,
             "rejecting pull worker without requestIdentity: v1 (--deploy-require-identity)"
         );
-        worker.mark_closed();
+        worker.evict(CloseReason {
+            code: WS_CLOSE_CONFLICT,
+            reason: "identity_required",
+        });
+        if let Some(h) = driver.take() {
+            let _ = tokio::time::timeout(WORKER_SHUTDOWN_DRIVER_GRACE, h).await;
+        }
         return;
     }
     if st.deploy_no_rr_compression {
@@ -241,12 +287,20 @@ async fn run_worker_session(
             pool = %pool,
             "rejecting REQUEST_RESPONSE pull worker without gzip compression (--deploy-require-compression)"
         );
-        worker.mark_closed();
+        worker.evict(CloseReason {
+            code: WS_CLOSE_CONFLICT,
+            reason: "compression_required",
+        });
+        if let Some(h) = driver.take() {
+            let _ = tokio::time::timeout(WORKER_SHUTDOWN_DRIVER_GRACE, h).await;
+        }
         return;
     }
     deployment.tenant = tenant.as_str().to_string();
+    deployment.revision = revision.clone();
+    let svc_names: Vec<String> = deployment.services.iter().map(|s| s.name.clone()).collect();
 
-    // Reuse an existing immutable deployment revision if the manifest matches identically;
+    // Reuse an existing immutable deployment revision if the manifest and `revision` match;
     // otherwise register a brand-new revision so pinned in-flight invocations on older
     // revisions continue running on older worker replicas cleanly.
     let deployment_id = match register_or_reuse_pull_deployment(
@@ -268,7 +322,13 @@ async fn run_worker_session(
                 error = %e.public_message(),
                 "pull worker deployment registration failed; closing tunnel"
             );
-            worker.mark_closed();
+            worker.evict(CloseReason {
+                code: WS_CLOSE_CONFLICT,
+                reason: "registration_failed",
+            });
+            if let Some(h) = driver.take() {
+                let _ = tokio::time::timeout(WORKER_SHUTDOWN_DRIVER_GRACE, h).await;
+            }
             return;
         }
     };
@@ -278,6 +338,7 @@ async fn run_worker_session(
         return;
     }
 
+    worker.set_attached(revision, svc_names);
     let worker_id = worker.id();
     let guard = st
         .tunnels
@@ -294,44 +355,123 @@ async fn run_worker_session(
     st.router.partitions.deployments_changed().await;
 
     let mut handle = driver.take().expect("driver handle present");
+    let mut jitter_bytes = [0u8; 8];
+    cairn_store::entropy::fill(&mut jitter_bytes);
+    let jitter_ms = u64::from_le_bytes(jitter_bytes) % WORKER_MAX_LIFETIME_JITTER_MS;
+    let max_lifetime =
+        tokio::time::sleep(WORKER_MAX_LIFETIME_BASE + Duration::from_millis(jitter_ms));
+    tokio::pin!(max_lifetime);
+    let mut heartbeat = tokio::time::interval(WORKER_HEARTBEAT_INTERVAL);
+    heartbeat.tick().await; // consume immediate first tick
     let stop_wait = async {
         let _ = shutdown_rx.wait_for(|v| *v).await;
     };
-    tokio::select! {
-        _ = &mut handle => {
-            drop(guard);
-            tracing::info!(
-                tenant = %tenant,
-                pool = %pool,
-                deployment_id = %deployment_id,
-                worker_id,
-                "pull worker disconnected"
-            );
-        }
-        _ = stop_wait => {
-            // Node is shutting down: stop dispatching new turns, let active streams drain
-            // briefly, then drop `worker` so hyper closes the HTTP/2-over-WS tunnel cleanly.
-            drop(guard);
-            let _ = tokio::time::timeout(
-                WORKER_SHUTDOWN_INFLIGHT_GRACE,
-                worker.wait_inflight_zero(),
-            )
-            .await;
-            drop(worker);
-            if tokio::time::timeout(WORKER_SHUTDOWN_DRIVER_GRACE, &mut handle)
-                .await
-                .is_err()
-            {
-                handle.abort();
-                let _ = handle.await;
+    tokio::pin!(stop_wait);
+
+    loop {
+        tokio::select! {
+            _ = &mut handle => {
+                drop(guard);
+                tracing::info!(
+                    tenant = %tenant,
+                    pool = %pool,
+                    deployment_id = %deployment_id,
+                    worker_id,
+                    "pull worker disconnected"
+                );
+                return;
             }
-            tracing::info!(
-                tenant = %tenant,
-                pool = %pool,
-                deployment_id = %deployment_id,
-                worker_id,
-                "pull worker closed for node shutdown"
-            );
+            _ = heartbeat.tick() => {
+                if !st.auth.still_valid(&req_headers, &req_ext) {
+                    drop(guard);
+                    worker.evict(CloseReason {
+                        code: WS_CLOSE_KEY_REVOKED,
+                        reason: "key_revoked",
+                    });
+                    if tokio::time::timeout(WORKER_SHUTDOWN_DRIVER_GRACE, &mut handle)
+                        .await
+                        .is_err()
+                    {
+                        handle.abort();
+                        let _ = handle.await;
+                    }
+                    return;
+                }
+                let tenant_forbidden = st
+                    .tenant_settings
+                    .as_ref()
+                    .is_some_and(|s| s.flags(&tenant).state().refuses_turns());
+                if tenant_forbidden {
+                    drop(guard);
+                    worker.evict(CloseReason {
+                        code: WS_CLOSE_TENANT_FORBIDDEN,
+                        reason: "tenant_suspended",
+                    });
+                    if tokio::time::timeout(WORKER_SHUTDOWN_DRIVER_GRACE, &mut handle)
+                        .await
+                        .is_err()
+                    {
+                        handle.abort();
+                        let _ = handle.await;
+                    }
+                    return;
+                }
+            }
+            _ = &mut max_lifetime => {
+                // Max connection lifetime reached: stop dispatching new turns, let active
+                // streams drain briefly, then close cleanly (1001) so the worker reconnects.
+                drop(guard);
+                let _ = tokio::time::timeout(
+                    WORKER_SHUTDOWN_INFLIGHT_GRACE,
+                    worker.wait_inflight_zero(),
+                )
+                .await;
+                worker.evict(CloseReason {
+                    code: WS_CLOSE_GOING_AWAY,
+                    reason: "max_lifetime",
+                });
+                if tokio::time::timeout(WORKER_SHUTDOWN_DRIVER_GRACE, &mut handle)
+                    .await
+                    .is_err()
+                {
+                    handle.abort();
+                    let _ = handle.await;
+                }
+                tracing::info!(
+                    tenant = %tenant,
+                    pool = %pool,
+                    deployment_id = %deployment_id,
+                    worker_id,
+                    "pull worker rotated after max lifetime"
+                );
+                return;
+            }
+            _ = &mut stop_wait => {
+                // Node is shutting down: stop dispatching new turns, let active streams drain
+                // briefly, then drop `worker` so hyper closes the HTTP/2-over-WS tunnel cleanly.
+                drop(guard);
+                let _ = tokio::time::timeout(
+                    WORKER_SHUTDOWN_INFLIGHT_GRACE,
+                    worker.wait_inflight_zero(),
+                )
+                .await;
+                drop(worker);
+                if tokio::time::timeout(WORKER_SHUTDOWN_DRIVER_GRACE, &mut handle)
+                    .await
+                    .is_err()
+                {
+                    handle.abort();
+                    let _ = handle.await;
+                }
+                tracing::info!(
+                    tenant = %tenant,
+                    pool = %pool,
+                    deployment_id = %deployment_id,
+                    worker_id,
+                    "pull worker closed for node shutdown"
+                );
+                return;
+            }
         }
     }
 }
@@ -357,11 +497,13 @@ async fn write_audit_intent(
     Ok(Some(intent))
 }
 
-/// Refreshes any deployments referenced by `tenant`'s bucket catalog for `deployment.services`
-/// into `st.registry` so simultaneous multi-node boots discover a peer's freshly created revision.
+/// Refreshes all deployments of `tenant` in the bucket (including non-current revisions of
+/// `pull://<pool>`) into `st.registry` so simultaneous multi-node boots and draining pods
+/// always see every existing revision of the pool.
 async fn hydrate_pull_revisions_from_bucket(
     st: &AppState,
     tenant: &cairn_store::TenantId,
+    pool: &str,
     services: &[discovery::ServiceManifest],
 ) -> Result<(), ApiError> {
     let Some(store) = &st.deployments else {
@@ -375,6 +517,15 @@ async fn hydrate_pull_revisions_from_bucket(
             ids.insert(id.clone());
         }
     }
+    // Hydrate every deployment belonging to `tenant` so older pull revisions of `pull://<pool>`
+    // are also visible on peers without waiting for the next full refresh tick.
+    let all_ids = store.list_ids().await.map_err(store_error)?;
+    for (t, id) in all_ids {
+        if &t == tenant {
+            ids.insert(id);
+        }
+    }
+    let want_endpoint = format!("{}{pool}", tunnel::PULL_SCHEME);
     let snapshot = st.registry.snapshot();
     for id in ids {
         if snapshot.get(&id).is_some() {
@@ -383,7 +534,10 @@ async fn hydrate_pull_revisions_from_bucket(
         if let Some(raw) = store.get(tenant, &id).await.map_err(store_error)? {
             if let Ok(mut d) = serde_json::from_slice::<discovery::Deployment>(&raw) {
                 d.tenant = tenant.as_str().to_string();
-                st.registry.insert(d);
+                if d.endpoint == want_endpoint || loaded.doc.services.values().any(|cur| cur == &id)
+                {
+                    st.registry.insert(d);
+                }
             }
         }
     }
@@ -428,7 +582,7 @@ async fn register_or_reuse_pull_deployment(
     tenant: &cairn_store::TenantId,
     pool: &str,
     mut deployment: discovery::Deployment,
-    activate: bool,
+    activate: ActivateMode,
 ) -> Result<String, ApiError> {
     // Serialize registration per `(tenant, pool)` on this node so N concurrent replicas
     // connecting simultaneously reuse one deployment revision instead of minting N duplicates.
@@ -442,7 +596,7 @@ async fn register_or_reuse_pull_deployment(
         .find(|d| d.same_pull_revision(&deployment))
         .cloned();
     if matched.is_none() && st.deployments.is_some() {
-        hydrate_pull_revisions_from_bucket(st, tenant, &deployment.services).await?;
+        hydrate_pull_revisions_from_bucket(st, tenant, pool, &deployment.services).await?;
         snapshot = st.registry.snapshot();
         matched = snapshot
             .deployments()
@@ -461,11 +615,34 @@ async fn register_or_reuse_pull_deployment(
             Err(e) => return Err(e),
         };
         if reusable {
-            if activate {
-                let needs_activate = existing.services.iter().any(|s| {
-                    snapshot.current_id(tenant.as_str(), &s.name) != Some(existing_id.as_str())
-                });
-                if needs_activate {
+            if activate != ActivateMode::False {
+                // Only promote an older matching revision when:
+                // - the caller explicitly asked for `activate=force` (intentional rollback), OR
+                // - the service has no current deployment, OR
+                // - the current deployment has zero healthy online workers (prevents a
+                //   draining v1 pod reconnect from silently rolling back a healthy v2 deploy).
+                let mut should_promote = false;
+                for s in &existing.services {
+                    match snapshot.current_id(tenant.as_str(), &s.name) {
+                        None => {
+                            should_promote = true;
+                        }
+                        Some(cur) if cur == existing_id.as_str() => {}
+                        Some(cur) => {
+                            if activate == ActivateMode::Force
+                                || !st.tunnels.has_any_workers(tenant.as_str(), cur).await
+                            {
+                                should_promote = true;
+                            } else {
+                                // Current deployment is healthy with live workers: refuse to
+                                // silently roll back; attach quietly to `existing_id`.
+                                should_promote = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if should_promote {
                     let svc_names: Vec<&str> =
                         existing.services.iter().map(|s| s.name.as_str()).collect();
                     let intent = write_audit_intent(
@@ -538,6 +715,7 @@ async fn register_or_reuse_pull_deployment(
     let services = deployment.services.clone();
     let svc_names: Vec<&str> = services.iter().map(|s| s.name.as_str()).collect();
 
+    let activate_new = activate != ActivateMode::False;
     let intent = write_audit_intent(
         st,
         who,
@@ -549,7 +727,7 @@ async fn register_or_reuse_pull_deployment(
             "endpoint": deployment.endpoint,
             "pool": pool,
             "services": svc_names,
-            "activate": activate,
+            "activate": activate_new,
             "source": "pull_worker",
         }),
     )
@@ -565,11 +743,11 @@ async fn register_or_reuse_pull_deployment(
                     .await
                     .map_err(store_error)?;
                 st.registry.insert(deployment);
-                if activate {
+                if activate_new {
                     promote_pull_services(st, tenant, &id, &services).await?;
                 }
             }
-            None if activate => {
+            None if activate_new => {
                 st.registry.upsert(deployment);
             }
             None => {
@@ -698,6 +876,78 @@ pub(super) struct PullProxyQuery {
     pool: String,
     service: String,
     handler: String,
+}
+
+/// `GET /workers[?scope=local|cluster][&tenant=<t>]` — lists live pull-mode workers for
+/// the acting tenant (RFC 0009 §7), flagging `attachedToNonCurrent: true` when a worker is
+/// attached to an older deployment while the current deployment has zero online workers.
+pub(super) async fn list_workers(
+    State(st): State<AppState>,
+    axum::Extension(who): axum::Extension<crate::auth::Identity>,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let cluster = observe::parse_scope(&q)?;
+    let tenant = acting_tenant(&who, &q)?;
+    let node = st.me();
+    let mut workers = st
+        .tunnels
+        .local_worker_details(&node, Some(tenant.as_str()));
+    let mut missing = Vec::new();
+    if cluster {
+        let query = vec![("tenant", tenant.as_str().to_string())];
+        let fanned = observe::fan_out::<Vec<PullWorkerDetail>>(
+            &st,
+            "/internal/pull/workers/details",
+            &query,
+        )
+        .await;
+        for (_, part) in fanned.parts {
+            workers.extend(part);
+        }
+        missing = fanned.missing;
+    }
+
+    // Compute `attachedToNonCurrent`: true iff this worker serves at least one service whose
+    // current revision is a *different* deployment that currently has 0 online workers.
+    let online_deployments: BTreeSet<&str> =
+        workers.iter().map(|w| w.deployment_id.as_str()).collect();
+    let catalog = st.registry.snapshot();
+    let flags: Vec<bool> = workers
+        .iter()
+        .map(|w| {
+            w.services.iter().any(|svc| {
+                catalog
+                    .current_id(tenant.as_str(), svc)
+                    .is_some_and(|cur| cur != w.deployment_id && !online_deployments.contains(cur))
+            })
+        })
+        .collect();
+    for (w, flag) in workers.iter_mut().zip(flags) {
+        w.attached_to_non_current = flag;
+    }
+
+    workers.sort_by(|a, b| {
+        a.pool
+            .cmp(&b.pool)
+            .then_with(|| a.deployment_id.cmp(&b.deployment_id))
+            .then_with(|| a.worker_id.cmp(&b.worker_id))
+    });
+    Ok(Json(serde_json::json!({
+        "scope": if cluster { "cluster" } else { "local" },
+        "partial": !missing.is_empty(),
+        "missing": missing,
+        "workers": workers,
+    })))
+}
+
+/// `GET /internal/pull/workers/details[?tenant=<t>]` — detailed local workers for `GET /workers` fan-out.
+pub(super) async fn internal_pull_worker_details(
+    State(st): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Json<Vec<PullWorkerDetail>> {
+    let node = st.me();
+    let tenant = q.get("tenant").map(String::as_str);
+    Json(st.tunnels.local_worker_details(&node, tenant))
 }
 
 /// `GET /internal/pull/workers` — lists deployments with live local pull workers on this node.

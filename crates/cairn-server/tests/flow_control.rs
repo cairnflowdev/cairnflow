@@ -482,6 +482,7 @@ fn deployment(endpoint: String) -> cairn_server::discovery::Deployment {
         rr_compression: None,
         replay_cache: false,
         transport: None,
+        revision: None,
         services: manifest().services,
     }
 }
