@@ -11,9 +11,9 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use cairnflow_core::{
-    CairnRng, CallSpec, CommandTicket, HandlerResult, InvocationInfo, JournalResult, Leaf,
-    QueueMark, RunOutcome, RunScope, ScheduleMark, SignalId, StreamRecordIdent, TerminalError,
-    TurnHandle,
+    span_id_of, CairnRng, CallSpec, CommandTicket, HandlerResult, InvocationInfo, JournalResult,
+    Leaf, LogLevel, QueueMark, RunOutcome, RunScope, ScheduleMark, SignalId, StreamRecordIdent,
+    TerminalError, TurnHandle, LOG_STREAM, TRACE_STREAM,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -870,6 +870,339 @@ pub trait ContextStreams: private::Sealed {
             target: HandleTarget::Turn(self.turn().clone()),
         }
     }
+
+    /// Returns the durable structured log handle writing to `$log` (filtered by invocation log level).
+    fn log(&self) -> LogHandle {
+        LogHandle {
+            target: HandleTarget::Turn(self.turn().clone()),
+        }
+    }
+
+    /// Returns the durable trace handle writing spans to `$trace`.
+    fn trace(&self) -> TraceHandle {
+        TraceHandle {
+            target: HandleTarget::Turn(self.turn().clone()),
+        }
+    }
+}
+
+impl HandleTarget {
+    fn now_ms(&self) -> i64 {
+        match self {
+            HandleTarget::Turn(t) => t.now_ms(),
+            HandleTarget::Run(s) => s.now_ms(),
+        }
+    }
+
+    fn log_level(&self) -> LogLevel {
+        match self {
+            HandleTarget::Turn(t) => t.log_level(),
+            HandleTarget::Run(s) => s.log_level(),
+        }
+    }
+
+    fn invocation_id_hex(&self) -> String {
+        match self {
+            HandleTarget::Turn(t) => t.invocation_id_hex(),
+            HandleTarget::Run(s) => s.invocation_id_hex(),
+        }
+    }
+
+    fn is_stopping(&self) -> bool {
+        match self {
+            HandleTarget::Turn(t) => t.is_stopping(),
+            HandleTarget::Run(s) => s.is_stopping(),
+        }
+    }
+
+    fn current_span(&self) -> Option<String> {
+        match self {
+            HandleTarget::Turn(t) => t.current_span(),
+            HandleTarget::Run(s) => s.current_span(),
+        }
+    }
+
+    fn push_span(&self, id: String) {
+        match self {
+            HandleTarget::Turn(t) => t.push_span(id),
+            HandleTarget::Run(s) => s.push_span(id),
+        }
+    }
+
+    fn pop_span(&self, id: &str) {
+        match self {
+            HandleTarget::Turn(t) => t.pop_span(id),
+            HandleTarget::Run(s) => s.pop_span(id),
+        }
+    }
+
+    fn append_durable(
+        &self,
+        stream_name: &str,
+        builder: Box<dyn FnOnce(StreamRecordIdent) -> Bytes>,
+    ) -> Option<StreamRecordIdent> {
+        match self {
+            HandleTarget::Turn(t) => t.append_stream(stream_name, true, None, Some(builder)),
+            HandleTarget::Run(s) => s.append_stream(stream_name, true, Some(builder)),
+        }
+    }
+}
+
+/// Durable structured log handle writing JSON records to the `$log` stream (wire v4).
+#[derive(Clone)]
+pub struct LogHandle {
+    target: HandleTarget,
+}
+
+impl LogHandle {
+    fn emit(&self, level: LogLevel, msg: &str, attrs: Option<serde_json::Value>) {
+        if level < self.target.log_level() {
+            return;
+        }
+        let ts = self.target.now_ms();
+        let level_str = level.as_str();
+        let mut obj = serde_json::Map::with_capacity(4);
+        obj.insert("ts".to_string(), serde_json::json!(ts));
+        obj.insert("level".to_string(), serde_json::json!(level_str));
+        obj.insert("msg".to_string(), serde_json::json!(msg));
+        if let Some(a) = attrs {
+            obj.insert("attrs".to_string(), a);
+        }
+        let payload = Bytes::from(
+            serde_json::to_vec(&serde_json::Value::Object(obj)).unwrap_or_else(|e| {
+                format!("{{\"unserializable\":{:?}}}", e.to_string()).into_bytes()
+            }),
+        );
+        self.target
+            .append_durable(LOG_STREAM, Box::new(move |_| payload));
+    }
+
+    pub fn debug(&self, msg: &str) {
+        self.emit(LogLevel::Debug, msg, None);
+    }
+
+    pub fn info(&self, msg: &str) {
+        self.emit(LogLevel::Info, msg, None);
+    }
+
+    pub fn warn(&self, msg: &str) {
+        self.emit(LogLevel::Warn, msg, None);
+    }
+
+    pub fn error(&self, msg: &str) {
+        self.emit(LogLevel::Error, msg, None);
+    }
+
+    pub fn debug_with<A: Serialize>(&self, msg: &str, attrs: &A) {
+        self.emit(LogLevel::Debug, msg, serde_json::to_value(attrs).ok());
+    }
+
+    pub fn info_with<A: Serialize>(&self, msg: &str, attrs: &A) {
+        self.emit(LogLevel::Info, msg, serde_json::to_value(attrs).ok());
+    }
+
+    pub fn warn_with<A: Serialize>(&self, msg: &str, attrs: &A) {
+        self.emit(LogLevel::Warn, msg, serde_json::to_value(attrs).ok());
+    }
+
+    pub fn error_with<A: Serialize>(&self, msg: &str, attrs: &A) {
+        self.emit(LogLevel::Error, msg, serde_json::to_value(attrs).ok());
+    }
+}
+
+/// Durable trace handle writing nested spans to the `$trace` stream (wire v4).
+#[derive(Clone)]
+pub struct TraceHandle {
+    target: HandleTarget,
+}
+
+impl TraceHandle {
+    /// Opens a span that automatically emits its `end` record when dropped.
+    pub fn enter(&self, name: impl Into<String>) -> SpanGuard {
+        self.open(name.into(), None)
+    }
+
+    /// Opens a span with initial JSON attributes that automatically emits `end` on drop.
+    pub fn enter_with<A: Serialize>(&self, name: impl Into<String>, attrs: &A) -> SpanGuard {
+        self.open(name.into(), serde_json::to_value(attrs).ok())
+    }
+
+    /// Runs an async block inside a named span, recording `"ok"` or `"error"` automatically.
+    pub async fn span<T, F, Fut>(&self, name: impl Into<String>, f: F) -> HandlerResult<T>
+    where
+        F: FnOnce(&mut SpanGuard) -> Fut,
+        Fut: Future<Output = HandlerResult<T>>,
+    {
+        let mut guard = self.open(name.into(), None);
+        let res = f(&mut guard).await;
+        if let Err(ref e) = res {
+            guard.set_error(e.to_string());
+        }
+        guard.finish();
+        res
+    }
+
+    /// Runs an async block inside a named span with initial attributes.
+    pub async fn span_with<T, A, F, Fut>(
+        &self,
+        name: impl Into<String>,
+        attrs: &A,
+        f: F,
+    ) -> HandlerResult<T>
+    where
+        A: Serialize,
+        F: FnOnce(&mut SpanGuard) -> Fut,
+        Fut: Future<Output = HandlerResult<T>>,
+    {
+        let mut guard = self.open(name.into(), serde_json::to_value(attrs).ok());
+        let res = f(&mut guard).await;
+        if let Err(ref e) = res {
+            guard.set_error(e.to_string());
+        }
+        guard.finish();
+        res
+    }
+
+    fn open(&self, name: String, attrs: Option<serde_json::Value>) -> SpanGuard {
+        let inv_hex = self.target.invocation_id_hex();
+        let parent_id = self.target.current_span();
+        let ts = self.target.now_ms();
+
+        let inv_for_build = inv_hex.clone();
+        let parent_for_build = parent_id.clone();
+        let name_for_build = name.clone();
+        let opened = self.target.append_durable(
+            TRACE_STREAM,
+            Box::new(move |ident| {
+                let sid = span_id_of(&inv_for_build, ident.step, ident.k);
+                let mut obj = serde_json::Map::with_capacity(6);
+                obj.insert("kind".to_string(), serde_json::json!("start"));
+                obj.insert("span_id".to_string(), serde_json::json!(sid));
+                obj.insert(
+                    "parent_id".to_string(),
+                    match parent_for_build {
+                        Some(p) => serde_json::json!(p),
+                        None => serde_json::Value::Null,
+                    },
+                );
+                obj.insert("name".to_string(), serde_json::json!(name_for_build));
+                obj.insert("ts".to_string(), serde_json::json!(ts));
+                if let Some(a) = attrs {
+                    obj.insert("attrs".to_string(), a);
+                }
+                Bytes::from(serde_json::to_vec(&serde_json::Value::Object(obj)).unwrap_or_default())
+            }),
+        );
+
+        let span_id = opened.map(|ident| span_id_of(&inv_hex, ident.step, ident.k));
+        if let Some(ref sid) = span_id {
+            self.target.push_span(sid.clone());
+        }
+        SpanGuard {
+            target: self.target.clone(),
+            span_id,
+            parent_id,
+            name,
+            attrs: serde_json::Map::new(),
+            error: None,
+            finished: false,
+        }
+    }
+}
+
+/// RAII guard for an open `$trace` span. Automatically emits the `end` record when dropped
+/// unless the turn is suspending/stopping (so replay can close it with the same `span_id`).
+pub struct SpanGuard {
+    target: HandleTarget,
+    span_id: Option<String>,
+    parent_id: Option<String>,
+    name: String,
+    attrs: serde_json::Map<String, serde_json::Value>,
+    error: Option<String>,
+    finished: bool,
+}
+
+impl SpanGuard {
+    /// Deterministic 16-hex-char span ID (`None` below wire v4).
+    pub fn span_id(&self) -> Option<&str> {
+        self.span_id.as_deref()
+    }
+
+    /// Attaches a single attribute to be emitted with the span's `end` record.
+    pub fn set_attr(&mut self, key: impl Into<String>, value: impl Serialize) {
+        if let Ok(v) = serde_json::to_value(value) {
+            self.attrs.insert(key.into(), v);
+        }
+    }
+
+    /// Merges JSON object attributes into the span's `end` record.
+    pub fn set_attrs(&mut self, attrs: serde_json::Value) {
+        if let serde_json::Value::Object(map) = attrs {
+            self.attrs.extend(map);
+        }
+    }
+
+    /// Marks the span as failed with an error message.
+    pub fn set_error(&mut self, error: impl Into<String>) {
+        self.error = Some(error.into());
+    }
+
+    /// Explicitly finishes the span immediately.
+    pub fn finish(mut self) {
+        self.close_inner();
+    }
+
+    fn close_inner(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        let Some(ref sid) = self.span_id else {
+            return;
+        };
+        self.target.pop_span(sid);
+        // Suspending or a journal mismatch is turn control flow, not a span end: leave the
+        // span open so the replay turn closes it with the same deterministic span_id.
+        if self.target.is_stopping() {
+            return;
+        }
+        let ts = self.target.now_ms();
+        let mut obj = serde_json::Map::with_capacity(8);
+        obj.insert("kind".to_string(), serde_json::json!("end"));
+        obj.insert("span_id".to_string(), serde_json::json!(sid));
+        obj.insert(
+            "parent_id".to_string(),
+            match &self.parent_id {
+                Some(p) => serde_json::json!(p),
+                None => serde_json::Value::Null,
+            },
+        );
+        obj.insert("name".to_string(), serde_json::json!(&self.name));
+        obj.insert("ts".to_string(), serde_json::json!(ts));
+        obj.insert(
+            "status".to_string(),
+            serde_json::json!(if self.error.is_none() { "ok" } else { "error" }),
+        );
+        if !self.attrs.is_empty() {
+            obj.insert(
+                "attrs".to_string(),
+                serde_json::Value::Object(self.attrs.clone()),
+            );
+        }
+        if let Some(ref err) = self.error {
+            obj.insert("error".to_string(), serde_json::json!(err));
+        }
+        let payload =
+            Bytes::from(serde_json::to_vec(&serde_json::Value::Object(obj)).unwrap_or_default());
+        self.target
+            .append_durable(TRACE_STREAM, Box::new(move |_| payload));
+    }
+}
+
+impl Drop for SpanGuard {
+    fn drop(&mut self) {
+        self.close_inner();
+    }
 }
 
 /// Side-channel stream handle (ephemeral or durable).
@@ -987,6 +1320,18 @@ impl RunContext {
 
     pub fn artifacts(&self) -> ArtifactsHandle {
         ArtifactsHandle {
+            target: HandleTarget::Run(self.scope.clone()),
+        }
+    }
+
+    pub fn log(&self) -> LogHandle {
+        LogHandle {
+            target: HandleTarget::Run(self.scope.clone()),
+        }
+    }
+
+    pub fn trace(&self) -> TraceHandle {
+        TraceHandle {
             target: HandleTarget::Run(self.scope.clone()),
         }
     }
