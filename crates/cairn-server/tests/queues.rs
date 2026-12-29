@@ -3408,3 +3408,73 @@ async fn held_queue_exponentially_backs_off_instead_of_resetting() -> Result<()>
     node.shutdown().await;
     r
 }
+
+/// M3a.2: debounced queues enforce tenant `max_queue_bytes` (both at ingress pre-check and
+/// inside the engine), and `--profile saas` defaults `maxBacklogBytes` to a non-zero cap
+/// while rejecting explicit `"maxBacklogBytes": 0`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "red until M3a.2"]
+async fn debounced_queue_enforces_max_queue_bytes_and_saas_max_backlog_bytes() -> Result<()> {
+    let sdk = FakeSdk::builder()
+        .service("DebCap", "run", vec![Step::output("ok")])
+        .spawn()
+        .await?;
+    let bucket = common::bucket();
+    let mut cfg = single_cfg(&bucket);
+    cfg.saas_profile = true;
+    cfg.tenant_defaults.max_queue_bytes = Some(4_096);
+    let node = common::start_led(cfg).await?;
+    let url = node.url();
+    let http = Client::new();
+
+    let r = common::within(DEADLINE, "debounced queue max_queue_bytes + saas cap", async {
+        common::register(&url, &sdk.url).await?;
+
+        // 1. Under `--profile saas`, explicit `maxBacklogBytes: 0` is refused with 400.
+        let (st0, v0) = call_json(http.put(format!("{url}/queues/deb-zero")).json(&json!({
+            "target": { "service": "DebCap", "handler": "run" },
+            "debounceMs": 5_000,
+            "maxBacklogBytes": 0,
+        })))
+        .await?;
+        ensure!(
+            st0 == StatusCode::BAD_REQUEST,
+            "saas must reject explicit maxBacklogBytes: 0, got {st0} {v0}"
+        );
+
+        // 2. Omitting `maxBacklogBytes` under `--profile saas` defaults to a non-zero cap.
+        let (st1, v1) = call_json(http.put(format!("{url}/queues/deb-cap")).json(&json!({
+            "target": { "service": "DebCap", "handler": "run" },
+            "debounceMs": 5_000,
+        })))
+        .await?;
+        ensure!(st1 == StatusCode::OK, "put deb-cap: {st1} {v1}");
+        let mbb = v1["maxBacklogBytes"].as_u64().unwrap_or(0);
+        ensure!(mbb > 0, "saas default maxBacklogBytes must be > 0: {v1}");
+
+        // 3. Enqueueing > tenant `max_queue_bytes` (4096 B) into a debounced queue must fail
+        //    with 429 `queue_bytes_limit`.
+        let big = "a".repeat(3_000);
+        let (st_ok, _) = call_json(
+            http.post(format!("{url}/queues/deb-cap/messages"))
+                .json(&json!({ "messages": [{ "key": "k1", "body": big }] })),
+        )
+        .await?;
+        ensure!(st_ok == StatusCode::OK, "first item should fit: {st_ok}");
+
+        let (st_over, v_over) = call_json(
+            http.post(format!("{url}/queues/deb-cap/messages"))
+                .json(&json!({ "messages": [{ "key": "k2", "body": big }] })),
+        )
+        .await?;
+        ensure!(
+            st_over == StatusCode::TOO_MANY_REQUESTS && v_over["code"] == "queue_bytes_limit",
+            "second debounced item must hit max_queue_bytes (429 queue_bytes_limit), got {st_over} {v_over}"
+        );
+        Ok(())
+    })
+    .await;
+
+    node.shutdown().await;
+    r
+}

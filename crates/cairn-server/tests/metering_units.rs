@@ -452,3 +452,62 @@ async fn units_reach_metering_and_sys_metering() -> Result<()> {
     })
     .await
 }
+
+/// M3a.2: direct ingress invocation input > 64 KiB bills `surplus(input.len())` in
+/// `Engine::create`, while `ctx.call` / `ctx.send` (which already bills its payload on the
+/// caller's command entry) does NOT double-bill on callee creation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "red until M3a.2"]
+async fn large_ingress_input_bills_surplus_without_double_billing_calls() -> Result<()> {
+    let _serial = SERIAL.lock().await;
+    let payload_200k = format!("\"{}\"", "x".repeat(200 * KIB));
+    let sdk = FakeSdk::builder()
+        .service("In", "echo", vec![Step::output("\"ok\"")])
+        .service(
+            "In",
+            "caller",
+            vec![
+                Step::CallWith {
+                    service: "In".into(),
+                    handler: "echo".into(),
+                    key: None,
+                    parameter: Bytes::from(payload_200k.clone()),
+                },
+                Step::output("\"done\""),
+            ],
+        )
+        .spawn()
+        .await?;
+    let bucket = common::bucket();
+    let n = node(&bucket, "n1", 2).await?;
+    let url = n.node.url();
+
+    within(TEST_DEADLINE, "large ingress input metering", async {
+        register(&url, &sdk.url).await?;
+
+        // 1. Direct ingress with 200 KiB input:
+        //    200 KiB + 2 quotes = 204,802 B -> of_payload = 4, surplus = 3.
+        //    Total units = 1 (create) + 3 (input surplus) + 1 (end) = 5.
+        let base1 = units_now();
+        let (code, v) = send(&url, "In", "echo", None, &payload_200k).await?;
+        ensure!((200..300).contains(&code), "direct send: {code} {v}");
+        let id1 = v["id"].as_str().unwrap().to_string();
+        wait_status(&url, &id1, "completed").await?;
+        let want_surplus = cairn_store::units::surplus(payload_200k.len());
+        expect_units(base1, 2 + want_surplus, "direct 200 KiB ingress input").await?;
+
+        // 2. `ctx.call` with 200 KiB payload:
+        //    Caller: 1 (create) + 4 (Call command of 200 KiB) + 1 (end) = 6.
+        //    Callee (`reply_to.is_some()`): 1 (create, NO surplus!) + 1 (end) = 2.
+        //    Total = 8 (NOT 8 + 3 = 11!).
+        let base2 = units_now();
+        let (code, v) = send(&url, "In", "caller", None, "null").await?;
+        ensure!((200..300).contains(&code), "caller send: {code} {v}");
+        let id2 = v["id"].as_str().unwrap().to_string();
+        wait_status(&url, &id2, "completed").await?;
+        let call_units = cairn_store::units::of_payload(payload_200k.len());
+        expect_units(base2, 2 + call_units + 2, "ctx.call 200 KiB no double-bill").await?;
+        Ok(())
+    })
+    .await
+}
