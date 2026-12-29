@@ -640,7 +640,7 @@ impl Target {
         }
         if let Some(ref ll) = opts.log_level {
             if let Ok(v) = HeaderValue::from_str(ll) {
-                h.insert("cairnflow-log-level", v);
+                h.insert("x-cairn-log-level", v);
             }
         }
         (h, auto)

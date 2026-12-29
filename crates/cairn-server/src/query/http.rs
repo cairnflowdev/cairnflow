@@ -466,13 +466,15 @@ pub async fn internal_scan(
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct QueryRequest {
     pub sql: String,
     /// Values for `$1…$n`: string, integer, bool, `null`.
     #[serde(default)]
     pub params: Vec<serde_json::Value>,
-    #[serde(default = "yes")]
+    #[serde(default = "yes", alias = "allow_partial")]
     pub allow_partial: bool,
+    #[serde(alias = "timeout_ms")]
     pub timeout_ms: Option<u64>,
 }
 
@@ -502,16 +504,72 @@ fn yes() -> bool {
     true
 }
 
-/// JSON error body. A `500` carries no detail (bucket, host, object path) —
-/// only a code to look up in the log ([`crate::ingress::opaque_internal`]).
-pub(crate) fn err(code: StatusCode, msg: impl Into<String>) -> axum::response::Response {
+/// Structured HTTP error from [`QueryService::execute`] matching the unified
+/// `{ error, code?, retryAfterMs? }` API error envelope.
+pub(crate) struct QueryHttpError {
+    pub status: StatusCode,
+    pub code: Option<&'static str>,
+    pub message: String,
+    pub retry_after_ms: Option<u64>,
+}
+
+impl QueryHttpError {
+    pub(crate) fn new(status: StatusCode, code: Option<&'static str>, message: String) -> Self {
+        Self {
+            status,
+            code,
+            message,
+            retry_after_ms: None,
+        }
+    }
+
+    pub(crate) fn with_retry_after_ms(mut self, ms: u64) -> Self {
+        self.retry_after_ms = Some(ms.max(1));
+        self
+    }
+
+    pub(crate) fn into_response(self) -> axum::response::Response {
+        err_coded(self.status, self.code, self.message, self.retry_after_ms)
+    }
+}
+
+/// JSON error body with optional `code` and `retryAfterMs` (+ `Retry-After` header).
+/// A `500` carries no detail (bucket, host, object path) — only a code to look up in the
+/// log ([`crate::ingress::opaque_internal`]).
+pub(crate) fn err_coded(
+    status: StatusCode,
+    code: Option<&'static str>,
+    msg: impl Into<String>,
+    retry_after_ms: Option<u64>,
+) -> axum::response::Response {
     let msg = msg.into();
-    let msg = if code == StatusCode::INTERNAL_SERVER_ERROR {
+    let msg = if status == StatusCode::INTERNAL_SERVER_ERROR {
         crate::ingress::opaque_internal(&msg)
     } else {
         msg
     };
-    (code, Json(serde_json::json!({ "error": msg }))).into_response()
+    let mut body = serde_json::Map::new();
+    body.insert("error".into(), serde_json::Value::String(msg));
+    if let Some(c) = code {
+        body.insert("code".into(), serde_json::Value::String(c.into()));
+    }
+    if let Some(ms) = retry_after_ms {
+        body.insert("retryAfterMs".into(), serde_json::Value::Number(ms.into()));
+    }
+    let mut resp = (status, Json(serde_json::Value::Object(body))).into_response();
+    if let Some(ms) = retry_after_ms {
+        if let Ok(v) = axum::http::HeaderValue::from_str(&ms.div_ceil(1000).max(1).to_string()) {
+            resp.headers_mut()
+                .insert(axum::http::header::RETRY_AFTER, v);
+        }
+    }
+    resp
+}
+
+/// JSON error body. A `500` carries no detail (bucket, host, object path) —
+/// only a code to look up in the log ([`crate::ingress::opaque_internal`]).
+pub(crate) fn err(code: StatusCode, msg: impl Into<String>) -> axum::response::Response {
+    err_coded(code, None, msg, None)
 }
 
 /// A finished statement: `columns`/`rows` are JSON bytes (from a child process
@@ -636,14 +694,18 @@ impl QueryService {
         sql: &str,
         params: &[cairn_query::Param],
         timeout_ms: Option<u64>,
-    ) -> Result<Answer, (StatusCode, String)> {
+    ) -> Result<Answer, QueryHttpError> {
         // Statement shape before any slot: a long statement or a long operator
         // chain holds no slot and never reaches DataFusion. Only the token part
         // here — one pass, no recursion; the AST part runs with the statement
         // (on the query runtime or in the child process).
         if let Err(e) = cairn_query::check_sql_text(sql) {
             metrics::CLIENT_ERRORS.fetch_add(1, Ordering::Relaxed);
-            return Err((StatusCode::BAD_REQUEST, e.to_string()));
+            return Err(QueryHttpError::new(
+                StatusCode::BAD_REQUEST,
+                Some("invalid_query"),
+                e.to_string(),
+            ));
         }
         let bucket = match &tenant {
             TenantScope::All => CLUSTER_BUCKET.to_string(),
@@ -653,26 +715,32 @@ impl QueryService {
         // none of the node's slots while it waits.
         let Some(_tenant_slot) = self.tenant_slots.take(&bucket, TENANT_SLOT_WAIT).await else {
             metrics::REJECTED.fetch_add(1, Ordering::Relaxed);
-            return Err((
+            return Err(QueryHttpError::new(
                 StatusCode::TOO_MANY_REQUESTS,
+                Some("query_concurrency_limit"),
                 format!(
                     "{MAX_CONCURRENT_PER_TENANT} queries of this tenant are already running on this node"
                 ),
-            ));
+            )
+            .with_retry_after_ms(1_000));
         };
         let Ok(_slot) = self.slots.clone().try_acquire_owned() else {
             metrics::REJECTED.fetch_add(1, Ordering::Relaxed);
-            return Err((
+            return Err(QueryHttpError::new(
                 StatusCode::TOO_MANY_REQUESTS,
+                Some("query_concurrency_limit"),
                 format!("{MAX_CONCURRENT} queries are already running on this node"),
-            ));
+            )
+            .with_retry_after_ms(1_000));
         };
         if self.buckets.level(&bucket, 0) <= 0.0 {
             metrics::THROTTLED.fetch_add(1, Ordering::Relaxed);
-            return Err((
+            return Err(QueryHttpError::new(
                 StatusCode::TOO_MANY_REQUESTS,
+                Some("query_budget"),
                 "query_budget: the tenant has used up its read units, retry later".into(),
-            ));
+            )
+            .with_retry_after_ms(1_000));
         }
         let topo = self.topology(st);
         let mut limits = self.limits;
@@ -701,17 +769,17 @@ impl QueryService {
             .level(&bucket, charge(read, ms, &self.buckets.budget));
         metrics::MILLIS.fetch_add(ms, Ordering::Relaxed);
         let out = result.map_err(|e| {
-            let code = match &e {
-                QueryError::Budget(_) => StatusCode::UNPROCESSABLE_ENTITY,
-                e if e.is_client() => StatusCode::BAD_REQUEST,
-                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            let (status, err_code) = match &e {
+                QueryError::Budget(_) => (StatusCode::UNPROCESSABLE_ENTITY, Some("query_budget")),
+                e if e.is_client() => (StatusCode::BAD_REQUEST, Some("invalid_query")),
+                _ => (StatusCode::INTERNAL_SERVER_ERROR, None),
             };
-            if code.is_client_error() {
+            if status.is_client_error() {
                 metrics::CLIENT_ERRORS.fetch_add(1, Ordering::Relaxed);
             } else {
                 metrics::SERVER_ERRORS.fetch_add(1, Ordering::Relaxed);
             }
-            (code, e.to_string())
+            QueryHttpError::new(status, err_code, e.to_string())
         })?;
         if !warnings.is_empty() {
             metrics::PARTIAL.fetch_add(1, Ordering::Relaxed);
@@ -922,7 +990,7 @@ pub async fn post_query(
         Ok(p) => p,
         Err(e) => {
             metrics::CLIENT_ERRORS.fetch_add(1, Ordering::Relaxed);
-            return err(StatusCode::BAD_REQUEST, e);
+            return err_coded(StatusCode::BAD_REQUEST, Some("invalid_query"), e, None);
         }
     };
     let auth = super::views::Credentials::of_request(&headers, st.auth(), &ext);
@@ -939,14 +1007,15 @@ pub async fn post_query(
         .await
     {
         Ok(a) => a,
-        Err((code, msg)) => return err(code, msg),
+        Err(e) => return e.into_response(),
     };
     let partial = !answer.warnings.is_empty();
     if partial && !req.allow_partial {
-        return err(
+        return err_coded(
             StatusCode::SERVICE_UNAVAILABLE,
+            Some("partial_result"),
             format!(
-                "answer is missing ranges ({}) and allow_partial = false",
+                "answer is missing ranges ({}) and allowPartial = false",
                 answer
                     .warnings
                     .iter()
@@ -954,6 +1023,7 @@ pub async fn post_query(
                     .collect::<Vec<_>>()
                     .join(",")
             ),
+            None,
         );
     }
     metrics::ROWS.fetch_add(answer.row_count, Ordering::Relaxed);

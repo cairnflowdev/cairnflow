@@ -113,6 +113,7 @@ enum BatchItemBody<'a> {
 
 /// Serializable item inside a `batch_size > 1` JSON batch envelope.
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct BatchItemJson<'a> {
     seq: u64,
     enqueued_ms: u64,
@@ -172,10 +173,9 @@ pub(crate) fn render_batch_slice(
     let max_end_seq = start_seq.saturating_add(candidates.len() as u64);
     // Reserve upper-bound header width using `max_end_seq` so the final assembled envelope is
     // strictly <= `max_fire_bytes` whenever `taken >= 2`.
-    let max_prefix_len = format!(
-        r#"{{"queue":{name_json},"start_seq":{start_seq},"end_seq":{max_end_seq},"items":["#
-    )
-    .len();
+    let max_prefix_len =
+        format!(r#"{{"queue":{name_json},"startSeq":{start_seq},"endSeq":{max_end_seq},"items":["#)
+            .len();
     const SUFFIX_LEN: usize = 2; // "]}"
 
     let mut serialized: Vec<Vec<u8>> = Vec::with_capacity(candidates.len());
@@ -196,7 +196,7 @@ pub(crate) fn render_batch_slice(
     let taken = serialized.len();
     let end_seq = start_seq.saturating_add(taken as u64);
     let prefix =
-        format!(r#"{{"queue":{name_json},"start_seq":{start_seq},"end_seq":{end_seq},"items":["#);
+        format!(r#"{{"queue":{name_json},"startSeq":{start_seq},"endSeq":{end_seq},"items":["#);
     let exact_len = prefix.len()
         + serialized.iter().map(Vec::len).sum::<usize>()
         + taken.saturating_sub(1)
@@ -1599,13 +1599,13 @@ mod tests {
 
         let v: serde_json::Value = serde_json::from_slice(&bytes).expect("valid JSON");
         assert_eq!(v["queue"], "orders");
-        assert_eq!(v["start_seq"], 10);
-        assert_eq!(v["end_seq"], 12);
+        assert_eq!(v["startSeq"], 10);
+        assert_eq!(v["endSeq"], 12);
         let items = v["items"].as_array().expect("items array");
         assert_eq!(items.len(), 2);
 
         assert_eq!(items[0]["seq"], 10);
-        assert_eq!(items[0]["enqueued_ms"], 1_000);
+        assert_eq!(items[0]["enqueuedMs"], 1_000);
         assert_eq!(items[0]["key"], "user-1");
         assert_eq!(items[0]["encoding"], "json");
         assert_eq!(items[0]["body"]["ok"], true);
@@ -1628,7 +1628,7 @@ mod tests {
         assert_eq!(taken1, 1);
         assert!(capped1);
         let v1: serde_json::Value = serde_json::from_slice(&bytes1).unwrap();
-        assert_eq!(v1["end_seq"], 1);
+        assert_eq!(v1["endSeq"], 1);
 
         // Budget that fits 2 items stops at 2 and stays strictly <= budget.
         let (taken2, bytes2, capped2) = render_batch_slice("q", 0, &cands, 650);

@@ -1602,7 +1602,7 @@
     },
     "/query": {
       "post": {
-        "summary": "A read-only SQL query. admin: the key's tenant; cluster-admin: every tenant. 400 bad/locked-out SQL; 422 a query over its limit, 429 the tenant ran out of read units — both have an error starting with query_budget: (no code field); a 429 without that prefix is more than 4 concurrent queries on the node; 503 a range missing while allow_partial=false.",
+        "summary": "A read-only SQL query. admin: the key's tenant; cluster-admin: every tenant. 400 invalid_query; 422 query_budget; 429 query_budget or query_concurrency_limit (with Retry-After and retryAfterMs); 503 partial_result when a range is missing and allowPartial=false.",
         "requestBody": {
           "required": true,
           "content": {
@@ -1934,7 +1934,7 @@
                   ]
                 }
               },
-              "x-cairnflow-journal-next": {
+              "x-cairn-journal-next": {
                 "description": "the next entry index when the journal continues after this page (continue with ?from=); absent = last page",
                 "schema": {
                   "type": "integer"
@@ -4768,6 +4768,680 @@
           }
         }
       }
+    },
+    "/health": {
+      "get": {
+        "summary": "Liveness probe (open, no authentication required)",
+        "tags": [
+          "Cluster"
+        ],
+        "responses": {
+          "200": {
+            "description": "Node is alive",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/metrics": {
+      "get": {
+        "summary": "Prometheus text exposition metrics (requires Metrics or Cluster capability)",
+        "tags": [
+          "Cluster"
+        ],
+        "responses": {
+          "200": {
+            "description": "Prometheus metrics in text exposition format",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/values/v1/{token}": {
+      "get": {
+        "summary": "Capability-authenticated read proxy for segmented value objects",
+        "tags": [
+          "Invocations"
+        ],
+        "parameters": [
+          {
+            "name": "token",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Raw segment bytes",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/workers/connect": {
+      "get": {
+        "summary": "WebSocket upgrade endpoint for RFC 0009 pull-mode workers (Sec-WebSocket-Protocol: cairnflow.pull.v1)",
+        "tags": [
+          "Deployments"
+        ],
+        "parameters": [
+          {
+            "name": "pool",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "activate",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "true",
+                "false",
+                "force"
+              ]
+            }
+          },
+          {
+            "name": "revision",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "tenant",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "101": {
+            "description": "Switching Protocols to HTTP/2-over-WebSocket reverse tunnel"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/invocations/{id}/spans": {
+      "get": {
+        "summary": "Returns durable trace spans ($trace) for an invocation",
+        "tags": [
+          "Invocations"
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/InvocationId"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Trace spans",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/limits": {
+      "get": {
+        "summary": "Live flow-control counters and permits on this node",
+        "tags": [
+          "Flow control"
+        ],
+        "responses": {
+          "200": {
+            "description": "Active limit counters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/vqueues": {
+      "get": {
+        "summary": "Live scheduler virtual queues on this node",
+        "tags": [
+          "Flow control"
+        ],
+        "responses": {
+          "200": {
+            "description": "Active virtual queues",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/scheduler": {
+      "get": {
+        "summary": "Scheduler status and blocked queues summary",
+        "tags": [
+          "Flow control"
+        ],
+        "responses": {
+          "200": {
+            "description": "Scheduler status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/metering": {
+      "get": {
+        "summary": "Current tenant metering totals",
+        "tags": [
+          "Admin"
+        ],
+        "parameters": [
+          {
+            "name": "tenant",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Metering summary",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "501": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/ranges/windows": {
+      "get": {
+        "summary": "Per-range flush window overrides",
+        "tags": [
+          "Cluster"
+        ],
+        "responses": {
+          "200": {
+            "description": "Flush window registry",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "501": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/ranges/{id}/window": {
+      "put": {
+        "summary": "Set or clear the flush window override for a range",
+        "tags": [
+          "Cluster"
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated flush window",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "501": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/ranges/stats": {
+      "get": {
+        "summary": "Per-range load and size statistics for auto-split",
+        "tags": [
+          "Cluster"
+        ],
+        "parameters": [
+          {
+            "name": "scope",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "local",
+                "cluster"
+              ]
+            }
+          },
+          {
+            "name": "detail",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Range load statistics",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "501": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/ranges/ops/{id}": {
+      "get": {
+        "summary": "Status of a split or merge range operation",
+        "tags": [
+          "Cluster"
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Range operation status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "501": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/stats/handlers": {
+      "get": {
+        "summary": "Per-handler latency and outcome summaries",
+        "tags": [
+          "Cluster"
+        ],
+        "parameters": [
+          {
+            "name": "scope",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "local",
+                "cluster"
+              ]
+            }
+          },
+          {
+            "name": "tenant",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Handler statistics",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "501": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/stats/history": {
+      "get": {
+        "summary": "Historical invocation and throughput series",
+        "tags": [
+          "Cluster"
+        ],
+        "parameters": [
+          {
+            "name": "tenant",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "hours",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Historical stats series",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/quarantine/{tenant}/{service}/{handler}": {
+      "delete": {
+        "summary": "Remove a handler from the quarantine list",
+        "tags": [
+          "Admin"
+        ],
+        "parameters": [
+          {
+            "name": "tenant",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "service",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "handler",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Quarantine entry removed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "501": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/admin/gc/barriers/{id}": {
+      "get": {
+        "summary": "Inspect a single GC barrier",
+        "tags": [
+          "Admin"
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "GC barrier",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "501": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "put": {
+        "summary": "Create or renew a GC barrier",
+        "tags": [
+          "Admin"
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "GC barrier updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "501": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -4848,7 +5522,7 @@
         }
       },
       "logLevel": {
-        "name": "cairnflow-log-level",
+        "name": "x-cairn-log-level",
         "in": "header",
         "description": "The minimum ctx.log level for this invocation (goes into entry 0, overrides HandlerOptions.logLevel). Any other value ⇒ 400 before anything is created.",
         "schema": {
@@ -4905,7 +5579,7 @@
         }
       },
       "tag": {
-        "name": "cairnflow-tag",
+        "name": "x-cairn-tag",
         "in": "header",
         "description": "One user tag k=v; repeat the header for several tags. Immutable after creation; malformed ⇒ 400",
         "schema": {
@@ -5171,7 +5845,7 @@
         "required": [
           "status",
           "id",
-          "retry_after_ms"
+          "retryAfterMs"
         ],
         "properties": {
           "status": {
@@ -5180,7 +5854,7 @@
           "id": {
             "$ref": "#/components/schemas/InvocationId"
           },
-          "retry_after_ms": {
+          "retryAfterMs": {
             "type": "integer",
             "minimum": 0
           }
@@ -5498,7 +6172,19 @@
           "queues_limit",
           "queue_bytes_limit",
           "queue_overloaded",
-          "seq_mismatch"
+          "seq_mismatch",
+          "queues_dlq_disabled",
+          "queues_coalesce_disabled",
+          "singleton_requires_scope",
+          "invalid_queue_config",
+          "missing_debounce_key",
+          "missing_singleton_key",
+          "value_too_large",
+          "value_assembly_busy",
+          "invalid_query",
+          "query_budget",
+          "query_concurrency_limit",
+          "partial_result"
         ]
       },
       "ErrorBody": {
@@ -5521,13 +6207,13 @@
           "code": {
             "$ref": "#/components/schemas/ErrorCode"
           },
-          "retry_after_ms": {
-            "type": "integer",
-            "minimum": 1
-          },
           "table": {
             "description": "The node's range table (only when code = wrong_range)",
             "type": "object"
+          },
+          "retryAfterMs": {
+            "type": "integer",
+            "minimum": 1
           }
         }
       },
@@ -6093,15 +6779,6 @@
           "sql": {
             "type": "string"
           },
-          "allow_partial": {
-            "type": "boolean",
-            "default": true
-          },
-          "timeout_ms": {
-            "type": "integer",
-            "minimum": 0,
-            "maximum": 30000
-          },
           "params": {
             "description": "Bind parameters $1…$n in order: strings, i64 integers, bools or null. Exactly n values.",
             "type": "array",
@@ -6113,6 +6790,15 @@
                 "null"
               ]
             }
+          },
+          "allowPartial": {
+            "type": "boolean",
+            "default": true
+          },
+          "timeoutMs": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 30000
           }
         }
       },
@@ -8650,6 +9336,17 @@
           "sstLz4": {
             "description": "An enabled migration gate: the `sst/lz4` gate (LZ4 SST block compression)",
             "type": "boolean"
+          },
+          "manifestEnvelope": {
+            "description": "An enabled migration gate: the `manifest/envelope` gate (0xCF02 vendor manifest envelope)",
+            "type": "boolean"
+          },
+          "gates": {
+            "description": "Additive map of every migration gate name to its enabled boolean (canonical forward-compatible view)",
+            "type": "object",
+            "additionalProperties": {
+              "type": "boolean"
+            }
           }
         }
       },

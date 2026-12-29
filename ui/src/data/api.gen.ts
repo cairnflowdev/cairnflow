@@ -11,8 +11,8 @@ export interface paths {
         };
         header?: {
           "Idempotency-Key"?: string;
-          "cairnflow-log-level"?: "debug" | "info" | "warn" | "error";
-          "cairnflow-tag"?: string;
+          "x-cairn-log-level"?: "debug" | "info" | "warn" | "error";
+          "x-cairn-tag"?: string;
         };
         path: {
           service: string;
@@ -79,8 +79,8 @@ export interface paths {
         };
         header?: {
           "Idempotency-Key"?: string;
-          "cairnflow-log-level"?: "debug" | "info" | "warn" | "error";
-          "cairnflow-tag"?: string;
+          "x-cairn-log-level"?: "debug" | "info" | "warn" | "error";
+          "x-cairn-tag"?: string;
         };
         path: {
           service: string;
@@ -149,7 +149,7 @@ export interface paths {
         header?: {
           "Idempotency-Key"?: string;
           "x-cairn-limit-key"?: string;
-          "cairnflow-log-level"?: "debug" | "info" | "warn" | "error";
+          "x-cairn-log-level"?: "debug" | "info" | "warn" | "error";
         };
         path: {
           scope: string;
@@ -219,7 +219,7 @@ export interface paths {
         header?: {
           "Idempotency-Key"?: string;
           "x-cairn-limit-key"?: string;
-          "cairnflow-log-level"?: "debug" | "info" | "warn" | "error";
+          "x-cairn-log-level"?: "debug" | "info" | "warn" | "error";
         };
         path: {
           scope: string;
@@ -4531,6 +4531,637 @@ export interface paths {
     head?: never;
     options?: never;
   };
+  "/health": {
+    get: {
+      parameters: {
+        query?: never;
+        header?: never;
+        path?: never;
+        cookie?: never;
+      };
+      requestBody?: never;
+      responses: {
+        200: {
+          headers: { [name: string]: unknown };
+          content: {
+            "text/plain": string;
+          };
+        };
+      };
+    };
+    put?: never;
+    post?: never;
+    delete?: never;
+    patch?: never;
+    head?: never;
+    options?: never;
+  };
+  "/metrics": {
+    get: {
+      parameters: {
+        query?: never;
+        header?: never;
+        path?: never;
+        cookie?: never;
+      };
+      requestBody?: never;
+      responses: {
+        200: {
+          headers: { [name: string]: unknown };
+          content: {
+            "text/plain": string;
+          };
+        };
+        401: {
+          headers: { [name: string]: unknown };
+          content: {
+            "application/json": components["schemas"]["ErrorBody"];
+          };
+        };
+        403: {
+          headers: { [name: string]: unknown };
+          content: {
+            "application/json": components["schemas"]["ErrorBody"];
+          };
+        };
+      };
+    };
+    put?: never;
+    post?: never;
+    delete?: never;
+    patch?: never;
+    head?: never;
+    options?: never;
+  };
+  "/values/v1/{token}": {
+    get: {
+      parameters: {
+        query?: never;
+        header?: never;
+        path: {
+          token: string;
+        };
+        cookie?: never;
+      };
+      requestBody?: never;
+      responses: {
+        200: {
+          headers: { [name: string]: unknown };
+          content: {
+            "application/octet-stream": string;
+          };
+        };
+        401: {
+          headers: { [name: string]: unknown };
+          content: {
+            "application/json": components["schemas"]["ErrorBody"];
+          };
+        };
+        404: {
+          headers: { [name: string]: unknown };
+          content: {
+            "application/json": components["schemas"]["ErrorBody"];
+          };
+        };
+        429: {
+          headers: { [name: string]: unknown };
+          content: {
+            "application/json": components["schemas"]["ErrorBody"];
+          };
+        };
+      };
+    };
+    put?: never;
+    post?: never;
+    delete?: never;
+    patch?: never;
+    head?: never;
+    options?: never;
+  };
+  "/workers/connect": {
+    get: {
+      parameters: {
+        query: {
+          pool: string;
+          activate?: "true" | "false" | "force";
+          revision?: string;
+          tenant?: string;
+        };
+        header?: never;
+        path?: never;
+        cookie?: never;
+      };
+      requestBody?: never;
+      responses: {
+        101: {
+          headers: { [name: string]: unknown };
+          content?: never;
+        };
+        400: {
+          headers: { [name: string]: unknown };
+          content: {
+            "application/json": components["schemas"]["ErrorBody"];
+          };
+        };
+        401: {
+          headers: { [name: string]: unknown };
+          content: {
+            "application/json": components["schemas"]["ErrorBody"];
+          };
+        };
+        403: {
+          headers: { [name: string]: unknown };
+          content: {
+            "application/json": components["schemas"]["ErrorBody"];
+          };
+        };
+        429: {
+          headers: { [name: string]: unknown };
+          content: {
+            "application/json": components["schemas"]["ErrorBody"];
+          };
+        };
+        503: {
+          headers: { [name: string]: unknown };
+          content: {
+            "application/json": components["schemas"]["ErrorBody"];
+          };
+        };
+      };
+    };
+    put?: never;
+    post?: never;
+    delete?: never;
+    patch?: never;
+    head?: never;
+    options?: never;
+  };
+  "/invocations/{id}/spans": {
+    get: {
+      parameters: {
+        query?: never;
+        header?: never;
+        path: {
+          id: components["schemas"]["InvocationId"];
+        };
+        cookie?: never;
+      };
+      requestBody?: never;
+      responses: {
+        200: {
+          headers: { [name: string]: unknown };
+          content: {
+            "application/json": unknown;
+          };
+        };
+        404: {
+          headers: { [name: string]: unknown };
+          content: {
+            "application/json": components["schemas"]["ErrorBody"];
+          };
+        };
+      };
+    };
+    put?: never;
+    post?: never;
+    delete?: never;
+    patch?: never;
+    head?: never;
+    options?: never;
+  };
+  "/limits": {
+    get: {
+      parameters: {
+        query?: never;
+        header?: never;
+        path?: never;
+        cookie?: never;
+      };
+      requestBody?: never;
+      responses: {
+        200: {
+          headers: { [name: string]: unknown };
+          content: {
+            "application/json": Record<string, never>;
+          };
+        };
+      };
+    };
+    put?: never;
+    post?: never;
+    delete?: never;
+    patch?: never;
+    head?: never;
+    options?: never;
+  };
+  "/vqueues": {
+    get: {
+      parameters: {
+        query?: never;
+        header?: never;
+        path?: never;
+        cookie?: never;
+      };
+      requestBody?: never;
+      responses: {
+        200: {
+          headers: { [name: string]: unknown };
+          content: {
+            "application/json": Record<string, never>;
+          };
+        };
+      };
+    };
+    put?: never;
+    post?: never;
+    delete?: never;
+    patch?: never;
+    head?: never;
+    options?: never;
+  };
+  "/scheduler": {
+    get: {
+      parameters: {
+        query?: never;
+        header?: never;
+        path?: never;
+        cookie?: never;
+      };
+      requestBody?: never;
+      responses: {
+        200: {
+          headers: { [name: string]: unknown };
+          content: {
+            "application/json": Record<string, never>;
+          };
+        };
+      };
+    };
+    put?: never;
+    post?: never;
+    delete?: never;
+    patch?: never;
+    head?: never;
+    options?: never;
+  };
+  "/metering": {
+    get: {
+      parameters: {
+        query?: {
+          tenant?: string;
+          from?: string;
+          to?: string;
+        };
+        header?: never;
+        path?: never;
+        cookie?: never;
+      };
+      requestBody?: never;
+      responses: {
+        200: {
+          headers: { [name: string]: unknown };
+          content: {
+            "application/json": Record<string, never>;
+          };
+        };
+        501: {
+          headers: { [name: string]: unknown };
+          content: {
+            "application/json": components["schemas"]["ErrorBody"];
+          };
+        };
+      };
+    };
+    put?: never;
+    post?: never;
+    delete?: never;
+    patch?: never;
+    head?: never;
+    options?: never;
+  };
+  "/ranges/windows": {
+    get: {
+      parameters: {
+        query?: never;
+        header?: never;
+        path?: never;
+        cookie?: never;
+      };
+      requestBody?: never;
+      responses: {
+        200: {
+          headers: { [name: string]: unknown };
+          content: {
+            "application/json": Record<string, never>;
+          };
+        };
+        501: {
+          headers: { [name: string]: unknown };
+          content: {
+            "application/json": components["schemas"]["ErrorBody"];
+          };
+        };
+      };
+    };
+    put?: never;
+    post?: never;
+    delete?: never;
+    patch?: never;
+    head?: never;
+    options?: never;
+  };
+  "/ranges/{id}/window": {
+    get?: never;
+    put: {
+      parameters: {
+        query?: never;
+        header?: never;
+        path: {
+          id: number;
+        };
+        cookie?: never;
+      };
+      requestBody: {
+        content: {
+          "application/json": Record<string, never>;
+        };
+      };
+      responses: {
+        200: {
+          headers: { [name: string]: unknown };
+          content: {
+            "application/json": Record<string, never>;
+          };
+        };
+        400: {
+          headers: { [name: string]: unknown };
+          content: {
+            "application/json": components["schemas"]["ErrorBody"];
+          };
+        };
+        501: {
+          headers: { [name: string]: unknown };
+          content: {
+            "application/json": components["schemas"]["ErrorBody"];
+          };
+        };
+      };
+    };
+    post?: never;
+    delete?: never;
+    patch?: never;
+    head?: never;
+    options?: never;
+  };
+  "/ranges/stats": {
+    get: {
+      parameters: {
+        query?: {
+          scope?: "local" | "cluster";
+          detail?: string;
+        };
+        header?: never;
+        path?: never;
+        cookie?: never;
+      };
+      requestBody?: never;
+      responses: {
+        200: {
+          headers: { [name: string]: unknown };
+          content: {
+            "application/json": Record<string, never>;
+          };
+        };
+        501: {
+          headers: { [name: string]: unknown };
+          content: {
+            "application/json": components["schemas"]["ErrorBody"];
+          };
+        };
+      };
+    };
+    put?: never;
+    post?: never;
+    delete?: never;
+    patch?: never;
+    head?: never;
+    options?: never;
+  };
+  "/ranges/ops/{id}": {
+    get: {
+      parameters: {
+        query?: never;
+        header?: never;
+        path: {
+          id: string;
+        };
+        cookie?: never;
+      };
+      requestBody?: never;
+      responses: {
+        200: {
+          headers: { [name: string]: unknown };
+          content: {
+            "application/json": Record<string, never>;
+          };
+        };
+        404: {
+          headers: { [name: string]: unknown };
+          content: {
+            "application/json": components["schemas"]["ErrorBody"];
+          };
+        };
+        501: {
+          headers: { [name: string]: unknown };
+          content: {
+            "application/json": components["schemas"]["ErrorBody"];
+          };
+        };
+      };
+    };
+    put?: never;
+    post?: never;
+    delete?: never;
+    patch?: never;
+    head?: never;
+    options?: never;
+  };
+  "/stats/handlers": {
+    get: {
+      parameters: {
+        query?: {
+          scope?: "local" | "cluster";
+          tenant?: string;
+        };
+        header?: never;
+        path?: never;
+        cookie?: never;
+      };
+      requestBody?: never;
+      responses: {
+        200: {
+          headers: { [name: string]: unknown };
+          content: {
+            "application/json": Record<string, never>;
+          };
+        };
+        501: {
+          headers: { [name: string]: unknown };
+          content: {
+            "application/json": components["schemas"]["ErrorBody"];
+          };
+        };
+      };
+    };
+    put?: never;
+    post?: never;
+    delete?: never;
+    patch?: never;
+    head?: never;
+    options?: never;
+  };
+  "/stats/history": {
+    get: {
+      parameters: {
+        query?: {
+          tenant?: string;
+          hours?: number;
+        };
+        header?: never;
+        path?: never;
+        cookie?: never;
+      };
+      requestBody?: never;
+      responses: {
+        200: {
+          headers: { [name: string]: unknown };
+          content: {
+            "application/json": Record<string, never>;
+          };
+        };
+      };
+    };
+    put?: never;
+    post?: never;
+    delete?: never;
+    patch?: never;
+    head?: never;
+    options?: never;
+  };
+  "/admin/quarantine/{tenant}/{service}/{handler}": {
+    get?: never;
+    put?: never;
+    post?: never;
+    delete: {
+      parameters: {
+        query?: never;
+        header?: never;
+        path: {
+          tenant: string;
+          service: string;
+          handler: string;
+        };
+        cookie?: never;
+      };
+      requestBody?: never;
+      responses: {
+        200: {
+          headers: { [name: string]: unknown };
+          content: {
+            "application/json": Record<string, never>;
+          };
+        };
+        404: {
+          headers: { [name: string]: unknown };
+          content: {
+            "application/json": components["schemas"]["ErrorBody"];
+          };
+        };
+        501: {
+          headers: { [name: string]: unknown };
+          content: {
+            "application/json": components["schemas"]["ErrorBody"];
+          };
+        };
+      };
+    };
+    patch?: never;
+    head?: never;
+    options?: never;
+  };
+  "/admin/gc/barriers/{id}": {
+    get: {
+      parameters: {
+        query?: never;
+        header?: never;
+        path: {
+          id: string;
+        };
+        cookie?: never;
+      };
+      requestBody?: never;
+      responses: {
+        200: {
+          headers: { [name: string]: unknown };
+          content: {
+            "application/json": Record<string, never>;
+          };
+        };
+        404: {
+          headers: { [name: string]: unknown };
+          content: {
+            "application/json": components["schemas"]["ErrorBody"];
+          };
+        };
+        501: {
+          headers: { [name: string]: unknown };
+          content: {
+            "application/json": components["schemas"]["ErrorBody"];
+          };
+        };
+      };
+    };
+    put: {
+      parameters: {
+        query?: never;
+        header?: never;
+        path: {
+          id: string;
+        };
+        cookie?: never;
+      };
+      requestBody: {
+        content: {
+          "application/json": Record<string, never>;
+        };
+      };
+      responses: {
+        200: {
+          headers: { [name: string]: unknown };
+          content: {
+            "application/json": Record<string, never>;
+          };
+        };
+        400: {
+          headers: { [name: string]: unknown };
+          content: {
+            "application/json": components["schemas"]["ErrorBody"];
+          };
+        };
+        501: {
+          headers: { [name: string]: unknown };
+          content: {
+            "application/json": components["schemas"]["ErrorBody"];
+          };
+        };
+      };
+    };
+    post?: never;
+    delete?: never;
+    patch?: never;
+    head?: never;
+    options?: never;
+  };
 }
 
 export interface components {
@@ -4556,7 +5187,7 @@ export interface components {
     InvokeThrottled: {
       status: "throttled";
       id: components["schemas"]["InvocationId"];
-      retry_after_ms: number;
+      retryAfterMs: number;
     };
     InvokeFailed: {
       status: "failed";
@@ -4648,7 +5279,7 @@ export interface components {
       untimed?: number;
     };
     /** A machine-readable error code. range_overloaded: 429, nothing created, resend after Retry-After. wrong_range: 409, with table. stream_expired: 410 when reading a stream whose retention expired (temporary streams: sealed + 60 s). sse_limit: 429, the node already has enough SSE connections — reconnect after Retry-After. too_many_open_streams: 429, the tenant already has --max-open-streams-per-tenant long-lived connections (stream SSE, pending attach) open on this node — reconnect after Retry-After. schedules_disabled: 409 at PUT /schedules while the schedules/table gate is not enabled (cairn-ctl cluster enable-schedules). egress_denied: 400 when the node's egress policy (--egress-*) refuses the deployment's endpoint (POST /deployments, replay check) — the message says why, without the address a name resolved to or the blocked range, and does not echo content from the destination side. payload_too_large: 413 when the body of /invoke, /send (and scoped, workflow) exceeds the tenant's max-payload=. deploy_rate_limited: 429 at POST /deployments when the tenant exceeds deploy-rate= — resend after Retry-After. key_rate_limited: 429 at every route needing a key when one API key (or SSO user) exceeds the node's --key-rate (SaaS profile 1000/1) — resend after Retry-After. identity_required: 400 at POST /deployments when the node requires request-identity verification (--deploy-require-identity, SaaS profile) but the SDK does not declare requestIdentity: v1 — enable identityKeys in serve() and register again. compression_required: 400 at POST /deployments when the node requires REQUEST_RESPONSE body compression (--deploy-require-compression, SaaS profile) but the SDK does not declare requestCompression: gzip — enable compression (the TypeScript SDK's default) and register again. key_roles_disabled: 409 at POST /admin/keys when creating a key with role view or provision while the auth/keys-v2 gate is not enabled (cairn-ctl cluster enable-key-roles). tenant_limited: 429 at every door creating new work (/invoke, /send, workflow, restart, manual schedule fire) while the tenant is in state limited — nothing created, no id. tenant_suspended: 403 at the same doors (and POST /deployments) while the tenant is suspended. tenant_state_disabled: 409 at PUT /admin/tenants/{tenant}/state while the tenants/state gate is not enabled (cairn-ctl cluster enable-tenant-state). live_invocations_limit: 429 at every door creating new work when the tenant already has maxLive live invocations (a soft limit) — nothing created, no id. deployments_limit: 409 at POST /deployments when the tenant already has maxDeployments deployments — remove old ones. schedules_limit: 409 when PUTting a new schedule while the tenant already has maxSchedules schedules. tenant_deleting: 403 for every request by key, cookie or SSO session of a deleting/purged tenant; 409 at POST /admin/keys for that tenant. tenant_purge_disabled: 409 at PUT /admin/tenants/{tenant}/state {state: deleting} while the tenants/purge gate is not enabled (cairn-ctl cluster enable-tenant-purge). tenant_purging: 409 when reverting a tenant that is past its purgingMs timestamp. tenant_purged: 409 for every PUT …/state and POST /admin/keys of a purged tenant. store_unavailable: 503 when the cell's store has a transient error on the request's read/write path — for a write it is not certain what was done, resend (with the same idempotency key) after a tick; the body carries no store details. keys_busy: 503 at POST /admin/keys and DELETE /admin/keys/{id} when the key registry keeps changing underfoot (concurrent create/revoke commands) — nothing written yet, resend after Retry-After. Not in the enum because it is not sent in the code field: POST /query reports read limits with an error starting with query_budget: (422 a query over its limit, 429 the tenant ran out of read units). */
-    ErrorCode: "range_overloaded" | "wrong_range" | "stream_expired" | "sse_limit" | "too_many_open_streams" | "schedules_disabled" | "egress_denied" | "payload_too_large" | "deploy_rate_limited" | "key_rate_limited" | "identity_required" | "compression_required" | "key_roles_disabled" | "tenant_limited" | "tenant_suspended" | "tenant_state_disabled" | "live_invocations_limit" | "deployments_limit" | "schedules_limit" | "tenant_deleting" | "tenant_purge_disabled" | "tenant_purging" | "tenant_purged" | "store_unavailable" | "keys_busy" | "queues_disabled" | "queue_deleting" | "queues_limit" | "queue_bytes_limit" | "queue_overloaded" | "seq_mismatch";
+    ErrorCode: "range_overloaded" | "wrong_range" | "stream_expired" | "sse_limit" | "too_many_open_streams" | "schedules_disabled" | "egress_denied" | "payload_too_large" | "deploy_rate_limited" | "key_rate_limited" | "identity_required" | "compression_required" | "key_roles_disabled" | "tenant_limited" | "tenant_suspended" | "tenant_state_disabled" | "live_invocations_limit" | "deployments_limit" | "schedules_limit" | "tenant_deleting" | "tenant_purge_disabled" | "tenant_purging" | "tenant_purged" | "store_unavailable" | "keys_busy" | "queues_disabled" | "queue_deleting" | "queues_limit" | "queue_bytes_limit" | "queue_overloaded" | "seq_mismatch" | "queues_dlq_disabled" | "queues_coalesce_disabled" | "singleton_requires_scope" | "invalid_queue_config" | "missing_debounce_key" | "missing_singleton_key" | "value_too_large" | "value_assembly_busy" | "invalid_query" | "query_budget" | "query_concurrency_limit" | "partial_result";
     /** The generic error body (401/403/400/404/409/429/500/502/503). error is a sentence for humans — do not parse it. leader only on a 503 when the node knows the leader: retry exactly once there. A 503 without leader = the cluster is electing/the range is changing, back off and ask again. */
     ErrorBody: {
       error: string;
@@ -4656,9 +5287,9 @@ export interface components {
       leader?: string;
       id?: components["schemas"]["InvocationId"];
       code?: components["schemas"]["ErrorCode"];
-      retry_after_ms?: number;
       /** The node's range table (only when code = wrong_range) */
       table?: Record<string, never>;
+      retryAfterMs?: number;
     };
     /** awk_ + invocation id (48 hex) + signal index (8 hex, ≥ 17) */
     AwakeableId: string;
@@ -4822,10 +5453,10 @@ export interface components {
     };
     QueryRequest: {
       sql: string;
-      allow_partial?: boolean;
-      timeout_ms?: number;
       /** Bind parameters $1…$n in order: strings, i64 integers, bools or null. Exactly n values. */
       params?: (string | number | boolean | null)[];
+      allowPartial?: boolean;
+      timeoutMs?: number;
     };
     /** POST /query. Tables and columns: docs/api/query-tables.md. */
     QueryResult: {
@@ -5492,6 +6123,12 @@ export interface components {
       runningIndex: boolean;
       /** An enabled migration gate: the `sst/lz4` gate (LZ4 SST block compression) */
       sstLz4: boolean;
+      /** An enabled migration gate: the `manifest/envelope` gate (0xCF02 vendor manifest envelope) */
+      manifestEnvelope?: boolean;
+      /** Additive map of every migration gate name to its enabled boolean (canonical forward-compatible view) */
+      gates?: {
+        [k: string]: boolean;
+      };
     };
     /** The GC plan (read-only — deletes nothing) */
     GcPlan: {

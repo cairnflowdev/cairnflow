@@ -28,7 +28,7 @@ pub struct JournalEntryView {
 
 /// Header of `GET /invocations/{id}/journal`: the next entry index when the page has
 /// not reached the end of the journal. Absent = last page.
-pub const JOURNAL_NEXT_HEADER: &str = "x-cairnflow-journal-next";
+pub const JOURNAL_NEXT_HEADER: &str = "x-cairn-journal-next";
 /// Entry cap of one page (`?limit=`; the default is also the cap).
 pub const JOURNAL_PAGE_MAX_ENTRIES: usize = 10_000;
 /// Payload byte cap of one page (after the first entry): one read request does not

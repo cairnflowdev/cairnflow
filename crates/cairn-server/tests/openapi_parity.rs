@@ -128,7 +128,6 @@ fn parse_openapi_routes() -> Result<BTreeSet<(String, String)>> {
 }
 
 #[test]
-#[ignore = "red until M2.3"]
 fn openapi_and_router_are_in_bi_directional_parity() -> Result<()> {
     let mut router = parse_router_routes()?;
     let allow: BTreeSet<(String, String)> = NON_PUBLIC_ROUTES
@@ -150,7 +149,6 @@ fn openapi_and_router_are_in_bi_directional_parity() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "red until M2.3"]
 async fn http_1_0_contract_camel_case_headers_and_error_envelope() -> Result<()> {
     let node = common::start_led(common::solo_config(1)).await?;
     let http = Client::new();
@@ -200,6 +198,12 @@ async fn http_1_0_contract_camel_case_headers_and_error_envelope() -> Result<()>
     );
 
     // 2. Normalized `x-cairn-log-level` and `x-cairn-tag` headers on /invoke.
+    let sdk = common::fake_sdk::FakeSdk::builder()
+        .service("S", "h", vec![common::fake_sdk::Step::output("ok")])
+        .spawn()
+        .await?;
+    common::register(&node.url(), &sdk.url).await?;
+
     let bad_lvl = http
         .post(format!("{}/invoke/S/h/send", node.url()))
         .header("x-cairn-log-level", "verbose")
@@ -213,6 +217,32 @@ async fn http_1_0_contract_camel_case_headers_and_error_envelope() -> Result<()>
         .send()
         .await?;
     ensure!(bad_tag.status() == StatusCode::BAD_REQUEST);
+
+    let good_send = http
+        .post(format!("{}/invoke/S/h/send", node.url()))
+        .header("x-cairn-log-level", "debug")
+        .header("x-cairn-tag", "env=prod")
+        .body("{}")
+        .send()
+        .await?;
+    ensure!(
+        good_send.status() == StatusCode::ACCEPTED,
+        "valid x-cairn-* headers failed: {}",
+        good_send.status()
+    );
+    let sent_body: Value = good_send.json().await?;
+    let inv_id = sent_body["id"].as_str().unwrap_or_default().to_string();
+    common::wait_status(&node.url(), &inv_id, "completed").await?;
+    let inv_view: Value = http
+        .get(format!("{}/invocations/{inv_id}", node.url()))
+        .send()
+        .await?
+        .json()
+        .await?;
+    ensure!(
+        inv_view["tags"]["env"] == "prod",
+        "x-cairn-tag did not land in tags: {inv_view}"
+    );
 
     // 3. `x-cairn-journal-next` header is used for journal pagination.
     ensure_eq_str(

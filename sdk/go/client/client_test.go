@@ -49,8 +49,8 @@ func TestCallWaitsAndSendsTheContractHeaders(t *testing.T) {
 	equal(t, r.Header.Get("X-Call"), "2")
 	equal(t, r.Header.Get("Content-Type"), "application/json")
 	equal(t, r.Header.Get("X-Cairn-Limit-Key"), "t1")
-	equal(t, r.Header.Get("Cairnflow-Log-Level"), "debug")
-	equalStrings(t, r.Header.Values("Cairnflow-Tag"), []string{"team=a", "env=dev"})
+	equal(t, r.Header.Get("X-Cairn-Log-Level"), "debug")
+	equalStrings(t, r.Header.Values("X-Cairn-Tag"), []string{"team=a", "env=dev"})
 	if !uuidRe.MatchString(r.Header.Get("Idempotency-Key")) {
 		t.Fatalf("idempotency key %q is not a UUID", r.Header.Get("Idempotency-Key"))
 	}
@@ -240,7 +240,7 @@ func Test202And429ThrottledAttachByID(t *testing.T) {
 		case strings.HasPrefix(p, "/invoke/S/slow"):
 			reply(w, 202, map[string]any{"id": testID, "status": "waiting"}, "X-Cairn-Invocation-Id", testID)
 		case strings.HasPrefix(p, "/invoke/S/throttled"):
-			reply(w, 429, map[string]any{"id": testID, "status": "throttled", "retry_after_ms": 5}, "Retry-After", "1")
+			reply(w, 429, map[string]any{"id": testID, "status": "throttled", "retryAfterMs": 5}, "Retry-After", "1")
 		case p == "/invocations/"+testID+"/attach":
 			if attaches.Add(1)%2 == 1 {
 				reply(w, 202, map[string]any{"id": testID, "status": "waiting"})

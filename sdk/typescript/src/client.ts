@@ -326,7 +326,7 @@ export interface CallOptions {
   readonly signal?: AbortSignal;
   /** `x-cairn-limit-key` (flow control). */
   readonly limitKey?: string;
-  /** The invocation's `cairnflow-log-level`. The runtime only accepts these four levels (others ⇒ `400`). */
+  /** The invocation's `x-cairn-log-level`. The runtime only accepts these four levels (others ⇒ `400`). */
   readonly logLevel?: "debug" | "info" | "warn" | "error";
   readonly headers?: Readonly<Record<string, string>>;
 }
@@ -979,7 +979,7 @@ export function connect(opts: ConnectOptions): Client {
     const key = o.idempotencyKey === undefined ? (autoKey ? globalThis.crypto.randomUUID() : null) : o.idempotencyKey;
     if (key !== null) h["idempotency-key"] = key;
     if (o.limitKey !== undefined) h["x-cairn-limit-key"] = o.limitKey;
-    if (o.logLevel !== undefined) h["cairnflow-log-level"] = o.logLevel;
+    if (o.logLevel !== undefined) h["x-cairn-log-level"] = o.logLevel;
     return h;
   };
 

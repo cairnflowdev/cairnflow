@@ -366,7 +366,7 @@ test("J/K/Enter keys on the list; Esc closes the panel on wide screens", async (
   // Needs ≥ 2 rows even when this file runs alone.
   const tag = `keys=${Date.now()}`;
   for (let i = 0; i < 2; i++)
-    await request.post("/invoke/Shop/ok/send", { data: null, headers: { "cairnflow-tag": tag } });
+    await request.post("/invoke/Shop/ok/send", { data: null, headers: { "x-cairn-tag": tag } });
   await page.setViewportSize({ width: 1400, height: 900 });
   await page.goto(`/ui/invocations?tag=${encodeURIComponent(tag)}`);
   await expect(page.locator("tbody tr")).toHaveCount(2);
@@ -394,11 +394,11 @@ test("the list does not jump by itself: new calls ⇒ banner, click reloads", as
   watch,
 }) => {
   const tag = `fresh=${Date.now()}`;
-  await request.post("/invoke/Shop/ok/send", { data: null, headers: { "cairnflow-tag": tag } });
+  await request.post("/invoke/Shop/ok/send", { data: null, headers: { "x-cairn-tag": tag } });
   await page.goto(`/ui/invocations?tag=${encodeURIComponent(tag)}`);
   await expect(page.locator("tbody tr")).toHaveCount(1);
   await expect(page.getByText(/^Updated/)).toBeVisible();
-  await request.post("/invoke/Shop/ok/send", { data: null, headers: { "cairnflow-tag": tag } });
+  await request.post("/invoke/Shop/ok/send", { data: null, headers: { "x-cairn-tag": tag } });
   const banner = page.getByRole("button", { name: /1 new — show/ });
   await expect(banner).toBeVisible({ timeout: 20_000 });
   await expect(page.locator("tbody tr")).toHaveCount(1);

@@ -656,7 +656,7 @@ pub const CLASSES: &[(&str, &str, Class)] = &[
     ("POST", "/deployments", Class::Object("deployment.register")),
     (
         "DELETE",
-        "/deployments/{id}",
+        "/deployments/{deploymentId}",
         Class::Object("deployment.remove"),
     ),
     (
@@ -755,7 +755,7 @@ pub const CLASSES: &[(&str, &str, Class)] = &[
     ),
     (
         "POST",
-        "/deployments/{id}/replay-check",
+        "/deployments/{deploymentId}/replay-check",
         Class::Exempt("read only: sends the journal to the SDK, changes nothing"),
     ),
     ("PUT", "/schedules/{name}", Class::InRange("schedule.put")),
@@ -932,12 +932,12 @@ pub const CLASSES: &[(&str, &str, Class)] = &[
     ("PUT", "/admin/oidc", Class::Object("oidc.config")),
     (
         "PUT",
-        "/admin/oidc/clients/{id}",
+        "/admin/oidc/clients/{clientId}",
         Class::Object("oidc.client.put"),
     ),
     (
         "DELETE",
-        "/admin/oidc/clients/{id}",
+        "/admin/oidc/clients/{clientId}",
         Class::Object("oidc.client.remove"),
     ),
     ("POST", "/admin/oidc/revoked", Class::Object("oidc.revoke")),
@@ -1061,8 +1061,8 @@ pub async fn object_layer(
         }
     }
     // Removing an OIDC client: the tenant of the client in the registry (before it disappears).
-    if tenant.is_none() && route == "/admin/oidc/clients/{id}" && method == "DELETE" {
-        if let Some(id) = target.get("id").and_then(|v| v.as_str()) {
+    if tenant.is_none() && route == "/admin/oidc/clients/{clientId}" && method == "DELETE" {
+        if let Some(id) = target.get("clientId").and_then(|v| v.as_str()) {
             tenant = client_tenant(&keys, id);
         }
     }
@@ -1081,7 +1081,7 @@ pub async fn object_layer(
             (
                 "POST",
                 "/admin/keys" | "/admin/capture" | "/admin/oidc/revoked"
-            ) | ("PUT", "/admin/oidc/clients/{id}")
+            ) | ("PUT", "/admin/oidc/clients/{clientId}")
         ) {
         let (parts, body) = req.into_parts();
         let bytes = match axum::body::to_bytes(body, MAX_PEEK_BODY).await {

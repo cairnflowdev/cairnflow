@@ -15,7 +15,7 @@ async function make(
 ): Promise<string[]> {
   const ids: string[] = [];
   for (let i = 0; i < n; i++) {
-    const r = await request.post(path, { data: null, headers: { "cairnflow-tag": tag } });
+    const r = await request.post(path, { data: null, headers: { "x-cairn-tag": tag } });
     expect(r.status()).toBeLessThan(300);
     ids.push(r.headers()["x-cairn-invocation-id"] as string);
   }

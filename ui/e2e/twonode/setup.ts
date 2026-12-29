@@ -80,7 +80,7 @@ export default async function setup(_: FullConfig) {
       const first = await sendLocal(n, "/invoke/Shop/nap/send");
       if (!first) continue;
       const second = await until(`node ${n} accepting one more`, () =>
-        sendLocal(n, "/invoke/Shop/nap/send", { "cairnflow-tag": BULK_TAG }),
+        sendLocal(n, "/invoke/Shop/nap/send", { "x-cairn-tag": BULK_TAG }),
       );
       const third = await until(`node ${n} accepting a Shop/napLog`, () =>
         sendLocal(n, "/invoke/Shop/napLog/send"),

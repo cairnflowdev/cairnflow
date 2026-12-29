@@ -200,7 +200,7 @@ pub struct AppStateInner {
     value_reader: Option<cairn_store::value::ValueStore>,
     /// Queue chunk store for `POST .../messages` segment PUTs sharing the node's `queue_cache` cap.
     queue_reader: Option<cairn_store::queue_chunk::QueueChunkStore>,
-    /// Kho archive (6.1) — `GET /archive/{id}`. `None` ⇒ `501`.
+    /// Archive store — `GET /archive/{id}`. `None` ⇒ `501`.
     archive: Option<cairn_store::archive::ArchiveStore>,
     /// Per-tenant settings. `None` ⇒ `/admin/tenants` returns `501`.
     tenant_settings: Option<crate::tenants::TenantSettings>,
@@ -910,7 +910,7 @@ pub fn router(state: AppState) -> HttpRouter {
         .route("/deployments", post(register).get(list_deployments))
         .route("/workers/connect", get(workers::connect_worker))
         .route(
-            "/deployments/{id}",
+            "/deployments/{deploymentId}",
             get(get_deployment).delete(delete_deployment),
         )
         .route(
@@ -991,7 +991,10 @@ pub fn router(state: AppState) -> HttpRouter {
         .route("/invocations/{id}/migrate", post(migrate_invocation))
         .route("/invocations/{id}/restart", post(restart_invocation))
         .route("/invocations/batch/{op}", post(batch::batch))
-        .route("/deployments/{id}/replay-check", post(replay_check))
+        .route(
+            "/deployments/{deploymentId}/replay-check",
+            post(replay_check),
+        )
         // Server-side schedules.
         .route("/schedules", get(schedules::list_schedules))
         .route(
@@ -1129,7 +1132,7 @@ pub fn router(state: AppState) -> HttpRouter {
         .route("/admin/keys/{id}/revocation", get(key_revocation))
         .route("/admin/oidc", get(oidc::get_oidc).put(oidc::put_oidc))
         .route(
-            "/admin/oidc/clients/{id}",
+            "/admin/oidc/clients/{clientId}",
             axum::routing::put(oidc::put_client).delete(oidc::delete_client),
         )
         .route("/admin/oidc/revoked", post(oidc::post_revoked));

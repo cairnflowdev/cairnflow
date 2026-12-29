@@ -127,7 +127,7 @@ async function deployments(): Promise<Endpoint[]> {
 // ——— Traffic ———
 
 function headers(i: number): Record<string, string> {
-  return { "cairnflow-tag": `channel=${pick(CHANNELS, i)}` };
+  return { "x-cairn-tag": `channel=${pick(CHANNELS, i)}` };
 }
 
 /** One customer: adds a few items to the cart and then (usually) checks out. */

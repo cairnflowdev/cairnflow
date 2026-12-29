@@ -171,7 +171,7 @@ pub(crate) async fn page(
         .await
     {
         Ok(a) => a,
-        Err((code, msg)) => return err(code, msg),
+        Err(e) => return e.into_response(),
     };
     let mut items = match answer.rows() {
         Ok(r) => rows(r),

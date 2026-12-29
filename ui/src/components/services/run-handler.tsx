@@ -49,7 +49,7 @@ export function RunHandler({
           query: key ? { key } : undefined,
           header: {
             ...(idem ? { "Idempotency-Key": idem } : {}),
-            ...(tag ? { "cairnflow-tag": tag } : {}),
+            ...(tag ? { "x-cairn-tag": tag } : {}),
           },
         },
         body,

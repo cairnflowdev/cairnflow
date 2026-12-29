@@ -59,7 +59,7 @@ export async function run<T>(query: Query<Param[]>, signal?: AbortSignal): Promi
       const out = await slot(() =>
         ok(
           rest.POST("/query", {
-            body: { sql: query.sql, params: query.params, allow_partial: true },
+            body: { sql: query.sql, params: query.params, allowPartial: true },
             signal,
           }),
         ),

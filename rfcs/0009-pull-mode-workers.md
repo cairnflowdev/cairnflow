@@ -83,4 +83,15 @@ When `invoker::call` (`REQUEST_RESPONSE`) or `invoker::open_bidi` (`BIDI_STREAM`
 
 ## 7. Deviations from the Accepted Version
 
-None.
+1. **First-class `revision`, safe rolling deploy, and intentional rollback (§3.1, §3.3):**
+   - `GET /workers/connect?pool=<pool>[&activate=true|false|force][&revision=<rev>]` accepts an optional `revision` identifier (1–128 ASCII characters from `[A-Za-z0-9._:@/-]`, e.g., git SHA or container image digest). `Deployment` stores `revision: Option<String>` and `same_pull_revision` compares `revision` alongside the manifest fields so code-only deploys with a distinct `revision` allocate a fresh immutable `deploymentId` and avoid `JournalMismatch` on long-running pinned invocations.
+   - When an older worker reconnects while the service's current deployment already has healthy connected workers, the server does **not** automatically promote the older `existingId` back to current (`activate=true` attaches without silently rolling back). Intentional rollbacks remain supported via `?activate=force`, explicit `PUT /services/{service}/revision`, or rolling forward with a new `revision`.
+2. **Pull-Mode WebSocket Close codes (§3.2, §5, §6):**
+   - Server-initiated disconnects use explicit RFC 6455 application close codes (2-byte big-endian payload on opcode `0x8`):
+     - `4401` (`key_revoked`): the API key that authenticated the tunnel was revoked; workers must stop reconnecting and surface a terminal auth error.
+     - `4403` (`tenant_suspended` / `forbidden`): the tenant was suspended, deleting, or purged; workers must stop reconnecting and surface a terminal error.
+     - `4409` (`conflict`): worker registration/attachment conflict (e.g., pool/revision conflict); workers must surface the reason.
+     - `4410` (`deployment_deleted`): the attached deployment was deleted; workers must stop reconnecting to that revision (or re-discover if reconfigured).
+3. **Worker inspection endpoint (`GET /workers`):**
+   - `GET /workers[?scope=local|cluster][&tenant=<t>]` (requires `Capability::View`, tenant-scoped) returns `{ "scope": "local"|"cluster", "partial": bool, "missing": [string], "workers": [{ "workerId": string, "node": string, "pool": string, "deploymentId": string, "revision"?: string, "services": [string], "inflight": integer, "maxConcurrency": integer, "connectedAtMs": integer, "attachedToNonCurrent": bool }] }`.
+   - `attachedToNonCurrent: true` flags workers attached to an older deployment while the current deployment has zero online workers (helping operators detect stalled rollouts or rollbacks).

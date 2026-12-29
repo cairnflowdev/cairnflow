@@ -101,9 +101,9 @@ pub struct TurnLog {
 #[derive(Clone, Copy)]
 pub struct Spec {
     pub service: &'static str,
-    /// `maxProtocolVersion` khai.
+    /// Declared `maxProtocolVersion`.
     pub max_wire: u32,
-    /// `replayCache` khai.
+    /// Declared `replayCache`.
     pub declare: bool,
     pub mode: CacheMode,
     pub lb: Lb,

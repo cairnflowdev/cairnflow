@@ -90,7 +90,7 @@ async fn invoke_retrying(
         }
         retries += 1;
         let wait_ms = if overloaded {
-            body["retry_after_ms"]
+            body["retryAfterMs"]
                 .as_u64()
                 .unwrap_or(100)
                 .clamp(20, 1_000)
