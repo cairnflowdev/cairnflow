@@ -79,6 +79,11 @@ pub struct QueryCtx {
     /// when the query runs in the child process: `Some(None)` = some range has
     /// not finished building its counters. `None` = read `ranges` as usual.
     pub class_counts: Option<Option<Vec<crate::invocation::ClassCount>>>,
+    /// Optional shared read-unit counter across concurrent local scans on the
+    /// coordinating node ([`crate::remote::serve_shared`]). `charge` adds to
+    /// both `self.stats` (exact per-scan cost) and `shared_units` (checked
+    /// against `read_budget`).
+    pub shared_units: Option<Arc<AtomicU64>>,
 }
 
 impl QueryCtx {
@@ -92,6 +97,7 @@ impl QueryCtx {
             warnings: Arc::default(),
             read_budget: DEFAULT_READ_BUDGET,
             class_counts: None,
+            shared_units: None,
         }
     }
 
@@ -146,7 +152,14 @@ impl QueryCtx {
     pub fn charge(&self, rows: u64, points: u64) -> Result<(), crate::QueryError> {
         self.stats.rows.fetch_add(rows, Ordering::Relaxed);
         self.stats.point_reads.fetch_add(points, Ordering::Relaxed);
-        if self.stats.units() > self.read_budget {
+        let delta = rows.saturating_add(points);
+        let total = match &self.shared_units {
+            Some(shared) => shared
+                .fetch_add(delta, Ordering::Relaxed)
+                .saturating_add(delta),
+            None => self.stats.units(),
+        };
+        if total > self.read_budget {
             return Err(crate::QueryError::Budget(format!(
                 "the query read more than {} units (index rows + point reads)",
                 self.read_budget

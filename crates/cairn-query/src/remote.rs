@@ -221,6 +221,29 @@ pub async fn serve(
     handles: Vec<RangeReadHandle>,
     req: ScanRequest,
 ) -> Result<ScanResponse, QueryError> {
+    let budget = req.read_budget;
+    serve_inner(handles, req, None, budget).await
+}
+
+/// Coordinating-node side for isolated queries: run `req` on local read handles
+/// while sharing `shared_units` against `total_budget` across concurrent local
+/// scans. Every local target runs in parallel with exact per-scan `resp.read`
+/// and exact combined budget enforcement.
+pub async fn serve_shared(
+    handles: Vec<RangeReadHandle>,
+    req: ScanRequest,
+    shared_units: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    total_budget: u64,
+) -> Result<ScanResponse, QueryError> {
+    serve_inner(handles, req, Some(shared_units), total_budget).await
+}
+
+async fn serve_inner(
+    handles: Vec<RangeReadHandle>,
+    req: ScanRequest,
+    shared_units: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    read_budget: u64,
+) -> Result<ScanResponse, QueryError> {
     if req.v != WIRE_VERSION {
         return Err(QueryError::Internal(format!(
             "unknown ScanRequest v{} (known: v{WIRE_VERSION})",
@@ -240,7 +263,8 @@ pub async fn serve(
         }
     }
     let mut ctx = QueryCtx::new(tenant, mine);
-    ctx.read_budget = req.read_budget;
+    ctx.read_budget = read_budget;
+    ctx.shared_units = shared_units;
     for r in ctx_warn {
         ctx.warn(
             Some(r),

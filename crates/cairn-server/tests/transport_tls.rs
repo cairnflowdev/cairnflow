@@ -118,6 +118,7 @@ async fn saas_profile_registers_https_bidi_as_request_response() -> Result<()> {
         &[
             "--profile",
             "saas",
+            "--allow-non-linux-saas",
             "--main-store",
             "memory://",
             "--port",

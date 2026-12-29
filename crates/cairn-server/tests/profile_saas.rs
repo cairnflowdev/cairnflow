@@ -154,7 +154,15 @@ fn refuses_to_start_without_its_conditions() -> Result<()> {
     for (env, extra, want) in cases {
         let dir = temp_dir("refuse");
         let data = dir.0.to_string_lossy().into_owned();
-        let mut args = vec!["--profile", "saas", "--data-dir", &data, "--port", "0"];
+        let mut args = vec![
+            "--profile",
+            "saas",
+            "--allow-non-linux-saas",
+            "--data-dir",
+            &data,
+            "--port",
+            "0",
+        ];
         args.extend(extra.iter().copied());
         let (exit, out) = Binary::run_to_exit(&args, &env, Duration::from_secs(30))?;
         ensure!(!exit.success(), "{args:?} must refuse to start:\n{out}");
@@ -164,6 +172,35 @@ fn refuses_to_start_without_its_conditions() -> Result<()> {
         ensure!(
             files(&dir.0).is_empty(),
             "{args:?}: refused yet wrote to the bucket: {:?}",
+            files(&dir.0)
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let dir = temp_dir("refuse-non-linux");
+        let data = dir.0.to_string_lossy().into_owned();
+        let args = [
+            "--profile",
+            "saas",
+            "--data-dir",
+            &data,
+            "--port",
+            "0",
+            "--egress-deny-cidr",
+            "203.0.113.7",
+        ];
+        let (exit, out) = Binary::run_to_exit(&args, &full, Duration::from_secs(30))?;
+        ensure!(
+            !exit.success(),
+            "non-Linux --profile saas without opt-in must refuse to start:\n{out}"
+        );
+        ensure!(
+            out.contains("--profile saas requires Linux"),
+            "missing non-Linux error in:\n{out}"
+        );
+        ensure!(
+            files(&dir.0).is_empty(),
+            "refused non-Linux saas yet wrote to bucket: {:?}",
             files(&dir.0)
         );
     }
@@ -185,6 +222,7 @@ async fn running_node_has_every_safe_default() -> Result<()> {
         &[
             "--profile",
             "saas",
+            "--allow-non-linux-saas",
             "--data-dir",
             &data,
             "--port",
@@ -276,6 +314,7 @@ async fn running_node_defaults_every_tenant_cap() -> Result<()> {
         &[
             "--profile",
             "saas",
+            "--allow-non-linux-saas",
             "--data-dir",
             &data,
             "--port",
@@ -547,6 +586,7 @@ async fn saas_node_environ_is_not_readable_by_its_user() -> Result<()> {
         &[
             "--profile",
             "saas",
+            "--allow-non-linux-saas",
             "--data-dir",
             &data,
             "--port",
