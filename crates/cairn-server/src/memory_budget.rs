@@ -264,4 +264,13 @@ mod tests {
         let huge = MemoryBudget::from_bytes(64 << 30);
         assert_eq!(huge.per_range_max_unflushed_bytes(1), 128 << 20);
     }
+
+    #[test]
+    #[ignore = "red until M1.4a"]
+    fn rebalanced_budget_gives_13_percent_to_memtable_and_32_percent_to_db_cache() {
+        let b = MemoryBudget::from_bytes(2 << 30);
+        assert_eq!(b.unflushed_memtable_bytes, (2 << 30) * 13 / 100);
+        assert!(b.db_cache_bytes >= (2 << 30) * 32 / 100);
+        assert!(b.db_cache_bytes <= (2 << 30) * 32 / 100 + 10);
+    }
 }

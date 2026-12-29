@@ -3839,4 +3839,55 @@ mod tests {
         assert!(parse(&[], &["--memory-budget", "bad"]).is_err());
         assert!(ok(&["--memory-budget", "auto"]).memory_budget.is_some());
     }
+
+    #[test]
+    #[ignore = "red until M1.4a"]
+    fn saas_profile_defaults_memory_budget_and_guards_disk_cache() {
+        let deny = ["--egress-deny-cidr", "203.0.113.7"];
+        let saas = parse(SAAS_ENV, &[&["--profile", "saas"][..], &deny].concat()).unwrap();
+        let budget = saas
+            .memory_budget
+            .expect("--profile saas must default --memory-budget to auto");
+        assert_eq!(saas.replay_ram_budget_bytes, budget.replay_ram_bytes);
+        assert_eq!(
+            saas.max_concurrent_turns,
+            budget.recommended_max_concurrent_turns()
+        );
+        assert_eq!(saas.max_turns_per_tenant, saas.max_concurrent_turns / 4);
+
+        let err = match parse(
+            SAAS_ENV,
+            &[
+                &["--profile", "saas", "--disk-cache-dir", "/tmp/cairn-dc"][..],
+                &deny,
+            ]
+            .concat(),
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("--profile saas must refuse --disk-cache-dir without explicit opt-in"),
+        };
+        assert!(err.contains("--allow-saas-disk-cache"), "{err}");
+
+        let opt_in = parse(
+            SAAS_ENV,
+            &[
+                &[
+                    "--profile",
+                    "saas",
+                    "--disk-cache-dir",
+                    "/tmp/cairn-dc",
+                    "--allow-saas-disk-cache",
+                ][..],
+                &deny,
+            ]
+            .concat(),
+        )
+        .unwrap_or_else(|e| {
+            panic!("--profile saas with --allow-saas-disk-cache must succeed: {e}")
+        });
+        assert_eq!(
+            opt_in.disk_cache_dir.as_deref(),
+            Some(std::path::Path::new("/tmp/cairn-dc"))
+        );
+    }
 }
