@@ -133,6 +133,9 @@ fn usage() -> ! {
          \x20                                     enable the 0xCF02 manifest envelope gate (one-way, step 19):\n\
          \x20                                     checks every session knows step 19, sets min_binary=19, writes\n\
          \x20                                     manifest_envelope=on; ranges write 0xCF02 manifests from their next open\n\
+         \x20 cluster enable-all [--apply]        enable every one-way gate in MIGRATIONS (dry-run by default):\n\
+         \x20                                     checks every session knows the latest step, sets min_binary=KNOWS,\n\
+         \x20                                     writes all one-way gates=on (keeps lease/quiet separate)\n\
          \x20 keys create <tenant> <role> [--apply]\n\
          \x20                                     create an API key directly in the auth/keys registry (role: invoke | view |\n\
          \x20                                     admin | provision | cluster-admin; view/provision need\n\
@@ -674,33 +677,28 @@ async fn run(
                 print_json(&st);
             } else {
                 println!(
-                    "version={} min_binary={}{}  quiet-lease {} (gate step {})  call-prefix {} \
-                     (gate step {})  call-placement {} (gate step {})  streams {} (gate step {})  \
-                     schedules {} (gate step {})  key-roles {} (gate step {})  tenant-state {} \
-                     (gate step {})  audit {} (gate step {})",
+                    "version={} min_binary={}{}",
                     st.version,
                     st.min_binary,
                     st.upgrading
                         .as_ref()
                         .map(|u| format!("  upgrading={u}"))
                         .unwrap_or_default(),
-                    if st.quiet_lease { "ON" } else { "off" },
-                    st.quiet_lease_knows,
-                    if st.call_prefix { "ON" } else { "off" },
-                    st.call_prefix_knows,
-                    if st.call_placement { "ON" } else { "off" },
-                    st.call_placement_knows,
-                    if st.streams { "ON" } else { "off" },
-                    st.streams_knows,
-                    if st.schedules { "ON" } else { "off" },
-                    st.schedules_knows,
-                    if st.key_roles { "ON" } else { "off" },
-                    st.key_roles_knows,
-                    if st.tenant_state { "ON" } else { "off" },
-                    st.tenant_state_knows,
-                    if st.audit { "ON" } else { "off" },
-                    st.audit_knows
                 );
+                let gate_parts: Vec<String> = cairn_store::migrate::MIGRATIONS
+                    .iter()
+                    .filter(|m| m.tier() == cairn_store::migrate::Tier::Gate)
+                    .map(|m| {
+                        let on = st.gates.get(m.name).copied().unwrap_or(false);
+                        format!(
+                            "{} {} (step {})",
+                            m.name,
+                            if on { "ON" } else { "off" },
+                            m.to
+                        )
+                    })
+                    .collect();
+                println!("gates: {}", gate_parts.join("  "));
                 println!(
                     "renewal delegation {}  done-gate evidence: {}",
                     if st.delegation { "ON" } else { "off" },
@@ -790,7 +788,8 @@ async fn run(
         | "enable-outputs-bulk"
         | "enable-running-index"
         | "enable-sst-lz4"
-        | "enable-manifest-envelope")] => {
+        | "enable-manifest-envelope"
+        | "enable-all")] => {
             let r = match *gate {
                 "enable-call-prefix" => ctl.enable_call_prefix(&repair).await?,
                 "enable-streams" => ctl.enable_streams(&repair).await?,
@@ -806,6 +805,7 @@ async fn run(
                 "enable-running-index" => ctl.enable_running_index(&repair).await?,
                 "enable-sst-lz4" => ctl.enable_sst_lz4(&repair).await?,
                 "enable-manifest-envelope" => ctl.enable_manifest_envelope(&repair).await?,
+                "enable-all" => ctl.enable_all_gates(&repair).await?,
                 _ => ctl.enable_key_roles(&repair).await?,
             };
             keep(serde_json::to_value(&r));

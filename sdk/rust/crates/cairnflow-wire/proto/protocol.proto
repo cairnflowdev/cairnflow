@@ -32,11 +32,6 @@ package dev.cairnflow.service.protocol;
 option java_package  = "dev.cairnflow.generated.service.protocol";
 option go_package    = "cairnflow.dev/sdk-go/pb/service/protocol";
 
-enum ProtocolVersion {
-  PROTOCOL_VERSION_UNSPECIFIED = 0;
-  V1 = 1;
-}
-
 // ============ Control ============
 
 // Type: 0x0000

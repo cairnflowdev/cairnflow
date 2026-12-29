@@ -117,7 +117,7 @@ flags:
 limit and refuse a frame above it **as soon as it reads the header**, before waiting for the
 whole payload.
 
-Default limit: **16 MiB**. Exceeded ⇒ `PROTOCOL_VIOLATION` (571).
+Default limit: **16 MiB** (`DEFAULT_MAX_FRAME_LEN = 16 * 1024 * 1024` = `16,777,216` bytes). Exceeded ⇒ `PROTOCOL_VIOLATION` (571).
 
 The exact number is normative, not a suggestion: if the two sides pick different values, a
 message that is valid for one is refused by the other, and that error only shows with large
@@ -373,11 +373,6 @@ package dev.cairnflow.service.protocol;
 
 option java_package  = "dev.cairnflow.generated.service.protocol";
 option go_package    = "cairnflow.dev/sdk-go/pb/service/protocol";
-
-enum ProtocolVersion {
-  PROTOCOL_VERSION_UNSPECIFIED = 0;
-  V1 = 1;
-}
 
 // ============ Control ============
 

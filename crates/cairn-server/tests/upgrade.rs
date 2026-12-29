@@ -2684,3 +2684,109 @@ async fn outputs_bulk_end_to_end_with_follower_and_verify() -> Result<()> {
     ensure!(errors.is_empty(), "verify found errors: {errors:?}");
     Ok(())
 }
+
+/// `GET /admin/cluster-version` includes the additive `gates` map covering every `Run::Gate`
+/// in `MIGRATIONS` alongside legacy flat bools, and `cairn-ctl cluster enable-all` enables
+/// all one-way gates in one operation (dry-run by default, applied with `--apply`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cluster_version_gates_map_and_enable_all_gates() -> Result<()> {
+    use {
+        cairn_server::ctl::{Ctl, RepairOptions},
+        cairn_store::migrate::{self, Tier, MIGRATIONS},
+        slatedb::object_store::{ObjectStore, ObjectStoreExt, PutPayload},
+    };
+    let bucket = common::bucket();
+    let store: Arc<dyn ObjectStore> = bucket.clone();
+    // Start from a beta-like cluster-version (only up to step 2 data, no gates enabled).
+    store
+        .put(
+            &Path::from("cluster-version"),
+            PutPayload::from("cairnflow-cluster-version/1\nversion=2\nmin_binary=2\n"),
+        )
+        .await?;
+    let stores = ObjectStores::single(StoreLocation::from_store(bucket.clone(), "", "memory://"));
+    let ctl = Ctl::new(stores.clone()).with_clock(Arc::new(common::JumpClock::default()));
+
+    let dry = ctl
+        .enable_all_gates(&RepairOptions {
+            apply: false,
+            force: false,
+            who: "test@upgrade".into(),
+            command: "cairn-ctl cluster enable-all".into(),
+            expect_version: None,
+            now_ms: cairn_store::entropy::now_ms(),
+        })
+        .await?;
+    ensure!(!dry.applied, "dry-run must not apply: {dry:?}");
+    let cv_dry = migrate::read_cluster_version(&store, &Path::from(""))
+        .await?
+        .unwrap()
+        .0;
+    ensure!(!cv_dry.all_one_way_gates_on(), "dry-run modified gates");
+
+    let applied = ctl
+        .enable_all_gates(&RepairOptions {
+            apply: true,
+            force: false,
+            who: "test@upgrade".into(),
+            command: "cairn-ctl cluster enable-all --apply".into(),
+            expect_version: None,
+            now_ms: cairn_store::entropy::now_ms(),
+        })
+        .await?;
+    ensure!(applied.applied, "enable-all --apply failed: {applied:?}");
+    let cv = migrate::read_cluster_version(&store, &Path::from(""))
+        .await?
+        .unwrap()
+        .0;
+    ensure!(
+        cv.all_one_way_gates_on() && cv.min_binary == migrate::KNOWS,
+        "enable-all did not enable every one-way gate: {cv:?}"
+    );
+
+    // Boot a node and check GET /admin/cluster-version returns the additive `gates` map
+    // containing every `Run::Gate` in `MIGRATIONS` alongside legacy flat fields.
+    let node = node::start(cluster_on(&bucket, "gates-node"))
+        .await
+        .map_err(|e| anyhow!("{e}"))?;
+    let res = reqwest::Client::new()
+        .get(format!("{}/admin/cluster-version", node.url()))
+        .send()
+        .await?;
+    ensure!(res.status() == reqwest::StatusCode::OK);
+    let body: serde_json::Value = res.json().await?;
+    let gates = body["gates"]
+        .as_object()
+        .ok_or_else(|| anyhow!("missing additive `gates` object: {body}"))?;
+    for m in MIGRATIONS.iter().filter(|m| m.tier() == Tier::Gate) {
+        ensure!(
+            gates.contains_key(m.name),
+            "GET /admin/cluster-version `gates` missing {:?}: {gates:?}",
+            m.name
+        );
+        if m.name != migrate::QUIET_LEASE_NAME {
+            ensure!(
+                gates[m.name] == serde_json::Value::Bool(true),
+                "expected gate {:?} == true after enable-all: {gates:?}",
+                m.name
+            );
+        }
+    }
+    ensure!(
+        body["manifestEnvelope"] == serde_json::Value::Bool(true),
+        "{body}"
+    );
+    ensure!(body["sstLz4"] == serde_json::Value::Bool(true), "{body}");
+
+    // ClusterStatus also exposes `gates` covering every gate in MIGRATIONS.
+    let status = ctl.cluster_status(cairn_store::entropy::now_ms()).await?;
+    for m in MIGRATIONS.iter().filter(|m| m.tier() == Tier::Gate) {
+        ensure!(
+            status.gates.contains_key(m.name),
+            "ClusterStatus.gates missing {:?}",
+            m.name
+        );
+    }
+    node.shutdown().await;
+    Ok(())
+}

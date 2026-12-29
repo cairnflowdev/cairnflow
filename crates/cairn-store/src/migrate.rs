@@ -1053,6 +1053,55 @@ impl ClusterVersion {
     pub fn manifest_envelope_on(&self) -> bool {
         self.manifest_envelope && self.min_binary >= MANIFEST_ENVELOPE
     }
+
+    /// Map of every one-way gate name in [`MIGRATIONS`] to its effective enabled state
+    /// (`flag=on && min_binary >= step`). Post-1.0 gates are reported here additively so
+    /// operators and control planes do not need a new flat JSON field per gate.
+    pub fn gates(&self) -> std::collections::BTreeMap<&'static str, bool> {
+        let mut out = std::collections::BTreeMap::new();
+        out.insert(CALL_PREFIX_NAME, self.call_prefix_on());
+        out.insert(CALL_PLACEMENT_NAME, self.call_placement_on());
+        out.insert(STREAMS_TABLE_NAME, self.streams_on());
+        out.insert(SCHEDULES_TABLE_NAME, self.schedules_on());
+        out.insert(KEY_ROLES_NAME, self.key_roles_on());
+        out.insert(TENANT_STATE_NAME, self.tenant_state_on());
+        out.insert(AUDIT_TABLE_NAME, self.audit_on());
+        out.insert(TENANT_PURGE_NAME, self.tenant_purge_on());
+        out.insert(VALUES_NAME, self.values_on());
+        out.insert(QUEUES_TABLE_NAME, self.queues_on());
+        out.insert(QUEUES_DLQ_NAME, self.queues_dlq_on());
+        out.insert(QUEUES_COALESCE_NAME, self.queues_coalesce_on());
+        out.insert(OUTPUTS_BULK_NAME, self.outputs_bulk_on());
+        out.insert(RUNNING_INDEX_NAME, self.running_index_on());
+        out.insert(SST_LZ4_NAME, self.sst_lz4_on());
+        out.insert(MANIFEST_ENVELOPE_NAME, self.manifest_envelope_on());
+        out
+    }
+
+    /// True when every one-way gate in [`MIGRATIONS`] is effectively enabled.
+    pub fn all_one_way_gates_on(&self) -> bool {
+        self.gates().values().all(|&on| on)
+    }
+
+    /// Sets every one-way gate flag in `self` to `true` (used by `cairn-ctl cluster enable-all`).
+    pub fn enable_all_one_way_gates(&mut self) {
+        self.call_prefix = true;
+        self.call_placement = true;
+        self.streams = true;
+        self.schedules = true;
+        self.key_roles = true;
+        self.tenant_state = true;
+        self.audit = true;
+        self.tenant_purge = true;
+        self.values = true;
+        self.queues = true;
+        self.queues_dlq = true;
+        self.queues_coalesce = true;
+        self.outputs_bulk = true;
+        self.running_index = true;
+        self.sst_lz4 = true;
+        self.manifest_envelope = true;
+    }
 }
 
 pub(crate) fn version_path(prefix: &Path) -> Path {
