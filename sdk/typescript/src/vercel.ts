@@ -777,7 +777,7 @@ export function chatObject(
         // A turn waiting for approval: the request is in state, not only on the
         // ephemeral stream — an assistant message (id = the `send` invocation's id, equal
         // to the `messageId` of the `start` chunk) carries the `approval-requested` tool part.
-        const keys = (await ctx.getKeys()).filter((k) => k.startsWith(PENDING_PREFIX)).sort();
+        const keys = (await ctx.stateKeys()).filter((k) => k.startsWith(PENDING_PREFIX)).sort();
         if (keys.length === 0) return saved;
         // No turn is running ⇒ nobody is still waiting for approval: a leftover key (state
         // written by an older SDK version) does not become a fake message.

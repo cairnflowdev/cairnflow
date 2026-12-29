@@ -34,7 +34,9 @@ import { fileURLToPath } from "node:url";
 import { EndpointCore } from "../src/endpoint.ts";
 import { fetchHandler } from "../src/fetch.ts";
 import { serve } from "../src/serve.ts";
-import { type Context, type Frame, FrameSplitter, type FrameStream, type Handler, runBidi, runTurn, service } from "../src/index.ts";
+import { type Context, type Handler, service } from "../src/index.ts";
+import { type Frame, FrameSplitter } from "../src/wire.ts";
+import { type FrameStream, runBidi, runTurn } from "../src/handler.ts";
 import { eachField, Writer } from "../src/protobuf.ts";
 import { chainRoot, chainStep } from "../src/replay.ts";
 import {

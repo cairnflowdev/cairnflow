@@ -10,7 +10,8 @@
  */
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { type Context, type Handler, runTurn } from "../src/index.ts";
+import { type Context, type Handler } from "../src/index.ts";
+import { runTurn } from "../src/handler.ts";
 import { eachField, Writer } from "../src/protobuf.ts";
 import { decodeFrames, encodeFrame, type Frame, MT } from "../src/wire.ts";
 

@@ -3,7 +3,8 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { type Context, type Handler, runTurn, TerminalError } from "../src/index.ts";
+import { type Context, type Handler, TerminalError } from "../src/index.ts";
+import { runTurn } from "../src/handler.ts";
 import { eachField, Writer } from "../src/protobuf.ts";
 import { describeJournal, driveRR, Ledger, Runtime } from "./parallel-sim.ts";
 import {
@@ -1199,7 +1200,7 @@ function startWithState(knownEntries: number, key: string, state: Record<string,
  */
 test("replayed eager getKeys after a set does not report 570", async () => {
   const h: Handler = async (ctx: Context) => {
-    const keys = await ctx.getKeys();
+    const keys = await ctx.stateKeys();
     ctx.set("b", 2);
     await ctx.sleep(10);
     return keys;
@@ -1215,4 +1216,17 @@ test("replayed eager getKeys after a set does not report 570", async () => {
   );
   assert.deepEqual(types(out), [MT.OUTPUT, MT.END], new TextDecoder().decode(out[0]?.payload));
   assert.match(new TextDecoder().decode(out[0]!.payload), /\["a"\]/);
+});
+
+test("ctx.uuid() is deterministic across replays and returns RFC 4122 v4", async () => {
+  const h: Handler = async (ctx: Context) => [ctx.uuid(), ctx.uuid()];
+  const run1 = await turn(h, start(1), inputEntry(null));
+  const run2 = await turn(h, start(1), inputEntry(null));
+  const out1 = JSON.parse(new TextDecoder().decode(run1[0]!.payload).replace(/^[^{[]*/, "")) as string[];
+  const out2 = JSON.parse(new TextDecoder().decode(run2[0]!.payload).replace(/^[^{[]*/, "")) as string[];
+  assert.deepEqual(out1, out2);
+  assert.notEqual(out1[0], out1[1]);
+  const v4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+  assert.match(out1[0]!, v4);
+  assert.match(out1[1]!, v4);
 });

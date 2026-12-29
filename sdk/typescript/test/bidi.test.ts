@@ -16,15 +16,9 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import {
-  type Context,
-  FrameSplitter,
-  type Frame,
-  type FrameStream,
-  type Handler,
-  MT,
-  runBidi,
-} from "../src/index.ts";
+import { type Context, type Handler } from "../src/index.ts";
+import { FrameSplitter, type Frame, MT } from "../src/wire.ts";
+import { type FrameStream, runBidi } from "../src/handler.ts";
 import { encodeFrame } from "../src/wire.ts";
 import { eachField, Writer } from "../src/protobuf.ts";
 

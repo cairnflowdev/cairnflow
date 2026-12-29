@@ -28,14 +28,8 @@ import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import * as http2 from "node:http2";
 import { after, test } from "node:test";
-import {
-  type Context,
-  type Endpoint,
-  MAX_PROTOCOL_VERSION,
-  type ProtocolMode,
-  serve,
-  service,
-} from "../src/index.ts";
+import { type Context, type Endpoint, type ProtocolMode, serve, service } from "../src/index.ts";
+import { MAX_PROTOCOL_VERSION } from "../src/endpoint.ts";
 import { fetchHandler } from "../src/fetch.ts";
 import { treeSatisfied } from "../src/handler.ts";
 import { encodeSuspensionSpec, type SuspensionTree } from "../src/wire.ts";
@@ -223,7 +217,7 @@ const conformance = service(
       return "done";
     },
     async stateKeys(ctx: Context) {
-      return await ctx.getKeys();
+      return await ctx.stateKeys();
     },
     async promise(ctx: Context) {
       await ctx.promise<string>("approve").resolve("ok");

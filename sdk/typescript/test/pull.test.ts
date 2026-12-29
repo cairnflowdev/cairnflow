@@ -15,15 +15,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import {
-  buildWorkerWsUrl,
-  connect,
-  connectWorker,
-  type Context,
-  PullWorkerError,
-  service,
-  type ServiceContext,
-} from "../src/index.ts";
+import { connect, connectWorker, type Context, PullWorkerError, service, type ServiceContext } from "../src/index.ts";
+import { buildWorkerWsUrl } from "../src/pull.ts";
 
 const REPO_ROOT = fileURLToPath(new URL("../../..", import.meta.url));
 const BINARY = process.env.CAIRNFLOW_BINARY ?? join(REPO_ROOT, "target", "debug", "cairnflow");

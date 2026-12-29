@@ -13,7 +13,8 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import * as http from "node:http";
 import { after, test } from "node:test";
-import { type Context, type Handler, runTurn } from "../src/index.ts";
+import { type Context, type Handler } from "../src/index.ts";
+import { runTurn } from "../src/handler.ts";
 import { eachField, Writer } from "../src/protobuf.ts";
 import { decodeFrames, encodeFrame, type Frame, MT } from "../src/wire.ts";
 
@@ -190,7 +191,8 @@ test("an artifact of exactly ARTIFACT_MAX_BYTES still fits in one frame", async 
   // exactly at the cap (users chunk by the exported `ARTIFACT_MAX_BYTES`) passed
   // `put`'s check and then failed when encoding the frame (`FrameError`), retrying the
   // turn forever; on the server side, the 571 "over the cap" branch was never reached.
-  const { ARTIFACT_MAX_BYTES, MAX_FRAME_LEN } = await import("../src/index.ts");
+  const { ARTIFACT_MAX_BYTES } = await import("../src/index.ts");
+  const { MAX_FRAME_LEN } = await import("../src/wire.ts");
   const h: Handler = async (ctx) => {
     await art(ctx).put(new Uint8Array(ARTIFACT_MAX_BYTES), { contentType: "application/octet-stream" });
     return "ok";

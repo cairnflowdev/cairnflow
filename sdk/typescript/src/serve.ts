@@ -21,6 +21,7 @@ import {
   createServer as createHttp2Server,
   type Http2Server,
   type IncomingHttpHeaders,
+  type ServerHttp2Session,
   type ServerHttp2Stream,
 } from "node:http2";
 import { createServer as createNetServer, type Socket } from "node:net";
@@ -205,6 +206,11 @@ export interface ServeOptions {
    * size, including segments that hit the cache). Default 256 MiB. BIDI: the whole stream.
    */
   readonly maxTurnValueBytes?: number;
+  /**
+   * Timeout in ms for reading HTTP/1.1 request headers or sniffing the HTTP/2 preface on a
+   * newly accepted socket (protects against slowloris). Default `10_000` (10 seconds).
+   */
+  readonly headersTimeoutMs?: number;
 }
 
 export interface Endpoint {
@@ -683,6 +689,8 @@ export function serve(opts: ServeOptions): Promise<Endpoint> {
   const busy = new Set<Socket>();
   let closing = false;
 
+  const headersTimeoutMs = opts.headersTimeoutMs ?? 10_000;
+
   // ── HTTP/1.1: discovery, and `/invoke` in REQUEST_RESPONSE mode.
   const h1: Server = createHttpServer((req, res) => {
     // "Busy" = has a request not fully answered. `close()` waits for these sockets and
@@ -699,6 +707,9 @@ export function serve(opts: ServeOptions): Promise<Endpoint> {
       }
     });
   });
+  h1.headersTimeout = headersTimeoutMs;
+  h1.requestTimeout = 300_000;
+  h1.keepAliveTimeout = 120_000;
 
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const path = new URL(req.url ?? "/", "http://localhost").pathname;
@@ -713,9 +724,16 @@ export function serve(opts: ServeOptions): Promise<Endpoint> {
   }
 
   // ── HTTP/2 h2c: `/invoke` in BIDI_STREAM mode.
+  const h2Sessions = new Set<ServerHttp2Session>();
   const h2: Http2Server | undefined =
     mode === "BIDI_STREAM" ? createHttp2Server() : undefined;
-  if (h2 !== undefined) attachH2(h2, core, mode, usedTokens);
+  if (h2 !== undefined) {
+    h2.on("session", (session: ServerHttp2Session) => {
+      h2Sessions.add(session);
+      session.on("close", () => h2Sessions.delete(session));
+    });
+    attachH2(h2, core, mode, usedTokens);
+  }
 
   // ── The port: sniff the preface, then hand the socket to the right server.
   const front = h2 === undefined ? h1 : createNetServer((socket) => sniff(socket, h1, h2));
@@ -725,7 +743,17 @@ export function serve(opts: ServeOptions): Promise<Endpoint> {
     // and went silent holds `front.close()` back just like an idle keep-alive
     // connection — and if it has said nothing, there is surely no unfinished work to wait for.
     plain.add(socket);
+    const sniffTimer = setTimeout(() => {
+      socket.destroy();
+    }, headersTimeoutMs);
+    sniffTimer.unref();
+
+    const clearSniff = (): void => {
+      clearTimeout(sniffTimer);
+    };
+
     socket.on("close", () => {
+      clearSniff();
       plain.delete(socket);
       busy.delete(socket);
     });
@@ -733,10 +761,11 @@ export function serve(opts: ServeOptions): Promise<Endpoint> {
     let seen: Buffer = Buffer.alloc(0);
 
     const decide = (target: Server | Http2Server): void => {
+      clearSniff();
       socket.removeListener("readable", onReadable);
       socket.removeListener("error", onError);
-      // h2 is handled by `Http2Server.close()` — it lets open streams finish. Keeping
-      // it in this ledger would end a running invocation ourselves.
+      // h2 is handled by `h2Sessions` / `Http2Server.close()` — it sends GOAWAY and lets
+      // open streams finish. Keeping it in `plain` would end a running invocation ourselves.
       if (target === h2c) plain.delete(socket);
       if (seen.length > 0) socket.unshift(seen);
       target.emit("connection", socket);
@@ -762,6 +791,7 @@ export function serve(opts: ServeOptions): Promise<Endpoint> {
     };
 
     const onError = (): void => {
+      clearSniff();
       socket.destroy();
     };
 
@@ -781,10 +811,16 @@ export function serve(opts: ServeOptions): Promise<Endpoint> {
         close: () =>
           new Promise<void>((done, fail) => {
             closing = true;
+            // Send GOAWAY to every live HTTP/2 session so idle sessions close immediately
+            // and busy sessions drain active streams cleanly before closing.
+            for (const session of h2Sessions) {
+              if (!session.closed && !session.destroyed) {
+                session.goaway(http2constants.NGHTTP2_NO_ERROR);
+                session.close();
+              }
+            }
             // `h2`/`h1` never `listen`, but they still hold every socket handed to
             // them. Close all three, or the process does not exit.
-            // `h2.close()` sends GOAWAY then ends idle sessions itself; on the h1 side
-            // we have to do it ourselves — see `live`/`busy`.
             h2?.close();
             if (front !== h1) h1.close();
             front.close((err) => (err ? fail(err) : done()));

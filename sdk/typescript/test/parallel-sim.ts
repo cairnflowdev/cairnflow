@@ -33,15 +33,9 @@
  * pinned as separate tests are RR seeds.
  */
 
-import {
-  type Context,
-  type Frame,
-  type FrameStream,
-  FrameSplitter,
-  type Handler,
-  runBidi,
-  runTurn,
-} from "../src/index.ts";
+import { type Context, type Handler } from "../src/index.ts";
+import { type Frame, FrameSplitter } from "../src/wire.ts";
+import { type FrameStream, runBidi, runTurn } from "../src/handler.ts";
 import { eachField, Reader, Writer } from "../src/protobuf.ts";
 import {
   decodeCommandName,

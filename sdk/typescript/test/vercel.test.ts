@@ -22,7 +22,8 @@
 import assert from "node:assert/strict";
 import * as http from "node:http";
 import { after, test } from "node:test";
-import { type Handler, runTurn } from "../src/index.ts";
+import { type Handler } from "../src/index.ts";
+import { runTurn } from "../src/handler.ts";
 import { eachField, Writer } from "../src/protobuf.ts";
 import { decodeFrames, encodeFrame, type Frame, MT } from "../src/wire.ts";
 

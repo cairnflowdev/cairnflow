@@ -1091,16 +1091,24 @@ class Turn {
  * xorshift64*: good enough for ids and jitter, and more importantly — **identical on
  * every replay**. User code calling `Math.random()` violates protocol-v1 §8.4.
  */
-function makeRandom(seed: bigint): () => number {
+interface DeterministicRng {
+  readonly next: () => number;
+  readonly nextU64: () => bigint;
+}
+
+function makeRandom(seed: bigint): DeterministicRng {
   let s = seed === 0n ? 0x9e3779b97f4a7c15n : seed;
   const MASK = (1n << 64n) - 1n;
-  return () => {
+  const nextU64 = (): bigint => {
     s ^= (s >> 12n) & MASK;
     s = (s ^ ((s << 25n) & MASK)) & MASK;
     s ^= (s >> 27n) & MASK;
-    const v = (s * 0x2545f4914f6cdd1dn) & MASK;
+    return (s * 0x2545f4914f6cdd1dn) & MASK;
+  };
+  return {
+    nextU64,
     // The top 53 bits → [0, 1), exactly Math.random()'s range.
-    return Number(v >> 11n) / 2 ** 53;
+    next: () => Number(nextU64() >> 11n) / 2 ** 53,
   };
 }
 
@@ -1382,6 +1390,7 @@ export interface RunOptions {
 export class Context {
   /** Deterministic RNG. Use this, not `Math.random()` (protocol-v1 §8.4). */
   readonly random: () => number;
+  private readonly nextU64: () => bigint;
 
   private readonly turn: Turn;
   private readonly start: StartInfo;
@@ -1421,7 +1430,9 @@ export class Context {
     this.turn = turn;
     this.start = start;
     this.wireVersion = wireVersion;
-    this.random = makeRandom(start.randomSeed);
+    const rng = makeRandom(start.randomSeed);
+    this.random = rng.next;
+    this.nextU64 = rng.nextU64;
     // An empty map + partial=false CANNOT be told apart from a v1 runtime on the wire
     // (proto3 does not write default values), so the map is only trusted when non-empty.
     if (start.stateMap.length > 0 || start.partialState) {
@@ -1438,6 +1449,22 @@ export class Context {
   /** Key of the virtual object. Empty if the service has no key. */
   get key(): string {
     return this.start.key;
+  }
+
+  /**
+   * Returns a deterministic RFC 4122 version 4 UUID drawn from the invocation's PRNG.
+   * Produces the exact same sequence across replays and across all Cairnflow SDKs for the same seed.
+   */
+  uuid(): string {
+    const buf = new Uint8Array(16);
+    const view = new DataView(buf.buffer);
+    view.setBigUint64(0, this.nextU64(), false);
+    view.setBigUint64(8, this.nextU64(), false);
+    buf[6] = (buf[6]! & 0x0f) | 0x40;
+    buf[8] = (buf[8]! & 0x3f) | 0x80;
+    let h = "";
+    for (const b of buf) h += b.toString(16).padStart(2, "0");
+    return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
   }
 
   /**
@@ -1895,7 +1922,7 @@ export class Context {
    * A complete eager snapshot answers in place (journaling `GetEagerStateKeys` carrying
    * the list itself); otherwise it asks the runtime (`GetStateKeys`) and waits.
    */
-  getKeys(): DurableFuture<string[]> {
+  stateKeys(): DurableFuture<string[]> {
     const journaled = this.turn.peek();
     const eager =
       journaled === MT.GET_EAGER_STATE_KEYS ||
@@ -2808,7 +2835,7 @@ export interface QueueMark {
 
 export type ServiceContext = Omit<
   Context,
-  "get" | "set" | "clear" | "clearAll" | "getKeys" | "promise"
+  "get" | "set" | "clear" | "clearAll" | "stateKeys" | "promise"
 >;
 
 export type ServiceHandler<I = any, O = unknown> = (

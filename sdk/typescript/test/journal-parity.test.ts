@@ -24,13 +24,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import {
-  type Context,
-  type Endpoint,
-  type ProtocolMode,
-  serve,
-  service,
-} from "../src/index.ts";
+import { type Context, type Endpoint, type ProtocolMode, serve, service } from "../src/index.ts";
 
 const here = fileURLToPath(new URL(".", import.meta.url));
 const binary = join(here, "..", "..", "..", "target", "debug", "cairnflow");
@@ -56,7 +50,7 @@ const shapes = service(
       const a = await ctx.run("a", () => `${input.tag}-a`);
       const missing = await ctx.get<number>("not-set");
       ctx.set("k", 1);
-      const keys = await ctx.getKeys();
+      const keys = await ctx.stateKeys();
       const b = await ctx.run("b", () => `${input.tag}-b`);
       return { a, b, missing, keys };
     },
