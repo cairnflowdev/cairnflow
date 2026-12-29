@@ -145,7 +145,7 @@ impl From<WireError> for QueryError {
     }
 }
 
-/// Cha → con.
+/// Parent → child.
 #[derive(Debug, Serialize, Deserialize)]
 pub enum ToWorker {
     Job(Job),

@@ -920,7 +920,7 @@ const QUERY_ENDPOINTS: &[(&str, &str)] = &[
         "— the tenant's own limits; cluster-admin sees them through /admin/tenants",
     ),
     ("/deployments", "sys_deployment"),
-    ("/deployments/{id}", "sys_deployment"),
+    ("/deployments/{deploymentId}", "sys_deployment"),
     ("/services", "sys_service"),
     (
         "/workflow/{service}/{key}/output",

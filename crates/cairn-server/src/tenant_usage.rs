@@ -180,7 +180,7 @@ async fn count(
             Some(QUERY_TIMEOUT_MS),
         )
         .await
-        .map_err(|(code, msg)| format!("{code}: {msg}"))?;
+        .map_err(|e| format!("{}: {}", e.status, e.message))?;
     let rows = answer.rows()?;
     let mut out = BTreeMap::new();
     for r in rows {

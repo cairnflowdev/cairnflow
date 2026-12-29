@@ -1052,7 +1052,7 @@ async fn oidc_writes_are_audited_in_the_client_tenant() -> Result<()> {
                 ensure!(pair(&own, action).is_none(), "{action} leaked into default");
             }
             let (i, _) = pair(&acme, "oidc.client.remove").context("remove")?;
-            ensure!(i["target"]["id"] == CLIENT, "{i}");
+            ensure!(i["target"]["clientId"] == CLIENT, "{i}");
             Ok(())
         }
         .await;

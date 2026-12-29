@@ -688,6 +688,7 @@ fn key_rate_limited(wait_ms: u64) -> Response {
         Json(serde_json::json!({
             "error": "too many requests with this API key — retry after the Retry-After header",
             "code": "key_rate_limited",
+            "retryAfterMs": wait_ms.max(1),
         })),
     )
         .into_response();

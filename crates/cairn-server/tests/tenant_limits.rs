@@ -1238,7 +1238,7 @@ async fn journal_is_paginated() -> Result<()> {
             ensure!(r.status() == StatusCode::OK, "page {f}: {}", r.status());
             from = r
                 .headers()
-                .get("x-cairnflow-journal-next")
+                .get("x-cairn-journal-next")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.parse().ok());
             let page: Vec<Value> = r.json().await?;

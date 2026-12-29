@@ -129,8 +129,8 @@ const MATRIX: &[(&str, &str, Rule)] = &[
     ("POST", "/deployments", Tenant(&[400])),
     ("GET", "/workers/connect", Tenant(&[400, 426])),
     ("GET", "/deployments", Tenant(OWN)),
-    ("GET", "/deployments/{id}", Tenant(NF)),
-    ("DELETE", "/deployments/{id}", Tenant(NF)),
+    ("GET", "/deployments/{deploymentId}", Tenant(NF)),
+    ("DELETE", "/deployments/{deploymentId}", Tenant(NF)),
     ("PUT", "/services/{service}/revision", Tenant(NF)),
     ("GET", "/services", Tenant(OWN)),
     ("POST", "/invoke/{service}/{handler}", Tenant(NF)),
@@ -206,7 +206,11 @@ const MATRIX: &[(&str, &str, Rule)] = &[
     ("POST", "/invocations/{id}/migrate", Tenant(NF)),
     ("POST", "/invocations/{id}/restart", Tenant(NF)),
     ("POST", "/invocations/batch/{op}", Tenant(OWN)),
-    ("POST", "/deployments/{id}/replay-check", Tenant(NF)),
+    (
+        "POST",
+        "/deployments/{deploymentId}/replay-check",
+        Tenant(NF),
+    ),
     ("GET", "/schedules", Tenant(OWN)),
     ("GET", "/schedules/{name}", Tenant(NF)),
     ("PUT", "/schedules/{name}", Tenant(NF)),
@@ -306,8 +310,8 @@ const MATRIX: &[(&str, &str, Rule)] = &[
     // OIDC relying party: the control plane's configuration.
     ("GET", "/admin/oidc", Provision),
     ("PUT", "/admin/oidc", Provision),
-    ("PUT", "/admin/oidc/clients/{id}", Provision),
-    ("DELETE", "/admin/oidc/clients/{id}", Provision),
+    ("PUT", "/admin/oidc/clients/{clientId}", Provision),
+    ("DELETE", "/admin/oidc/clients/{clientId}", Provision),
     ("POST", "/admin/oidc/revoked", Provision),
     ("GET", "/stats/handlers", Tenant(OWN)),
     ("GET", "/stats/slow-runs", Tenant(OWN)),
@@ -1025,6 +1029,8 @@ fn probes(
             .replace("{token}", "bogus")
             .replace("{tenant}", "bravo")
             .replace("{*pattern}", "x")
+            .replace("{deploymentId}", id)
+            .replace("{clientId}", id)
             .replace("{id}", id)
     };
     let body = |path: &str| -> Option<String> {
@@ -1065,7 +1071,7 @@ fn probes(
         // The role gate comes before the handler: one probe is enough.
         return vec![(sub(p, &fx.key_id), b)];
     }
-    if p.starts_with("/deployments/{id}") {
+    if p.starts_with("/deployments/{deploymentId}") {
         // `replay-check` requires `?service=` before looking at the deployment.
         let q = if p.ends_with("/replay-check") {
             "?service=Hold"

@@ -27,6 +27,7 @@ pub enum InvokeResponse {
     /// two cases differently (one changes node, the other waits).
     Throttled {
         id: String,
+        #[serde(rename = "retryAfterMs")]
         retry_after_ms: u64,
     },
     Failed {
@@ -737,18 +738,21 @@ pub(super) async fn invoke_inner(
     };
 
     let limit_key = parse_limit_key(scope.as_ref(), &q, &headers)?;
-    // The minimum `ctx.log` level for this invocation: goes into the header of the same
-    // name on entry 0, the SDK overrides `HandlerOptions.logLevel`. An unknown value ⇒
-    // `400` before creating anything — a level silently misread means logs vanish with
-    // nobody knowing why.
-    let log_level = match headers.get("cairnflow-log-level") {
+    // The minimum `ctx.log` level for this invocation: accepted via `x-cairn-log-level`
+    // (and legacy `cairnflow-log-level` for 0.1.x compatibility); stored on entry 0 where
+    // the SDK overrides `HandlerOptions.logLevel`. An unknown value ⇒ `400` before
+    // creating anything — a level silently misread means logs vanish with nobody knowing why.
+    let log_level = match headers
+        .get("x-cairn-log-level")
+        .or_else(|| headers.get("cairnflow-log-level"))
+    {
         None => None,
         Some(v) => match v.to_str().map(str::to_ascii_lowercase) {
             Ok(l) if matches!(l.as_str(), "debug" | "info" | "warn" | "error") => Some(l),
             _ => {
                 return Err(ApiError(
                     StatusCode::BAD_REQUEST,
-                    "cairnflow-log-level must be debug, info, warn or error".into(),
+                    "x-cairn-log-level must be debug, info, warn or error".into(),
                 ))
             }
         },
@@ -868,7 +872,8 @@ pub(super) async fn invoke_inner(
     Ok(resp)
 }
 
-/// User tags of a call: one tag per `cairnflow-tag: k=v` header, at most
+/// User tags of a call: one tag per `x-cairn-tag: k=v` header (also accepts legacy
+/// `cairnflow-tag` for 0.1.x compatibility), at most
 /// [`cairn_store::query_index::MAX_TAGS`]; keys ≤ 32 bytes `[a-z0-9_.-]`, not starting
 /// with `$` (reserved for the system), values ≤ 64 bytes, no repeated key. Wrong ⇒ `400`
 /// before creating anything: tags are immutable, and a silently misread tag is a filter
@@ -877,13 +882,17 @@ pub(super) fn parse_tags(headers: &axum::http::HeaderMap) -> ApiResult<Vec<(Stri
     use cairn_store::query_index::{check_tag, MAX_TAGS};
     let bad = |m: String| ApiError(StatusCode::BAD_REQUEST, m);
     let mut tags: Vec<(String, String)> = Vec::new();
-    for v in headers.get_all("cairnflow-tag") {
+    for v in headers
+        .get_all("x-cairn-tag")
+        .iter()
+        .chain(headers.get_all("cairnflow-tag").iter())
+    {
         let s = v
             .to_str()
-            .map_err(|_| bad("cairnflow-tag must be valid UTF-8".into()))?;
+            .map_err(|_| bad("x-cairn-tag must be valid UTF-8".into()))?;
         let (k, val) = s
             .split_once('=')
-            .ok_or_else(|| bad(format!("cairnflow-tag {s:?} must have the form k=v")))?;
+            .ok_or_else(|| bad(format!("x-cairn-tag {s:?} must have the form k=v")))?;
         let (k, val) = (k.trim(), val.trim());
         check_tag(k, val).map_err(bad)?;
         if tags.iter().any(|(x, _)| x == k) {

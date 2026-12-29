@@ -99,7 +99,7 @@ test("schema: entry points for external systems and cancellation — as they beh
   // The headers and request body of the invoke entry point are documented.
   const names = (p: string) =>
     api.route("POST", p)!.op.parameters.map((x: any) => (x.$ref ? api.resolve(x.$ref).name : x.name));
-  for (const h of ["Idempotency-Key", "cairnflow-log-level"]) {
+  for (const h of ["Idempotency-Key", "x-cairn-log-level"]) {
     assert.ok(names("/invoke/S/h").includes(h), h);
     assert.ok(names("/invoke/S/h/send").includes(h), h);
   }
@@ -117,7 +117,7 @@ test("schema: the /invoke response bodies by status code", () => {
   assert.deepEqual(check("POST", "/invoke/S/h", 500, { status: "failed", id: ID, code: 402, message: "x" }), []);
   assert.deepEqual(check("POST", "/invoke/S/h", 500, { error: "SDK unreachable", id: ID }), []);
   assert.deepEqual(
-    check("POST", "/invoke/S/h", 429, { status: "throttled", id: ID, retry_after_ms: 250 }, { "retry-after": "1" }),
+    check("POST", "/invoke/S/h", 429, { status: "throttled", id: ID, retryAfterMs: 250 }, { "retry-after": "1" }),
     [],
   );
   assert.deepEqual(
@@ -125,7 +125,7 @@ test("schema: the /invoke response bodies by status code", () => {
       "POST",
       "/invoke/S/h",
       429,
-      { error: "overloaded", code: "range_overloaded", retry_after_ms: 1000 },
+      { error: "overloaded", code: "range_overloaded", retryAfterMs: 1000 },
       { "retry-after": "1" },
     ),
     [],
@@ -142,7 +142,7 @@ test("schema: shape mismatches are caught", () => {
   // An undeclared field: strict.
   assert.ok(check("POST", "/invoke/S/h", 202, { status: "waiting", id: ID, extra: 1 })!.length > 0);
   // A throttled 429 must carry Retry-After.
-  assert.ok(check("POST", "/invoke/S/h", 429, { status: "throttled", id: ID, retry_after_ms: 1 })!.length > 0);
+  assert.ok(check("POST", "/invoke/S/h", 429, { status: "throttled", id: ID, retryAfterMs: 1 })!.length > 0);
   // `waiting` is not a durable status.
   assert.ok(check("GET", `/invocations/${ID}`, 200, { id: ID, status: "waiting" }, { "x-cairn-read": "leader" })!.length > 0);
   // A failed workflow is a 500, not a 200.

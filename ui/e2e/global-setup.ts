@@ -86,7 +86,7 @@ export default async function globalSetup(_: FullConfig) {
   });
   if (!reg.ok) throw new Error(`registering the sample service: ${reg.status} ${await reg.text()}`);
 
-  const tag = { "cairnflow-tag": "env=e2e" };
+  const tag = { "x-cairn-tag": "env=e2e" };
   const seed: Seed = {
     completed: await send("/invoke/Shop/ok/send", { amount: 42 }, tag),
     failed: await send("/invoke/Shop/decline/send"),

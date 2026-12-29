@@ -76,13 +76,13 @@ test("503 without a leader up to the limit ⇒ returns the last 503, with the ex
 
 test("429 without an id (nothing created) ⇒ wait Retry-After and resend; 429 with an id ⇒ return at once", async () => {
   const f = fake([
-    json(429, { error: "overloaded", code: "range_overloaded", retry_after_ms: 1 }, { "retry-after": "0" }),
+    json(429, { error: "overloaded", code: "range_overloaded", retryAfterMs: 1 }, { "retry-after": "0" }),
     json(200, {}),
   ]);
   const t = new Transport({ url: "http://a", fetch: f.fetch });
   assert.equal((await t.request("/x")).res.status, 200);
   assert.equal(f.calls.length, 2);
-  const g = fake([json(429, { status: "throttled", id: "ab", retry_after_ms: 5 }, { "retry-after": "1" })]);
+  const g = fake([json(429, { status: "throttled", id: "ab", retryAfterMs: 5 }, { "retry-after": "1" })]);
   const u = new Transport({ url: "http://a", fetch: g.fetch });
   assert.equal((await u.request("/x")).res.status, 429);
   assert.equal(g.calls.length, 1);

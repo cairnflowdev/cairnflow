@@ -687,7 +687,7 @@ class ServiceClient:
         if limit_key is not None:
             h["x-cairn-limit-key"] = limit_key
         if log_level is not None:
-            h["cairnflow-log-level"] = log_level
+            h["x-cairn-log-level"] = log_level
         return h, auto
 
     async def call(
@@ -709,7 +709,7 @@ class ServiceClient:
         :param timeout: cap on waiting for the result (default: wait until done);
             exceeded => :class:`AttachTimeout`.
         :param limit_key: ``x-cairn-limit-key`` (flow control).
-        :param log_level: the invocation's ``cairnflow-log-level``.
+        :param log_level: the invocation's ``x-cairn-log-level``.
         :raises InvocationFailed: the invocation failed (a ``TerminalError``).
         :raises InvocationPaused: the invocation is paused.
         :raises AlreadyInvoked: a workflow key that already has a run.

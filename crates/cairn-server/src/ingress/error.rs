@@ -606,7 +606,7 @@ pub(super) struct ErrorBody {
     /// A machine-readable code — `range_overloaded` (429, no `id`).
     #[serde(skip_serializing_if = "Option::is_none")]
     code: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "retryAfterMs", skip_serializing_if = "Option::is_none")]
     retry_after_ms: Option<u64>,
 }
 

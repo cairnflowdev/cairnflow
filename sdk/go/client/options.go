@@ -244,7 +244,7 @@ func LimitKey(key string) CallOption {
 	return callOption(func(c *callConfig) { c.limitKey = key })
 }
 
-// LogLevel sets the invocation's minimum log level (cairnflow-log-level): debug, info,
+// LogLevel sets the invocation's minimum log level (x-cairn-log-level): debug, info,
 // warn or error. Any other value is refused with 400 before anything is created.
 func LogLevel(level string) CallOption {
 	return callOption(func(c *callConfig) { c.logLevel = level })
@@ -255,10 +255,10 @@ func Header(name, value string) CallOption {
 	return callOption(func(c *callConfig) { c.header.Add(name, value) })
 }
 
-// Tag adds a user tag (cairnflow-tag: name=value) to the invocation. Tags cannot change
+// Tag adds a user tag (x-cairn-tag: name=value) to the invocation. Tags cannot change
 // after creation.
 func Tag(name, value string) CallOption {
-	return callOption(func(c *callConfig) { c.header.Add("Cairnflow-Tag", name+"="+value) })
+	return callOption(func(c *callConfig) { c.header.Add("X-Cairn-Tag", name+"="+value) })
 }
 
 func callConfigOf(opts []CallOption) *callConfig {

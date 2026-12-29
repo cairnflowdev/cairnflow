@@ -173,7 +173,7 @@ func (t Target) headers(handler string, o *callConfig) (http.Header, bool, error
 		h.Set("X-Cairn-Limit-Key", o.limitKey)
 	}
 	if o.logLevel != "" {
-		h.Set("Cairnflow-Log-Level", o.logLevel)
+		h.Set("X-Cairn-Log-Level", o.logLevel)
 	}
 	return h, auto, nil
 }

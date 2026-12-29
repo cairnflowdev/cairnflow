@@ -353,7 +353,7 @@ class ClientTest(FakeCase):
         self.assertEqual(r.headers["authorization"], "Bearer cf_key")
         self.assertEqual(r.headers["content-type"], "application/json")
         self.assertEqual(r.headers["x-cairn-limit-key"], "t1")
-        self.assertEqual(r.headers["cairnflow-log-level"], "debug")
+        self.assertEqual(r.headers["x-cairn-log-level"], "debug")
         self.assertRegex(r.headers["idempotency-key"], r"^[0-9a-f-]{36}$")
 
     async def test_paths_keys_scopes_and_bodies(self) -> None:
@@ -459,7 +459,7 @@ class ClientTest(FakeCase):
             if req.path.startswith("/invoke/S/slow"):
                 reply(w, 202, {"id": ID, "status": "waiting"}, {"x-cairn-invocation-id": ID})
             elif req.path.startswith("/invoke/S/throttled"):
-                reply(w, 429, {"id": ID, "status": "throttled", "retry_after_ms": 5}, {"retry-after": "1"})
+                reply(w, 429, {"id": ID, "status": "throttled", "retryAfterMs": 5}, {"retry-after": "1"})
             elif req.path == f"/invocations/{ID}/attach":
                 attaches += 1
                 if attaches % 2 == 1:

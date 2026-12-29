@@ -70,7 +70,7 @@ use {
 pub const SCHEME_HEADER: &str = "x-cairn-signature-scheme";
 /// The only value of [`SCHEME_HEADER`] today.
 pub const SCHEME_V1: &str = "v1";
-/// Header mang JWT.
+/// Header carrying the JWT.
 pub const JWT_HEADER: &str = "x-cairn-jwt-v1";
 /// Environment variable carrying the cell's master.
 pub const MASTER_ENV: &str = "CAIRNFLOW_IDENTITY_MASTER";
