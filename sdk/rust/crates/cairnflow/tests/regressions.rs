@@ -713,6 +713,26 @@ fn p1_1_replay_and_segment_caches_handle_churn_cleanly() {
     assert_eq!(rc.bytes(), 0);
 }
 
+#[test]
+#[ignore = "red until M4a.1"]
+fn m4a1_artifact_ref_json_parity() {
+    let sha = "a".repeat(64);
+    let r = cairnflow::ArtifactRef {
+        sha256: sha.clone(),
+        bytes: 42,
+        content_type: "text/plain".to_string(),
+    };
+    let val = serde_json::to_value(&r).unwrap();
+    assert_eq!(
+        val,
+        serde_json::json!({
+            "sha256": sha,
+            "size": 42,
+            "contentType": "text/plain",
+        })
+    );
+}
+
 // ── P1-5: Generic macro impl & 3-arm select! ─────────────────────────────
 
 struct GenericEcho<T> {

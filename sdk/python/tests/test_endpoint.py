@@ -336,5 +336,49 @@ class UnverifiedTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(Endpoint([svc], protocol_mode="BIDI_STREAM").manifest()["maxProtocolVersion"], 5)
 
 
+class CrossSdkParityTest(unittest.IsolatedAsyncioTestCase):
+    @unittest.skip("red until M4a.1")
+    def test_artifact_ref_json_parity(self) -> None:
+        from dataclasses import dataclass
+        from cairnflow import ArtifactRef
+        from cairnflow import _serde
+
+        @dataclass
+        class Wrapper:
+            ref: ArtifactRef
+
+        sha = "a" * 64
+        ref = ArtifactRef(sha256=sha, size=42, content_type="text/plain")
+        self.assertEqual(
+            _serde.to_json(ref),
+            f'{{"sha256":"{sha}","size":42,"contentType":"text/plain"}}'.encode(),
+        )
+        self.assertEqual(
+            _serde.to_json(Wrapper(ref=ref)),
+            f'{{"ref":{{"sha256":"{sha}","size":42,"contentType":"text/plain"}}}}'.encode(),
+        )
+        self.assertEqual(
+            _serde.coerce({"sha256": sha, "size": 42, "contentType": "text/plain"}, ArtifactRef),
+            ref,
+        )
+        self.assertEqual(
+            _serde.coerce({"sha256": sha, "size": 42, "content_type": "text/plain"}, ArtifactRef),
+            ref,
+        )
+
+    @unittest.skip("red until M4a.1")
+    async def test_auth_before_route_and_wire_version(self) -> None:
+        rt = Signer()
+        ep = Endpoint([svc], identity_keys=[rt.kid])
+        # Unauthenticated invoke to unknown service/handler with unsupported wire version must return 401.
+        ans = await answer(ep, "/invoke/DoesNotExist/nope", b"", headers(99))
+        self.assertEqual(ans.status, 401)
+        # BIDI open_bidi must also reject unauthenticated requests with 401 before 415.
+        opened = ep.open_bidi({"content-type": "application/vnd.cairnflow.invocation.v99"}, "/invoke/DoesNotExist/nope")
+        self.assertIsInstance(opened, tuple)
+        assert isinstance(opened, tuple)
+        self.assertEqual(opened[0], 401)
+
+
 if __name__ == "__main__":
     unittest.main()
