@@ -64,7 +64,12 @@ pub use lambda::{LambdaAdapter, LambdaHttpEvent, LambdaHttpResponse};
 pub use pull::{PullError, PullWorker, WorkerOptions, PULL_SUBPROTOCOL};
 
 #[cfg(feature = "client")]
-pub use client::{Client, ClientBuilder, ClientError, InvokeOptions};
+pub use client::{
+    Client, ClientBuilder, ClientError, EnqueueAck, EnqueueOptions, InvocationHandle,
+    InvocationStatusView, InvokeOptions, LastFailure, QueueAdvanceAck, QueueDefinition,
+    QueueDeleteAck, QueueHandle, QueueList, QueueMessage, QueueTarget, QueueView, QueuesClient,
+    ScheduleDefinition, ScheduleLast, ScheduleList, ScheduleTarget, ScheduleView, SchedulesClient,
+};
 
 #[cfg(feature = "macros")]
 pub use cairnflow_macros::{object, service, workflow};
