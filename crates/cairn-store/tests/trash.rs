@@ -739,15 +739,16 @@ async fn purge_is_paced_and_bounded_per_round() -> Result<()> {
     let keep = Duration::from_secs(3600);
     for k in 0..ENTRIES {
         let mut objs = Vec::with_capacity(OBJECTS);
+        let range = 1000 + k as u32;
         for j in 0..OBJECTS {
-            let obj = Path::from(format!("cairn/nodewal/log-{k}/{j:05}"));
+            let obj = Path::from(format!("cairn/ranges/{range}/obj-{j:05}"));
             store
                 .put(&obj, bytes::Bytes::from_static(b"o").into())
                 .await?;
             objs.push(obj);
         }
         let id = EntryId::new(now - 2 * day + k as u64);
-        t.move_into(&id, &Subject::Owner(1000 + k as u32), "test", &objs)
+        t.move_into(&id, &Subject::RangeDb(range), "test", &objs)
             .await?;
     }
     let t0 = tokio::time::Instant::now();
@@ -818,15 +819,16 @@ async fn purge_lists_only_due_entries_of_a_day() -> Result<()> {
         .enumerate()
     {
         let mut objs = Vec::new();
+        let range = 2000 + k as u32;
         for j in 0..objects {
-            let obj = Path::from(format!("cairn/nodewal/log-{k}/{j:04}"));
+            let obj = Path::from(format!("cairn/ranges/{range}/obj-{j:04}"));
             store
                 .put(&obj, bytes::Bytes::from_static(b"o").into())
                 .await?;
             objs.push(obj);
         }
         let id = EntryId::new(at);
-        t.move_into(&id, &Subject::Owner(2000 + k as u32), "test", &objs)
+        t.move_into(&id, &Subject::RangeDb(range), "test", &objs)
             .await?;
         ids.push(id);
     }
@@ -881,14 +883,14 @@ async fn purge_deletes_an_entry_in_one_batch() -> Result<()> {
     let now = 1_794_139_200_000u64;
     let mut objs = Vec::new();
     for j in 0..OBJECTS {
-        let obj = Path::from(format!("cairn/nodewal/log-x/{j:04}"));
+        let obj = Path::from(format!("cairn/ranges/3000/obj-{j:04}"));
         store
             .put(&obj, bytes::Bytes::from_static(b"o").into())
             .await?;
         objs.push(obj);
     }
     let id = EntryId::new(now - 2 * 86_400_000);
-    t.move_into(&id, &Subject::Owner(3000), "test", &objs)
+    t.move_into(&id, &Subject::RangeDb(3000), "test", &objs)
         .await?;
     spy.delete_calls
         .store(0, std::sync::atomic::Ordering::SeqCst);
@@ -1034,15 +1036,16 @@ async fn purge_makes_progress_within_a_term_shorter_than_one_listing() -> Result
     let now = 1_794_139_200_000u64;
     for k in 0..ENTRIES {
         let mut objs = Vec::new();
+        let range = 4000 + k as u32;
         for j in 0..OBJECTS {
-            let obj = Path::from(format!("cairn/nodewal/log-{k}/{j}"));
+            let obj = Path::from(format!("cairn/ranges/{range}/obj-{j}"));
             inner
                 .put(&obj, bytes::Bytes::from_static(b"o").into())
                 .await?;
             objs.push(obj);
         }
         let id = EntryId::new(now - 2 * 3_600_000 + k as u64);
-        fast.move_into(&id, &Subject::Owner(4000 + k as u32), "test", &objs)
+        fast.move_into(&id, &Subject::RangeDb(range), "test", &objs)
             .await?;
     }
     let cut = tokio::time::timeout(
@@ -1099,15 +1102,16 @@ async fn purge_round_ends_when_its_facts_get_old() -> Result<()> {
     let now = 1_794_139_200_000u64;
     for k in 0..ENTRIES {
         let mut objs = Vec::new();
+        let range = 5000 + k as u32;
         for j in 0..5 {
-            let obj = Path::from(format!("cairn/nodewal/log-{k}/{j}"));
+            let obj = Path::from(format!("cairn/ranges/{range}/obj-{j}"));
             inner
                 .put(&obj, bytes::Bytes::from_static(b"o").into())
                 .await?;
             objs.push(obj);
         }
         let id = EntryId::new(now - 2 * 3_600_000 + k as u64);
-        fast.move_into(&id, &Subject::Owner(5000 + k as u32), "test", &objs)
+        fast.move_into(&id, &Subject::RangeDb(range), "test", &objs)
             .await?;
     }
     let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));

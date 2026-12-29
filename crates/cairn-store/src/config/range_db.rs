@@ -446,10 +446,14 @@ impl ObjectStores {
             _ => 1,
         };
         let id = crate::trash::EntryId::new(crate::entropy::now_ms());
+        let dir_slash = format!("{}/", prefix.as_ref().trim_end_matches('/'));
         let mut n = 0;
         for store in stores {
             let mut listed: Vec<_> = store
                 .list(Some(&prefix))
+                .try_filter(|m| {
+                    std::future::ready(m.location.as_ref().starts_with(dir_slash.as_str()))
+                })
                 .try_collect()
                 .await
                 .map_err(|e| StoreError::Io(e.to_string()))?;

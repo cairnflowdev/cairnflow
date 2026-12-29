@@ -88,6 +88,11 @@ pub fn verified_s3_endpoint(endpoint: Option<&str>) -> Option<&'static str> {
     };
     let host = endpoint_host(endpoint);
     let under = |zone: &str| host == zone || host.ends_with(&format!(".{zone}"));
+    // S3 Express One Zone directory buckets (`*.s3express-*.amazonaws.com`) have a
+    // distinct storage backend from S3 Standard and have not been verified for S3-2 yet.
+    if host.contains("s3express-") {
+        return None;
+    }
     if under("amazonaws.com") || under("amazonaws.com.cn") {
         Some("AWS S3")
     } else if under("t3.storage.dev") || under("fly.storage.tigris.dev") {
@@ -832,7 +837,6 @@ mod atomic_put_tests {
     }
 
     #[test]
-    #[ignore = "red until M1.3"]
     fn s3_express_one_zone_is_not_auto_verified() {
         for endpoint in [
             Some("https://mybucket--use1-az4--x-s3.s3express-use1-az4.us-east-1.amazonaws.com"),

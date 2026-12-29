@@ -614,3 +614,48 @@ async fn s3_5_conditional_get_never_serves_a_stale_304() -> Result<()> {
         Err(why) => bail!("the store does not hold the conditional-GET contract: {why}"),
     }
 }
+
+// ─────────────────────────────────────────────── S3-6
+
+/// **S3-6 (OS5 on a real store).** `list(Some(prefix))` matches whole path segments:
+/// listing `ranges/1` must never return `ranges/10/...` or `ranges/12/...`, and listing
+/// `nodewal/n/1` must never return `nodewal/n/10/...`.
+#[tokio::test]
+#[ignore = "needs a real S3 store: CAIRNFLOW_STORE_CONTRACT_URI"]
+async fn s3_6_list_matches_whole_path_segments() -> Result<()> {
+    let Some(run) = Run::open(URI, "s3-6")? else {
+        return Ok(());
+    };
+    for rel in [
+        "ranges/1/manifest/1",
+        "ranges/10/manifest/1",
+        "ranges/12/wal/1",
+        "nodewal/n/1/0/0",
+        "nodewal/n/10/0/0",
+    ] {
+        run.store
+            .put(&run.path(rel), Bytes::from_static(b"x").into())
+            .await?;
+    }
+    let check = [
+        (
+            "ranges/1",
+            vec![run.path("ranges/1/manifest/1").to_string()],
+        ),
+        ("nodewal/n/1", vec![run.path("nodewal/n/1/0/0").to_string()]),
+    ];
+    let mut mismatch = None;
+    for (prefix, want) in check {
+        let mut got = run.list(prefix).await?;
+        got.sort();
+        if got != want {
+            mismatch = Some(format!("list({prefix}) = {got:?}, expected {want:?}"));
+            break;
+        }
+    }
+    run.clean().await?;
+    if let Some(msg) = mismatch {
+        bail!("store violates OS5 whole-path-segment LIST: {msg}");
+    }
+    Ok(())
+}
