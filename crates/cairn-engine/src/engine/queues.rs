@@ -623,11 +623,17 @@ impl<S: RangeStore> Engine<S> {
                 });
             }
         }
-        if row.max_backlog_bytes > 0
-            && head.backlog_bytes.saturating_add(req.raw_bytes) > row.max_backlog_bytes
-        {
+        let effective_cap = match (
+            row.max_backlog_bytes,
+            self.tenant_limits.of(&tenant).max_queue_bytes,
+        ) {
+            (0, Some(t)) => t,
+            (q, Some(t)) => q.min(t),
+            (q, None) => q,
+        };
+        if effective_cap > 0 && head.backlog_bytes.saturating_add(req.raw_bytes) > effective_cap {
             return Ok(AppendChunkOutcome::BacklogBytesLimit {
-                limit: row.max_backlog_bytes,
+                limit: effective_cap,
             });
         }
 
@@ -814,6 +820,14 @@ impl<S: RangeStore> Engine<S> {
             }
         }
 
+        let effective_cap = match (
+            row.max_backlog_bytes,
+            self.tenant_limits.of(&tenant).max_queue_bytes,
+        ) {
+            (0, Some(t)) => t,
+            (q, Some(t)) => q.min(t),
+            (q, None) => q,
+        };
         let epoch = head.queue_epoch;
         let effective_max_wait = row.effective_debounce_max_wait_ms();
         let mut next_backlog_bytes = head.backlog_bytes;
@@ -845,9 +859,9 @@ impl<S: RangeStore> Engine<S> {
                     let delta = (entry.encoded_bytes as i64) - (old.encoded_bytes as i64);
                     let candidate = if delta >= 0 {
                         let c = next_backlog_bytes.saturating_add(delta as u64);
-                        if row.max_backlog_bytes > 0 && c > row.max_backlog_bytes {
+                        if effective_cap > 0 && c > effective_cap {
                             return Ok(EnqueueDebouncedOutcome::BacklogBytesLimit {
-                                limit: row.max_backlog_bytes,
+                                limit: effective_cap,
                             });
                         }
                         c
@@ -880,9 +894,9 @@ impl<S: RangeStore> Engine<S> {
                     });
                 }
                 let candidate = next_backlog_bytes.saturating_add(entry.encoded_bytes);
-                if row.max_backlog_bytes > 0 && candidate > row.max_backlog_bytes {
+                if effective_cap > 0 && candidate > effective_cap {
                     return Ok(EnqueueDebouncedOutcome::BacklogBytesLimit {
-                        limit: row.max_backlog_bytes,
+                        limit: effective_cap,
                     });
                 }
                 next_active_keys = next_active_keys.saturating_add(1);

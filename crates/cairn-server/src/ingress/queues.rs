@@ -163,7 +163,7 @@ struct PutQueueBody {
     #[serde(default, alias = "max_in_flight")]
     max_in_flight: u32,
     #[serde(default, alias = "max_backlog_bytes")]
-    max_backlog_bytes: u64,
+    max_backlog_bytes: Option<u64>,
     #[serde(default)]
     paused: Option<bool>,
     #[serde(default, alias = "dead_letter_queue")]
@@ -178,11 +178,17 @@ struct PutQueueBody {
     singleton_mode: Option<String>,
 }
 
+/// Default per-queue `maxBacklogBytes` enforced under `--profile saas` when the caller
+/// omits `maxBacklogBytes` (256 MiB, clamped to tenant `max-queue-bytes=` if smaller).
+const SAAS_DEFAULT_QUEUE_MAX_BACKLOG_BYTES: u64 = 256 << 20;
+
 fn parse_put_body(
     tenant: &cairn_store::TenantId,
     scope: Option<Scope>,
     name: String,
     body: &[u8],
+    saas_profile: bool,
+    tenant_max_queue_bytes: Option<u64>,
 ) -> ApiResult<PutQueue> {
     let b: PutQueueBody =
         serde_json::from_slice(body).map_err(|e| bad(format!("invalid queue body: {e}")))?;
@@ -271,6 +277,20 @@ fn parse_put_body(
             ))
         })?),
     };
+    let max_backlog_bytes = match b.max_backlog_bytes {
+        Some(0) if saas_profile => {
+            return Err(ApiError::coded(
+                StatusCode::BAD_REQUEST,
+                Code::InvalidQueueConfig,
+                "maxBacklogBytes cannot be 0 (unlimited) under --profile saas".into(),
+            ));
+        }
+        Some(n) => n,
+        None if saas_profile => tenant_max_queue_bytes
+            .map(|cap| cap.min(SAAS_DEFAULT_QUEUE_MAX_BACKLOG_BYTES))
+            .unwrap_or(SAAS_DEFAULT_QUEUE_MAX_BACKLOG_BYTES),
+        None => 0,
+    };
     Ok(PutQueue {
         tenant: tenant.clone(),
         scope,
@@ -285,7 +305,7 @@ fn parse_put_body(
         batch_size,
         batch_window_ms: b.batch_window_ms,
         max_in_flight: b.max_in_flight,
-        max_backlog_bytes: b.max_backlog_bytes,
+        max_backlog_bytes,
         paused: b.paused,
         dead_letter_queue,
         on_failure,
@@ -440,7 +460,18 @@ async fn put_inner(
     note: Option<crate::audit::AuditNote>,
 ) -> ApiResult<Json<serde_json::Value>> {
     check_name(&name)?;
-    let def = parse_put_body(&tenant, scope.clone(), name.clone(), &body)?;
+    let tenant_max_queue_bytes = st
+        .tenant_settings
+        .as_ref()
+        .and_then(|t| t.limits_of(&tenant).max_queue_bytes);
+    let def = parse_put_body(
+        &tenant,
+        scope.clone(),
+        name.clone(),
+        &body,
+        st.saas_profile,
+        tenant_max_queue_bytes,
+    )?;
     // Enforce soft tenant `max-queues=` only when creating a new queue (updates to existing
     // queues remain allowed even at the cap).
     if let Some(cap) = st
@@ -1168,6 +1199,20 @@ async fn enqueue_tail(
             ));
         }
         raw_bytes = raw_bytes.saturating_add(encoded_len);
+        // Enforce tenant-wide `max-queue-bytes=` BEFORE dispatching debounced or chunked paths
+        // so debounced queues cannot bypass the tenant byte quota.
+        if let Some(cap) = limits.max_queue_bytes {
+            if st.queue_bytes_in_use(tenant).saturating_add(raw_bytes) > cap {
+                return Err(ApiError::coded(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Code::QueueBytesLimit,
+                    format!(
+                        "tenant queue backlog bytes would exceed max-queue-bytes ({cap} bytes)"
+                    ),
+                ));
+            }
+        }
+
         if is_debounced {
             debounced_items.push(DebouncedItem {
                 key: item_key_owned,
@@ -1176,6 +1221,18 @@ async fn enqueue_tail(
             });
         } else {
             items.push(item);
+        }
+    }
+
+    // Enforce tenant-wide `max-queue-bytes=` BEFORE dispatching debounced or chunked paths
+    // so debounced queues cannot bypass the tenant byte quota.
+    if let Some(cap) = limits.max_queue_bytes {
+        if st.queue_bytes_in_use(tenant).saturating_add(raw_bytes) > cap {
+            return Err(ApiError::coded(
+                StatusCode::TOO_MANY_REQUESTS,
+                Code::QueueBytesLimit,
+                format!("tenant queue backlog bytes would exceed max-queue-bytes ({cap} bytes)"),
+            ));
         }
     }
 

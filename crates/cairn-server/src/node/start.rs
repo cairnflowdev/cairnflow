@@ -89,7 +89,7 @@ pub async fn start(cfg: NodeConfig) -> Result<RunningNode, Error> {
         deploy_no_rr_compression,
         deploy_require_compression,
         values,
-        saas_profile: _,
+        saas_profile,
         store_decorators,
         ingress_guards,
         telemetry_sink,
@@ -810,6 +810,7 @@ pub async fn start(cfg: NodeConfig) -> Result<RunningNode, Error> {
     .with_deploy_https_request_response(deploy_https_request_response)
     .with_deploy_no_rr_compression(deploy_no_rr_compression)
     .with_deploy_require_compression(deploy_require_compression)
+    .with_saas_profile(saas_profile)
     .with_ui(ui)
     .with_env_label(ui_cfg.env_label.clone())
     .with_query(Some(

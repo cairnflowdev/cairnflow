@@ -786,6 +786,7 @@ impl<S: RangeStore> Engine<S> {
         let params = self
             .with_eager_state(with_key(params, target, opts.kind), target)
             .await?;
+        let input_len = input.len();
         let entry = input_entry(
             target,
             opts.reply_to,
@@ -833,6 +834,16 @@ impl<S: RangeStore> Engine<S> {
         // Metadata and status in the same commit as entry 0.
         self.stage_status(&mut muts, &id, meta::Was::New(&meta), &status)
             .await?;
+        // Entry 0 input payload > 64 KiB bills `surplus(input_len)` here directly
+        // (`Engine::create` does not go through `entry_units`), except for internal
+        // `ctx.call` / `ctx.send` child creations (`reply_to` or `drop_inbound` present),
+        // which were already billed on the caller's command entry.
+        if opts.reply_to.is_none() && opts.drop_inbound.is_none() {
+            let extra = cairn_store::units::surplus(input_len);
+            if extra > 0 {
+                muts.meter_units(target.tenant.as_str(), extra);
+            }
+        }
         // The hash chain starts at entry 0, in the same commit.
         let chain = self.chained.contains(&target.tenant).then(|| {
             let h = cairn_store::archive::chain_step(&cairn_store::archive::CHAIN_SEED, 0, &raw0);

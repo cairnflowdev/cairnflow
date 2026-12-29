@@ -133,6 +133,8 @@ pub struct AppStateInner {
     deploy_require_identity: bool,
     /// `POST /deployments` refuses `REQUEST_RESPONSE` without declared compression (SaaS profile).
     deploy_require_compression: bool,
+    /// Whether the node booted under `--profile saas`.
+    pub(crate) saas_profile: bool,
     registry: Registry,
     /// The cluster-level deployment store. `None` ⇒ not configured (old tests).
     deployments: Option<cairn_store::DeploymentStore>,
@@ -318,6 +320,7 @@ impl AppState {
             identity: Default::default(),
             deploy_require_identity: false,
             deploy_require_compression: false,
+            saas_profile: false,
             registry,
             deployments,
             rules: None,
@@ -430,6 +433,11 @@ impl AppState {
     /// `requestCompression: gzip` (`--deploy-require-compression`).
     pub fn with_deploy_require_compression(mut self, on: bool) -> Self {
         self.inner_mut().deploy_require_compression = on;
+        self
+    }
+
+    pub fn with_saas_profile(mut self, on: bool) -> Self {
+        self.inner_mut().saas_profile = on;
         self
     }
 

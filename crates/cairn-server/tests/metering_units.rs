@@ -457,7 +457,6 @@ async fn units_reach_metering_and_sys_metering() -> Result<()> {
 /// `Engine::create`, while `ctx.call` / `ctx.send` (which already bills its payload on the
 /// caller's command entry) does NOT double-bill on callee creation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "red until M3a.2"]
 async fn large_ingress_input_bills_surplus_without_double_billing_calls() -> Result<()> {
     let _serial = SERIAL.lock().await;
     let payload_200k = format!("\"{}\"", "x".repeat(200 * KIB));
