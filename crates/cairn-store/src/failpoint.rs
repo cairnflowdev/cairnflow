@@ -401,6 +401,14 @@ pub const NAMES: &[&str] = &[
     // live range still stands on it — the loop keeps it. On a bucket created after the
     // range-layer migration framework this must never be reached; tests enable `panic`.
     "gc::discard_orphan::referenced",
+    // Tripwire (X1): D-d was about to delete a retired DB that turned out to still be
+    // referenced (by a live range, checkpoint, or barrier) when re-checked by DeleteProof.
+    "gc::dd::delete_referenced_db",
+    // Tripwire (X8): shared WAL floor GC was about to advance/delete an object carrying a
+    // frame not yet covered by its range's stored manifest.
+    "nodewal::gc::delete_uncovered_frame",
+    // Tripwire (X9): dead-log sweep was about to seal a log belonging to a live session.
+    "nodewal::sweep::seal_live_session",
     // ── Slowing the store at run time ([`DelayStore`], chaos `--slow-node`,
     // `--l0-pressure`): `return(<ms>[:<string>])`.
     "node::put_delay",

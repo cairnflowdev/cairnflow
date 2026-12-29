@@ -407,6 +407,40 @@ async fn forget_unlisted(
                     let seals = if listing.forgotten {
                         store.forgotten_seals(&listing.seqs).await
                     } else {
+                        // X9 tripwire (under `failpoints`): confirm a foreign session is still
+                        // dead immediately before sealing its log.
+                        #[cfg(feature = "failpoints")]
+                        if log.session != inner.session {
+                            let still_dead = matches!(
+                                crate::session::read_session(
+                                    inner.stores.main().store(),
+                                    inner.stores.main().prefix(),
+                                    &log.session,
+                                )
+                                .await
+                                .ok()
+                                .and_then(|read| {
+                                    crate::proof::SessionDeath::observed(
+                                        &log.session,
+                                        read.as_ref().map(|(r, _)| r.as_ref().map_err(|_| ())),
+                                    )
+                                }),
+                                Some(_)
+                            );
+                            if !still_dead {
+                                crate::failpoint!("nodewal::sweep::seal_live_session");
+                                let seen = crate::proof::SealSeen::observed(&log);
+                                return (
+                                    log,
+                                    store,
+                                    Err(StoreError::Io(
+                                        "X9 tripwire: refusing to seal live session log".into(),
+                                    )),
+                                    death,
+                                    seen,
+                                );
+                            }
+                        }
                         NodeWal(inner).sealed(&log).await.map(|s| vec![s.seal_at])
                     };
                     let seen = crate::proof::SealSeen::observed(&log);

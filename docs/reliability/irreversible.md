@@ -214,9 +214,9 @@ Tripwire = a name in `cairn_store::failpoint::NAMES`. "—" = none.
 
 - **X10:** a tombstone written by SM-11/`retire_alone`/`force-retire` copied the dead owner's
   `wal_segments` ⇒ that log was never forgotten by X10 (seal + floor, a few objects each time).
-  **Fixed:** a tombstone written on behalf drops `wal_segments` (`gc::tomb_segments`). A tombstone
-  written by the keeper itself (`LeaseKeeper::retire`, a dirty retirement) still keeps its segments —
-  not changed yet.
+  **Fixed:** tombstones written both on behalf (`gc::tomb_segments`) and by the keeper itself
+  (`LeaseKeeper::retire` + CAS retry in `renew.rs`) drop `wal_segments` (pinned by
+  `shared_wal.rs::dirty_retire_clears_wal_segments_on_tombstone`).
 - The seal and the `forgotten` mark of each forgotten dead log (2 objects, forever — the price of the
   fix the M3 model found).
 
@@ -227,10 +227,11 @@ Tripwire = a name in `cairn_store::failpoint::NAMES`. "—" = none.
 - **X14:** deleting a deployment: a new invocation pinning it between the count and the DELETE (an
   operator path).
 - **A1:** `Committed: Copy`.
-- Missing tripwires on three "never" branches: D-d deleting a DB that is still referenced (X1), floor
-  GC deleting an object holding frames the stored manifest does not cover (X8), the sweep sealing a
-  live session's log (X9).
-- L1 lacks a test "broken archive ⇒ no delete".
+- Tripwires on the three "never" branches are wired under `--features failpoints`:
+  `gc::dd::delete_referenced_db` (X1), `nodewal::gc::delete_uncovered_frame` (X8), and
+  `nodewal::sweep::seal_live_session` (X9).
+- **L1** ("broken archive ⇒ no delete") is pinned by
+  `archive.rs::failed_archive_put_preserves_invocation_journal_until_store_recovers`.
 
 ---
 
@@ -246,7 +247,7 @@ Tripwire = a name in `cairn_store::failpoint::NAMES`. "—" = none.
 | G6 | Detach: delete the checkpoint on the parent first, drop the entry after; only when `sst_ids` is empty in every view (`detach_gc.rs:20-40`) | SM-12 (`Detaching`), D-d | `range_clone.rs::missing_checkpoint_of_an_entry_without_parent_ssts_is_a_pending_detach`; the fork's tests in `detach_gc.rs` |
 | G7 | `external_dbs` copies every ancestor, an entry only goes away through detach | D-d, SM-14 | `range_clone.rs::retired_parent_db_kept_while_children_reference_it`, `::retired_parent_db_deleted_after_children_compact_away_from_it` |
 | G8 | SST GC cuts at min(min_age, compaction mark, newest L0, local active watermark when embedded fast path is on), reading the stored manifest + checkpoint manifests and aborting with 0 deletes if `manifest.compactor_epoch != embedded_state.compactor_epoch` | S1, RFC 0005 | The fork's tests (`compacted_gc.rs::test_compacted_gc_respects_min_age_cutoff`, `::test_embedded_fast_path_gc_reclaims_old_ssts_and_respects_local_watermark`, `::test_embedded_fast_path_zombie_gc_aborts_on_compactor_epoch_mismatch`); cairn: `library_contracts.rs::g8_parent_compaction_and_gc_keep_what_the_child_reads` (the clone's temporary checkpoint dropped, the parent compacts + GCs with `min_age` 0 until SSTs created after the clone can be deleted; every SST present at clone time remains, the child reads everything) |
-| G9 | Checkpoints expire by the clock of the node running GC; the F7 boundary trusts within `min_age/2` (clock skew < 150 s); SlateDB writers require monotonic clock ticks (`last_l0_clock_tick`, L0 SST ULIDs, compaction job ULIDs) | S2, S5; the ages of tombstones/barriers/trash entries in cairn's GC; range failover across hosts with NTP skew | **Pinned on cairn's side by two guards:** (1) the D-d runner, orphan round and trash round measure their skew against the store before deleting, skew > `min_age/4` ⇒ no delete — `gc.rs::gc_rounds_delete_nothing_when_the_node_clock_runs_ahead_of_the_store`; (2) range opens wrap SlateDB's writer clock in `writer_clock::FloorClock` initialized from the stored manifest (`last_l0_clock_tick`, L0 ULIDs) and compaction ledger (`writer_clock.rs::tests::floor_clock_pins_lagging_host_and_advances_once_caught_up`), preventing `InvalidClockTick` and compactor closures when failing over to a slower host. **Not pinned on SlateDB's side:** checkpoint expiry and SST GC still advance if a host clock runs far ahead |
+| G9 | Checkpoints expire by the clock of the node running GC; the F7 boundary trusts within `min_age/2` (clock skew < 150 s); SlateDB writers require monotonic clock ticks (`last_l0_clock_tick`, L0 SST ULIDs, compaction job ULIDs) | S2, S5; the ages of tombstones/barriers/trash entries in cairn's GC; range failover across hosts with NTP skew | **Pinned on both cairn's and SlateDB's sides:** (1) the D-d runner, orphan round and trash round measure their skew against the store before deleting, skew > `min_age/4` ⇒ no delete — `gc.rs::gc_rounds_delete_nothing_when_the_node_clock_runs_ahead_of_the_store`; (2) range opens wrap SlateDB's writer clock in `writer_clock::FloorClock` initialized from the stored manifest (`last_l0_clock_tick`, L0 ULIDs) and compaction ledger (`writer_clock.rs::tests::floor_clock_pins_lagging_host_and_advances_once_caught_up`), frozen on `seal`/`abandon`; (3) SlateDB's embedded GC and `ManifestStore`/`CompactionsStore` `boundary_trust_window` run on the node's own clock via `DbBuilder::with_gc_clock` (NOT `FloorClock`), plus `ClockSkewGcFilter` pauses SlateDB GC when `StoreClock::wall_offset_abs()` exceeds `gc_min_age / 4` (`library_contracts.rs::floor_clock_failover_does_not_accelerate_gc_or_freeze_boundary_trust`, `store_clock.rs::tests::wall_offset_abs_and_gc_filter_pause_on_skew`) |
 | G10 | F3: a clone refuses a source that still has uncovered WAL; the shared WAL asks the owner record (`SharedWalAdmin::is_empty`) | SM-4 | `range_clone.rs::clone_refuses_unclosed_parent`, `shared_wal.rs::open_shared_parent_refuses_clone` |
 | G11 | `writer_epoch` fences the old writer at open. Since SlateDB #2153 there is also `DbBuilder::with_expected_epoch` (accepts exactly epoch `e + 1`, otherwise `Fenced`) — optional, cairn does not use it yet; the default path (retry until it wins) is unchanged | LS-4 | `store.rs::old_writer_fenced_when_new_writer_starts`, `::frozen_old_leader_cannot_write_after_b_starts` |
 | G12 | `set_wal_name` refuses while the WAL still has rows | S7, NW-9 | `shared_wal.rs::wal_kind_mismatch_refuses_open` (positive direction); `library_contracts.rs::g12_wal_kind_change_refuses_a_db_whose_wal_has_rows` (refusing direction) |

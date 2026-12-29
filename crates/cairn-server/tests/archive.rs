@@ -401,3 +401,91 @@ async fn missing_id_costs_bounded_store_reads() -> Result<()> {
     node.shutdown().await;
     r
 }
+
+/// **L1 — a failed archive PUT never deletes the invocation's journal.**
+///
+/// 1. Wrap the store in `FaultyStore` injecting a PUT error on every `archive/` write.
+/// 2. Run `Greeter/hi` (200 ms `journalRetention`) to completion; wait past 200 ms AND
+///    also attempt manual `POST /invocations/{id}/purge`.
+/// 3. Verify the invocation's status and journal remain intact (`200`), and `archive/` has
+///    0 objects.
+/// 4. Clear the `FaultyStore` rule; verify the next purge tick archives the invocation and
+///    purges it cleanly (`GET /archive/{id}` returns `200`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_archive_put_preserves_invocation_journal_until_store_recovers() -> Result<()> {
+    use cairn_store::testkit::{Action, FaultyStore, OpSet, PathMatch, Rule};
+
+    let bucket = Arc::new(InMemory::new());
+    let inner: Arc<dyn ObjectStore> = bucket.clone();
+    let faulty = FaultyStore::wrap(inner);
+    faulty.add_rule(Rule::new(
+        OpSet::PUT,
+        PathMatch::Prefix("archive/".into()),
+        Action::Fail { times: None },
+    ));
+    let stores = ObjectStores::single(StoreLocation::from_store(faulty.clone(), "", "memory://"));
+    let mut cfg = NodeConfig::new(stores, NodeMode::single(2));
+    cfg.tick_interval = Some(Duration::from_millis(50));
+    cfg.flush_interval = Some(Duration::from_millis(5));
+    cfg.retention_ms = Some(NODE_RETENTION_MS);
+    let node = node::start(cfg)
+        .await
+        .map_err(|e| anyhow!("could not build the node: {e}"))?;
+    let sdk = sdk().await?;
+    let url = node.url();
+    let r = within(
+        Duration::from_secs(20),
+        "L1 failed archive PUT preserves journal",
+        async {
+            register(&url, &sdk.url).await?;
+            let (code, body) = invoke(&url, "Greeter", "hi", None, "{}").await?;
+            ensure!(code == 200 && body["output"] == "hello", "{code} {body}");
+            let id = body["id"].as_str().unwrap_or_default().to_string();
+
+            // Wait past the 200 ms retention deadline while archive PUTs fail.
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            let (code, body) = common::invocation(&url, &id).await?;
+            ensure!(
+                code == 200,
+                "invocation was purged despite failed archive PUT: {code} {body}"
+            );
+            let (jcode, jbody) = get_json(format!("{url}/invocations/{id}/journal")).await?;
+            ensure!(
+                jcode == StatusCode::OK && !jbody.as_array().is_none_or(|a| a.is_empty()),
+                "journal was lost despite failed archive PUT: {jcode} {jbody}"
+            );
+            ensure!(
+                archived(&bucket).await?.is_empty(),
+                "no archive object should exist while archive PUTs fail"
+            );
+
+            // Manual purge must also refuse to delete the journal while archive PUT fails.
+            let manual = Client::new()
+                .post(format!("{url}/invocations/{id}/purge"))
+                .send()
+                .await?;
+            ensure!(
+                !manual.status().is_success(),
+                "manual purge succeeded despite failed archive PUT: {}",
+                manual.status()
+            );
+            let (code_after_manual, _) = common::invocation(&url, &id).await?;
+            ensure!(
+                code_after_manual == 200,
+                "manual purge deleted invocation despite failed archive PUT"
+            );
+
+            // Clear the fault: the next tick archives and purges cleanly.
+            faulty.clear_rules();
+            wait_purged(&url, &id).await?;
+            let (acode, a) = get_json(format!("{url}/archive/{id}")).await?;
+            ensure!(acode == StatusCode::OK, "GET /archive/{id}: {acode} {a}");
+            ensure!(a["status"] == "completed", "archived status mismatch: {a}");
+            Ok(())
+        },
+    )
+    .await;
+    drop(sdk);
+    node.shutdown().await;
+    r
+}
