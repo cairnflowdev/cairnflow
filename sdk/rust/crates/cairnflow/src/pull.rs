@@ -145,6 +145,8 @@ impl PullWorker {
     {
         let ws_url = build_worker_ws_url(&self.server_url, &self.opts)?;
         tokio::pin!(shutdown);
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let mut attempt: u32 = 0;
 
         loop {

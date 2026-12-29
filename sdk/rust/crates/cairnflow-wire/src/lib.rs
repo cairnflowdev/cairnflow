@@ -9,11 +9,9 @@ mod frame;
 mod tree;
 mod types;
 
+#[allow(clippy::all)]
 pub mod pb {
-    include!(concat!(
-        env!("OUT_DIR"),
-        "/dev.cairnflow.service.protocol.rs"
-    ));
+    include!("gen/dev.cairnflow.service.protocol.rs");
 }
 
 pub use diff::{command_diff, entry_name_of};

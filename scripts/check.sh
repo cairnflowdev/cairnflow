@@ -495,7 +495,7 @@ cargo_audit() {
     echo "cargo-audit not found — brew install cargo-audit, or cargo install cargo-audit --locked"
     return 1
   fi
-  cargo audit
+  cargo audit && (cd "$ROOT/sdk/rust" && cargo audit)
 }
 sdk_npm_audit() {
   (cd "$ROOT/sdk/typescript" && npm audit --audit-level=high)
@@ -508,7 +508,8 @@ cargo_deny() {
     echo "cargo-deny not found — brew install cargo-deny, or cargo install cargo-deny --locked"
     return 1
   fi
-  cargo deny check licenses bans sources
+  cargo deny check licenses bans sources &&
+    (cd "$ROOT/sdk/rust" && cargo deny --config "$ROOT/deny.toml" check licenses bans sources)
 }
 step "cargo audit" fatal 600 cargo_audit
 step "cargo deny" fatal 600 cargo_deny

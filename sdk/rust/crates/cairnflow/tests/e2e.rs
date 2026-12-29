@@ -54,6 +54,8 @@ impl Drop for RunningNode {
 }
 
 async fn start_runtime(bin: &PathBuf) -> RunningNode {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let uniq = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()

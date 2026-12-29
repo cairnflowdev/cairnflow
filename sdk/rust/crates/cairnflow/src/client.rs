@@ -117,6 +117,8 @@ impl ClientBuilder {
     }
 
     pub fn build(self) -> Client {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let mut b = reqwest::Client::builder();
         if let Some(t) = self.timeout {
             b = b.timeout(t);
