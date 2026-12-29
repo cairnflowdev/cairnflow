@@ -46,6 +46,7 @@ export function ScheduleForm({ initial, onClose }: { initial?: Schedule; onClose
     retry: false,
   });
   const [name, setName] = useState(initial?.name ?? "");
+  const [scope, setScope] = useState(initial?.scope ?? "");
   const [service, setService] = useState(initial?.target.service ?? "");
   const [handler, setHandler] = useState(initial?.target.handler ?? "");
   const [key, setKey] = useState(initial?.target.key ?? "");
@@ -68,8 +69,17 @@ export function ScheduleForm({ initial, onClose }: { initial?: Schedule; onClose
   const localTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
 
   const save = useMutation({
-    mutationFn: (spec: Spec) =>
-      ok(rest.PUT("/schedules/{name}", { params: { path: { name } }, body: spec })),
+    mutationFn: (spec: Spec) => {
+      const trimmedScope = scope.trim();
+      return trimmedScope
+        ? ok(
+            rest.PUT("/scope/{scope}/schedules/{name}", {
+              params: { path: { scope: trimmedScope, name } },
+              body: spec,
+            }),
+          )
+        : ok(rest.PUT("/schedules/{name}", { params: { path: { name } }, body: spec }));
+    },
     onSuccess: async () => {
       toast.add({ title: m.schedule_saved({ name }) });
       await qc.invalidateQueries({ queryKey: ["schedules"] });
@@ -117,6 +127,14 @@ export function ScheduleForm({ initial, onClose }: { initial?: Schedule; onClose
             onChange={(e) => setName(e.target.value)}
             disabled={!!initial}
             required
+            spellCheck={false}
+          />
+          <Label htmlFor="sch-scope">{m.schedule_scope()}</Label>
+          <Input
+            id="sch-scope"
+            value={scope}
+            onChange={(e) => setScope(e.target.value)}
+            disabled={!!initial}
             spellCheck={false}
           />
           <Label htmlFor="sch-service">{m.col_service()}</Label>
