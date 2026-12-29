@@ -81,6 +81,7 @@ impl Families {
             }]
         };
         let g = Gauges {
+            node_id: Some("ops-pack".into()),
             partition_count: 1,
             table_version: 1,
             partitions_with_leader: 1,
@@ -289,6 +290,11 @@ fn rendered_metrics_cover_every_family() {
     // with optional parts — otherwise the checks below run on an incomplete set.
     let f = Families::rendered();
     for must in [
+        "cairnflow_node_info",
+        "cairnflow_invoke_throttled_by_reason_total",
+        "cairnflow_invoke_seconds",
+        "cairnflow_trash_still_needed_total",
+        "cairnflow_slow_shed_total",
         "cairnflow_range_l0_views",
         "cairnflow_range_slatedb_l0_ssts",
         "cairnflow_nodewal_floor_pinned",
@@ -320,6 +326,18 @@ fn rendered_metrics_cover_every_family() {
             f.kind.keys()
         );
     }
+    assert!(f.labels["cairnflow_node_info"].contains("node"));
+    assert!(f.labels["cairnflow_node_info"].contains("version"));
+    assert!(f.labels["cairnflow_node_info"].contains("data_format"));
+    assert!(f.labels["cairnflow_node_info"].contains("knows"));
+    assert_eq!(
+        f.labels["cairnflow_invoke_throttled_by_reason_total"],
+        BTreeSet::from(["reason".to_string()])
+    );
+    assert_eq!(
+        f.labels["cairnflow_invoke_seconds"],
+        BTreeSet::from(["outcome".to_string(), "le".to_string()])
+    );
     assert!(f.labels["cairnflow_range_l0_shed_total"].contains("kind"));
     assert!(f.labels["cairnflow_range_engine_hold_max_ms"].contains("holder"));
     assert!(f.labels["cairnflow_failstop_total"].contains("cause"));

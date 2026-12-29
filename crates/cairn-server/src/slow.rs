@@ -294,6 +294,7 @@ pub(crate) fn spawn(
                 Step::Shed(reason) => match sh.marker.try_acquire(&sh.session, &reason).await {
                     Ok(true) => {
                         tracing::warn!(reason = %reason, "node clearly slower than the cluster — shedding leadership");
+                        crate::metrics::bump_slow_shed();
                         decider.draining = true;
                         sh.set_draining(&meter, true);
                         sh.shed(cfg.shed_batch, cfg.shed_gap).await;

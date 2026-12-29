@@ -44,6 +44,16 @@ use {
 /// How long an entry is kept before the purge loop may delete it for real (7 days).
 pub const DEFAULT_KEEP: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
+/// Total number of expired trash entries that were still needed on re-check
+/// (tripwire `trash::purge::still_needed`).
+static STILL_NEEDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Returns how many times the trash purge loop observed an expired entry that
+/// was still referenced (kept, not deleted).
+pub fn still_needed_total() -> u64 {
+    STILL_NEEDED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 const DIR: &str = "trash";
 
 /// The purge loop's pace of real deletions: at most this many objects per second. Without
@@ -1374,6 +1384,7 @@ where
                     }
                     Verdict::StillNeeded(why) => {
                         // Tripwire: a deletion took away something still needed.
+                        STILL_NEEDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         crate::failpoint!("trash::purge::still_needed");
                         tracing::error!(entry = %id, subject = ?subject, reason = %why, "trash: an expired entry is still needed — the original deletion was wrong; keeping it, restore with `cairn-ctl trash restore`");
                         round.kept.push((id, Verdict::StillNeeded(why)));

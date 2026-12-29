@@ -74,6 +74,22 @@ groups:
             "GC: dropping every deletion of the round (clock-skew gate)".
           runbook_url: docs/runbooks/gc-and-barriers.md
 
+      - alert: CairnflowTrashStillNeeded
+        # Tripwire: the trash purge loop re-checked an expired entry before deleting
+        # it and found it was still referenced by live cluster state. The entry was
+        # kept safely; inspect and restore it with `cairn-ctl trash restore`.
+        expr: sum by (instance) (increase(cairnflow_trash_still_needed_total[1h])) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "Trash purge on {{ $labels.instance }} caught an expired entry still needed"
+          description: >-
+            Node {{ $labels.instance }} kept an expired trash entry because re-checking
+            found it is still referenced (`cairnflow_trash_still_needed_total`). Nothing
+            was permanently deleted — list and restore with `cairn-ctl trash list` and
+            `cairn-ctl trash restore`.
+          runbook_url: docs/runbooks/restore-from-trash.md
+
   - name: cairnflow-session
     rules:
       - alert: CairnflowSessionUnexpirable

@@ -117,6 +117,7 @@ pub(super) async fn metrics_text(State(st): State<AppState>) -> Response {
     use crate::metrics::{render, Gauges, PartitionGauge};
     let table = st.router.routing.snapshot();
     let mut gauges = Gauges {
+        node_id: st.router.node_id.clone(),
         partition_count: st.router.cluster.partition_count() as u64,
         table_version: st.router.cluster.version(),
         partitions_with_leader: st

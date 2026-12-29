@@ -695,6 +695,7 @@ pub(super) async fn invoke_inner(
     body: Bytes,
     wait: bool,
 ) -> ApiResult<Response> {
+    let invoke_started = tokio::time::Instant::now();
     crate::metrics::Metrics::bump(&st.metrics.invoke_requests);
     cairn_store::probe::mark("invoke.in", u64::from(wait));
     // The tenant's `max-payload=`: before anything else.
@@ -800,6 +801,14 @@ pub(super) async fn invoke_inner(
     // long to wait would invent a second contract for something that already has a
     // standard.
     let mut retry_after: Option<u64> = None;
+    let outcome_label = match &outcome {
+        InvokeOutcome::Completed(_) => "completed",
+        InvokeOutcome::Waiting | InvokeOutcome::Retry { .. } => "waiting",
+        InvokeOutcome::Failed { .. } => "failed",
+        InvokeOutcome::Throttled { .. } => "throttled",
+        InvokeOutcome::Paused { .. } => "paused",
+        InvokeOutcome::AlreadyInvoked => "already_invoked",
+    };
     let (code, body) = match outcome {
         InvokeOutcome::Completed(out) => {
             crate::metrics::Metrics::bump(&m.invoke_completed);
@@ -856,6 +865,7 @@ pub(super) async fn invoke_inner(
         ),
     };
     cairn_store::probe::mark("invoke.out", u64::from(code.as_u16()));
+    crate::metrics::observe_invoke_seconds(outcome_label, invoke_started.elapsed());
     let id_header = match &body {
         InvokeResponse::Completed { id, .. }
         | InvokeResponse::Waiting { id }
