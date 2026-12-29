@@ -174,20 +174,20 @@ fn build_conformance_service(slow_gate: SlowGate) -> cairnflow::ServiceDef {
             counter_impl(ctx, "charge-v2").await
         })
         .exclusive("counterChanged", |ctx, _: serde_json::Value| async move {
-            let _n: Option<i64> = ctx.get("count")?.await?;
+            let _n: Option<i64> = ctx.get("count").await?;
             ctx.set("count", &9i64)?;
             Ok("other".to_string())
         })
         .exclusive("outOfOrder", |ctx, _: serde_json::Value| async move {
-            let a = ctx.after(Duration::from_secs(1))?;
-            let b = ctx.after(Duration::from_secs(2))?;
+            let a = ctx.after(Duration::from_secs(1));
+            let b = ctx.after(Duration::from_secs(2));
             a.await?;
             b.await?;
             Ok("both".to_string())
         })
         .exclusive("sleepRunSleep", |ctx, _: serde_json::Value| async move {
-            let a = ctx.after(Duration::from_secs(1))?;
-            let b = ctx.after(Duration::from_secs(2))?;
+            let a = ctx.after(Duration::from_secs(1));
+            let b = ctx.after(Duration::from_secs(2));
             let _: String = ctx
                 .run("pay", |_| async { Ok("result".to_string()) })
                 .await?;
@@ -196,12 +196,12 @@ fn build_conformance_service(slow_gate: SlowGate) -> cairnflow::ServiceDef {
             Ok("done".to_string())
         })
         .exclusive("eagerCount", |ctx, _: serde_json::Value| async move {
-            let n: i64 = ctx.get::<i64>("count")?.await?.unwrap_or(0);
+            let n: i64 = ctx.get::<i64>("count").await?.unwrap_or(0);
             ctx.set("count", &(n + 1))?;
             Ok("done".to_string())
         })
         .exclusive("stateKeys", |ctx, _: serde_json::Value| async move {
-            ctx.state_keys()?.await
+            ctx.state_keys().await
         })
         .exclusive("promise", |ctx, _: serde_json::Value| async move {
             ctx.promise::<String>("approve")
@@ -210,13 +210,13 @@ fn build_conformance_service(slow_gate: SlowGate) -> cairnflow::ServiceDef {
             ctx.promise::<String>("approve").get().await
         })
         .exclusive("allOf", |ctx, _: serde_json::Value| async move {
-            let a = ctx.after(Duration::from_secs(1))?;
-            let b = ctx.after(Duration::from_secs(2))?;
+            let a = ctx.after(Duration::from_secs(1));
+            let b = ctx.after(Duration::from_secs(2));
             all2(a, b).await?;
             Ok("both".to_string())
         })
         .exclusive("raceSignal", |ctx, _: serde_json::Value| async move {
-            let sleep = ctx.after(Duration::from_secs(60))?;
+            let sleep = ctx.after(Duration::from_secs(60));
             let sig = ctx.signal::<String>("approve");
             match race2(sleep, sig).await? {
                 Either::Left(()) => Ok("sleep".to_string()),
@@ -225,14 +225,14 @@ fn build_conformance_service(slow_gate: SlowGate) -> cairnflow::ServiceDef {
         })
         .exclusive("raceAwakeable", |ctx, _: serde_json::Value| async move {
             let awk = ctx.awakeable::<String>();
-            let sleep = ctx.after(Duration::from_secs(60))?;
+            let sleep = ctx.after(Duration::from_secs(60));
             match race2(awk.future(), sleep).await? {
                 Either::Left(v) => Ok(v),
                 Either::Right(()) => Ok("sleep".to_string()),
             }
         })
         .exclusive("allSignal", |ctx, _: serde_json::Value| async move {
-            let sleep = ctx.after(Duration::from_secs(1))?;
+            let sleep = ctx.after(Duration::from_secs(1));
             let sig = ctx.signal_by_index::<i64>(4);
             let ((), s) = all2(sleep, sig).await?;
             Ok(s)
@@ -240,13 +240,13 @@ fn build_conformance_service(slow_gate: SlowGate) -> cairnflow::ServiceDef {
         .exclusive("scopedCall", |ctx, _: serde_json::Value| async move {
             let res: i64 = ctx
                 .scoped("tenant-a", "k1")
-                .call("Callee", "work", &1i64)?
+                .call("Callee", "work", &1i64)
                 .await?;
             Ok(res)
         })
         .exclusive("spreadCall", |ctx, _: serde_json::Value| async move {
             let res: i64 = ctx
-                .call_with("Callee", "", "work", &1i64, CallOptions::new().spread())?
+                .call_with("Callee", "", "work", &1i64, CallOptions::new().spread())
                 .await?;
             Ok(res)
         })
@@ -264,21 +264,21 @@ fn build_conformance_service(slow_gate: SlowGate) -> cairnflow::ServiceDef {
             Ok(vec![a?, b?])
         })
         .exclusive("callRetargeted", |ctx, _: serde_json::Value| async move {
-            let _: serde_json::Value = ctx.call("Callee", "b", &1i64)?.await?;
+            let _: serde_json::Value = ctx.call("Callee", "b", &1i64).await?;
             Ok("x".to_string())
         })
         .exclusive("stateKeyChanged", |ctx, _: serde_json::Value| async move {
-            let _: Option<serde_json::Value> = ctx.get("total")?.await?;
+            let _: Option<serde_json::Value> = ctx.get("total").await?;
             Ok("x".to_string())
         })
         .exclusive("segmentedGet", |ctx, _: serde_json::Value| async move {
-            let h: String = ctx.get::<String>("history")?.await?.unwrap_or_default();
+            let h: String = ctx.get::<String>("history").await?.unwrap_or_default();
             Ok(h)
         })
         .exclusive(
             "segmentedSetReuseTail",
             |ctx, _: serde_json::Value| async move {
-                let h: String = ctx.get::<String>("history")?.await?.unwrap_or_default();
+                let h: String = ctx.get::<String>("history").await?.unwrap_or_default();
                 ctx.set("history", &format!("{h}b"))?;
                 Ok("ok".to_string())
             },
@@ -286,7 +286,7 @@ fn build_conformance_service(slow_gate: SlowGate) -> cairnflow::ServiceDef {
         .exclusive(
             "segmentedRunResult",
             |ctx, _: serde_json::Value| async move {
-                let h: String = ctx.get::<String>("history")?.await?.unwrap_or_default();
+                let h: String = ctx.get::<String>("history").await?.unwrap_or_default();
                 let next = format!("{h}c");
                 let _: String = ctx.run("extend", move |_| async move { Ok(next) }).await?;
                 Ok("ok".to_string())
@@ -319,7 +319,7 @@ fn build_conformance_service(slow_gate: SlowGate) -> cairnflow::ServiceDef {
 }
 
 async fn counter_impl(ctx: ObjectContext<'static>, step_name: &str) -> HandlerResult<String> {
-    let n: i64 = ctx.get::<i64>("count")?.await?.unwrap_or(0);
+    let n: i64 = ctx.get::<i64>("count").await?.unwrap_or(0);
     ctx.sleep(Duration::from_secs(1)).await?;
     let _: String = ctx
         .run(step_name, |_| async { Ok("charged".to_string()) })

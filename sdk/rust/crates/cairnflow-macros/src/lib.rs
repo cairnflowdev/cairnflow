@@ -211,7 +211,7 @@ fn expand_service(kind: MacroServiceKind, attr: TokenStream, item: TokenStream) 
                 pub fn #fn_ident(
                     &self,
                     input: &#in_ty,
-                ) -> ::cairnflow::HandlerResult<::cairnflow::future::CairnFuture<#output_ty>> {
+                ) -> ::cairnflow::future::CairnFuture<#output_ty> {
                     self.#with_ident(input, ::cairnflow::context::CallOptions::default())
                 }
 
@@ -219,8 +219,11 @@ fn expand_service(kind: MacroServiceKind, attr: TokenStream, item: TokenStream) 
                     &self,
                     input: &#in_ty,
                     opts: ::cairnflow::context::CallOptions,
-                ) -> ::cairnflow::HandlerResult<::cairnflow::future::CairnFuture<#output_ty>> {
-                    let bytes = ::cairnflow::codec::encode_json(input)?;
+                ) -> ::cairnflow::future::CairnFuture<#output_ty> {
+                    let bytes = match ::cairnflow::codec::encode_json(input) {
+                        Ok(b) => b,
+                        Err(e) => return ::cairnflow::future::CairnFuture::failed(self.turn.clone(), e),
+                    };
                     let spec = ::cairnflow::core::CallSpec {
                         service: #service_name.to_string(),
                         handler: #wire_name.to_string(),
@@ -233,13 +236,12 @@ fn expand_service(kind: MacroServiceKind, attr: TokenStream, item: TokenStream) 
                         tags: opts.tags,
                         name: opts.name.unwrap_or_default(),
                     };
-                    let ticket = self.turn.call(spec)?;
-                    Ok(::cairnflow::future::CairnFuture::new(
+                    ::cairnflow::future::CairnFuture::from_result(
                         self.turn.clone(),
-                        ticket,
+                        self.turn.call(spec),
                         true,
                         #decode_fn,
-                    ))
+                    )
                 }
 
                 pub fn #send_ident(
@@ -262,14 +264,14 @@ fn expand_service(kind: MacroServiceKind, attr: TokenStream, item: TokenStream) 
             client_methods.push(quote! {
                 pub fn #fn_ident(
                     &self,
-                ) -> ::cairnflow::HandlerResult<::cairnflow::future::CairnFuture<#output_ty>> {
+                ) -> ::cairnflow::future::CairnFuture<#output_ty> {
                     self.#with_ident(::cairnflow::context::CallOptions::default())
                 }
 
                 pub fn #with_ident(
                     &self,
                     opts: ::cairnflow::context::CallOptions,
-                ) -> ::cairnflow::HandlerResult<::cairnflow::future::CairnFuture<#output_ty>> {
+                ) -> ::cairnflow::future::CairnFuture<#output_ty> {
                     let spec = ::cairnflow::core::CallSpec {
                         service: #service_name.to_string(),
                         handler: #wire_name.to_string(),
@@ -282,13 +284,12 @@ fn expand_service(kind: MacroServiceKind, attr: TokenStream, item: TokenStream) 
                         tags: opts.tags,
                         name: opts.name.unwrap_or_default(),
                     };
-                    let ticket = self.turn.call(spec)?;
-                    Ok(::cairnflow::future::CairnFuture::new(
+                    ::cairnflow::future::CairnFuture::from_result(
                         self.turn.clone(),
-                        ticket,
+                        self.turn.call(spec),
                         true,
                         #decode_fn,
-                    ))
+                    )
                 }
 
                 pub fn #send_ident(

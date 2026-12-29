@@ -40,7 +40,7 @@ mod private {
 /// ```compile_fail
 /// use cairnflow::prelude::*;
 /// async fn bad(ctx: Context<'_>) -> HandlerResult<()> {
-///     let _ = ctx.get::<i64>("count")?.await?;
+///     let _ = ctx.get::<i64>("count").await?;
 ///     Ok(())
 /// }
 /// ```
@@ -286,36 +286,33 @@ pub trait ContextInfo: private::Sealed {
 /// Read-only access to keyed state (Objects & Workflows).
 pub trait ContextReadState: private::Sealed {
     /// Reads state key `key` as JSON, returning `Ok(None)` when absent.
-    fn get<T: DeserializeOwned>(&self, key: &str) -> HandlerResult<CairnFuture<Option<T>>> {
-        let ticket = self.turn().get_state(key)?;
-        Ok(CairnFuture::new(
+    fn get<T: DeserializeOwned>(&self, key: &str) -> CairnFuture<Option<T>> {
+        CairnFuture::from_result(
             self.turn().clone(),
-            ticket,
+            self.turn().get_state(key),
             false,
             decode_optional_json::<T>,
-        ))
+        )
     }
 
     /// Reads raw bytes stored under `key`, returning `Ok(None)` when absent.
-    fn get_raw(&self, key: &str) -> HandlerResult<CairnFuture<Option<Bytes>>> {
-        let ticket = self.turn().get_state(key)?;
-        Ok(CairnFuture::new(
+    fn get_raw(&self, key: &str) -> CairnFuture<Option<Bytes>> {
+        CairnFuture::from_result(
             self.turn().clone(),
-            ticket,
+            self.turn().get_state(key),
             false,
             decode_optional_raw,
-        ))
+        )
     }
 
     /// Lists all state keys of this object/workflow.
-    fn state_keys(&self) -> HandlerResult<CairnFuture<Vec<String>>> {
-        let ticket = self.turn().get_state_keys()?;
-        Ok(CairnFuture::new(
+    fn state_keys(&self) -> CairnFuture<Vec<String>> {
+        CairnFuture::from_result(
             self.turn().clone(),
-            ticket,
+            self.turn().get_state_keys(),
             false,
             decode_state_keys,
-        ))
+        )
     }
 }
 
@@ -342,40 +339,35 @@ pub trait ContextWriteState: ContextReadState {
 /// Durable timers.
 pub trait ContextTimers: private::Sealed {
     /// Schedules a durable timer and returns its future.
-    fn after(&self, duration: Duration) -> HandlerResult<CairnFuture<()>> {
-        let ticket = self.turn().sleep(duration, None)?;
-        Ok(CairnFuture::new(
+    fn after(&self, duration: Duration) -> CairnFuture<()> {
+        CairnFuture::from_result(
             self.turn().clone(),
-            ticket,
+            self.turn().sleep(duration, None),
             true,
             decode_void,
-        ))
+        )
     }
 
     /// Schedules a named durable timer and returns its future.
-    fn after_named(&self, duration: Duration, name: &str) -> HandlerResult<CairnFuture<()>> {
-        let ticket = self.turn().sleep(duration, Some(name))?;
-        Ok(CairnFuture::new(
+    fn after_named(&self, duration: Duration, name: &str) -> CairnFuture<()> {
+        CairnFuture::from_result(
             self.turn().clone(),
-            ticket,
+            self.turn().sleep(duration, Some(name)),
             true,
             decode_void,
-        ))
+        )
     }
 
     /// Sleeps durably for `duration`.
     fn sleep(&self, duration: Duration) -> impl Future<Output = HandlerResult<()>> {
-        async move {
-            let fut = self.after(duration)?;
-            fut.await
-        }
+        self.after(duration)
     }
 }
 
 /// Durable side-effect execution (`ctx.run`).
 pub trait ContextSideEffects: private::Sealed {
     /// Starts a named durable side effect without waiting yet; await the returned future for the result.
-    fn run_async<T, F, Fut>(&self, name: &str, f: F) -> HandlerResult<CairnFuture<T>>
+    fn run_async<T, F, Fut>(&self, name: &str, f: F) -> CairnFuture<T>
     where
         T: Serialize + DeserializeOwned + Send + 'static,
         F: FnOnce(RunContext) -> Fut,
@@ -385,7 +377,7 @@ pub trait ContextSideEffects: private::Sealed {
     }
 
     /// Starts a named cancellable durable side effect without waiting yet.
-    fn run_cancellable_async<T, F, Fut>(&self, name: &str, f: F) -> HandlerResult<CairnFuture<T>>
+    fn run_cancellable_async<T, F, Fut>(&self, name: &str, f: F) -> CairnFuture<T>
     where
         T: Serialize + DeserializeOwned + Send + 'static,
         F: FnOnce(RunContext) -> Fut,
@@ -401,10 +393,7 @@ pub trait ContextSideEffects: private::Sealed {
         F: FnOnce(RunContext) -> Fut,
         Fut: Future<Output = HandlerResult<T>> + Send + 'static,
     {
-        async move {
-            let fut = self.run_async(name, f)?;
-            fut.await
-        }
+        self.run_async(name, f)
     }
 
     /// Runs a named cancellable durable side effect and awaits its durable result.
@@ -414,25 +403,17 @@ pub trait ContextSideEffects: private::Sealed {
         F: FnOnce(RunContext) -> Fut,
         Fut: Future<Output = HandlerResult<T>> + Send + 'static,
     {
-        async move {
-            let fut = self.run_cancellable_async(name, f)?;
-            fut.await
-        }
+        self.run_cancellable_async(name, f)
     }
 
     #[doc(hidden)]
-    fn run_inner<T, F, Fut>(
-        &self,
-        name: &str,
-        cancellable: bool,
-        f: F,
-    ) -> HandlerResult<CairnFuture<T>>
+    fn run_inner<T, F, Fut>(&self, name: &str, cancellable: bool, f: F) -> CairnFuture<T>
     where
         T: Serialize + DeserializeOwned + Send + 'static,
         F: FnOnce(RunContext) -> Fut,
         Fut: Future<Output = HandlerResult<T>> + Send + 'static,
     {
-        let ticket = self.turn().run_async(name, cancellable, |scope| {
+        let res = self.turn().run_async(name, cancellable, |scope| {
             let rc = RunContext {
                 scope: scope.clone(),
             };
@@ -452,13 +433,13 @@ pub trait ContextSideEffects: private::Sealed {
                     }
                 }
             }
-        })?;
-        Ok(CairnFuture::new(
+        });
+        CairnFuture::from_result(
             self.turn().clone(),
-            ticket,
+            res,
             cancellable,
             decode_required_json::<T>,
-        ))
+        )
     }
 }
 
@@ -543,7 +524,7 @@ pub trait ContextCalls: private::Sealed {
         service: &str,
         handler: &str,
         input: &I,
-    ) -> HandlerResult<CairnFuture<O>> {
+    ) -> CairnFuture<O> {
         self.call_with(service, "", handler, input, CallOptions::default())
     }
 
@@ -553,7 +534,7 @@ pub trait ContextCalls: private::Sealed {
         key: &str,
         handler: &str,
         input: &I,
-    ) -> HandlerResult<CairnFuture<O>> {
+    ) -> CairnFuture<O> {
         self.call_with(service, key, handler, input, CallOptions::default())
     }
 
@@ -564,8 +545,11 @@ pub trait ContextCalls: private::Sealed {
         handler: &str,
         input: &I,
         opts: CallOptions,
-    ) -> HandlerResult<CairnFuture<O>> {
-        let bytes = encode_json(input)?;
+    ) -> CairnFuture<O> {
+        let bytes = match encode_json(input) {
+            Ok(b) => b,
+            Err(e) => return CairnFuture::failed(self.turn().clone(), e),
+        };
         let spec = CallSpec {
             service: service.to_string(),
             handler: handler.to_string(),
@@ -578,13 +562,12 @@ pub trait ContextCalls: private::Sealed {
             tags: opts.tags,
             name: opts.name.unwrap_or_default(),
         };
-        let ticket = self.turn().call(spec)?;
-        Ok(CairnFuture::new(
+        CairnFuture::from_result(
             self.turn().clone(),
-            ticket,
+            self.turn().call(spec),
             true,
             decode_required_json::<O>,
-        ))
+        )
     }
 
     fn send<I: Serialize>(
@@ -626,27 +609,22 @@ pub trait ContextCalls: private::Sealed {
         }
     }
 
-    fn attach<O: DeserializeOwned>(&self, invocation_id: &str) -> HandlerResult<CairnFuture<O>> {
-        let ticket = self.turn().attach(invocation_id, None)?;
-        Ok(CairnFuture::new(
+    fn attach<O: DeserializeOwned>(&self, invocation_id: &str) -> CairnFuture<O> {
+        CairnFuture::from_result(
             self.turn().clone(),
-            ticket,
+            self.turn().attach(invocation_id, None),
             true,
             decode_required_json::<O>,
-        ))
+        )
     }
 
-    fn get_output<O: DeserializeOwned>(
-        &self,
-        invocation_id: &str,
-    ) -> HandlerResult<CairnFuture<Option<O>>> {
-        let ticket = self.turn().get_invocation_output(invocation_id, None)?;
-        Ok(CairnFuture::new(
+    fn get_output<O: DeserializeOwned>(&self, invocation_id: &str) -> CairnFuture<Option<O>> {
+        CairnFuture::from_result(
             self.turn().clone(),
-            ticket,
+            self.turn().get_invocation_output(invocation_id, None),
             false,
             decode_optional_json::<O>,
-        ))
+        )
     }
 
     /// Ends the current invocation and starts a fresh one for the same target with `input` (wire v3).
@@ -662,7 +640,7 @@ impl<'ctx> ScopedContext<'ctx> {
         service: &str,
         handler: &str,
         input: &I,
-    ) -> HandlerResult<CairnFuture<O>> {
+    ) -> CairnFuture<O> {
         self.call_object(service, "", handler, input)
     }
 
@@ -672,8 +650,11 @@ impl<'ctx> ScopedContext<'ctx> {
         key: &str,
         handler: &str,
         input: &I,
-    ) -> HandlerResult<CairnFuture<O>> {
-        let bytes = encode_json(input)?;
+    ) -> CairnFuture<O> {
+        let bytes = match encode_json(input) {
+            Ok(b) => b,
+            Err(e) => return CairnFuture::failed(self.turn.clone(), e),
+        };
         let spec = CallSpec {
             service: service.to_string(),
             handler: handler.to_string(),
@@ -687,13 +668,12 @@ impl<'ctx> ScopedContext<'ctx> {
             },
             ..CallSpec::default()
         };
-        let ticket = self.turn.call(spec)?;
-        Ok(CairnFuture::new(
+        CairnFuture::from_result(
             self.turn.clone(),
-            ticket,
+            self.turn.call(spec),
             true,
             decode_required_json::<O>,
-        ))
+        )
     }
 
     pub fn send<I: Serialize>(
@@ -829,18 +809,17 @@ pub struct DurablePromise<T> {
 }
 
 impl<T: Serialize + DeserializeOwned> DurablePromise<T> {
-    pub fn get_future(&self) -> HandlerResult<CairnFuture<T>> {
-        let ticket = self.turn.get_promise(&self.name)?;
-        Ok(CairnFuture::new(
+    pub fn get_future(&self) -> CairnFuture<T> {
+        CairnFuture::from_result(
             self.turn.clone(),
-            ticket,
+            self.turn.get_promise(&self.name),
             true,
             decode_required_json::<T>,
-        ))
+        )
     }
 
     pub async fn get(&self) -> HandlerResult<T> {
-        self.get_future()?.await
+        self.get_future().await
     }
 
     pub async fn peek(&self) -> HandlerResult<Option<T>> {

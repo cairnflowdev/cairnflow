@@ -51,7 +51,7 @@ impl OrderService {
         if order.amount <= 0 {
             return Err(TerminalError::with_code(400, "amount must be positive").into());
         }
-        let total = ctx.get::<i64>("total")?.await?.unwrap_or(0);
+        let total = ctx.get::<i64>("total").await?.unwrap_or(0);
         ctx.sleep(Duration::from_secs(1)).await?;
 
         let amount = order.amount;
@@ -66,7 +66,7 @@ impl OrderService {
 
     #[shared]
     async fn total(&self, ctx: SharedObjectContext<'_>) -> HandlerResult<i64> {
-        Ok(ctx.get::<i64>("total")?.await?.unwrap_or(0))
+        Ok(ctx.get::<i64>("total").await?.unwrap_or(0))
     }
 }
 
