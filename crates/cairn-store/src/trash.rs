@@ -1573,6 +1573,49 @@ mod tests {
         assert_eq!(get(&store, "q/x").await.as_deref(), Some("x"));
     }
 
+    #[tokio::test]
+    #[ignore = "red until M1.3"]
+    async fn move_into_rejects_objects_outside_subject_prefix() {
+        let (store, t) = bin("p");
+        put(&store, "p/ranges/10/manifest/1", "sibling-range").await;
+        let id = EntryId::new(3_100);
+        assert!(
+            t.move_into(
+                &id,
+                &Subject::RangeDb(1),
+                "os5 guard",
+                &[Path::from("p/ranges/10/manifest/1")],
+            )
+            .await
+            .is_err(),
+            "RangeDb(1) must refuse objects under ranges/10/"
+        );
+        assert_eq!(
+            get(&store, "p/ranges/10/manifest/1").await.as_deref(),
+            Some("sibling-range")
+        );
+
+        let log = LogId::parse("node-a/1:0").unwrap();
+        put(&store, "p/nodewal/node-a/10/0/00000001", "sibling-log").await;
+        assert!(
+            t.move_into(
+                &EntryId::new(3_200),
+                &Subject::WalLog(log),
+                "os5 guard",
+                &[Path::from("p/nodewal/node-a/10/0/00000001")],
+            )
+            .await
+            .is_err(),
+            "WalLog(node-a/1:0) must refuse objects under nodewal/node-a/10/0/"
+        );
+        assert_eq!(
+            get(&store, "p/nodewal/node-a/10/0/00000001")
+                .await
+                .as_deref(),
+            Some("sibling-log")
+        );
+    }
+
     /// Purge loop: not expired ⇒ untouched (and the facts are not read); expired and not
     /// needed by anyone ⇒ deleted for real; still in the table ⇒ kept, `StillNeeded`.
     #[tokio::test]

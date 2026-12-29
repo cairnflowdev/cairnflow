@@ -830,6 +830,22 @@ mod atomic_put_tests {
             assert_eq!(verified_gcs_endpoint(endpoint), want, "{endpoint:?}");
         }
     }
+
+    #[test]
+    #[ignore = "red until M1.3"]
+    fn s3_express_one_zone_is_not_auto_verified() {
+        for endpoint in [
+            Some("https://mybucket--use1-az4--x-s3.s3express-use1-az4.us-east-1.amazonaws.com"),
+            Some("https://s3express-use1-az4.us-east-1.amazonaws.com"),
+            Some("https://mybucket--cnn1-az1--x-s3.s3express-cnn1-az1.cn-north-1.amazonaws.com.cn"),
+        ] {
+            assert_eq!(
+                verified_s3_endpoint(endpoint),
+                None,
+                "S3 Express One Zone must not be auto-verified without S3-2 proof: {endpoint:?}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
