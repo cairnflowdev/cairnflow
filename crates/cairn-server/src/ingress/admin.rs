@@ -356,6 +356,13 @@ pub(super) async fn cluster_version(
         .map_err(err)?
         .map(|(cv, _)| cv)
         .unwrap_or_default();
+    let quiet_lease_on = cairn_store::quiet_lease::read(store, prefix)
+        .await
+        .map_err(err)?
+        .and_then(|(q, _)| q)
+        .is_some_and(|q| q.on);
+    let mut gates = cv.gates();
+    gates.insert(cairn_store::migrate::QUIET_LEASE_NAME, quiet_lease_on);
     let nodes = cairn_store::migrate::live_binaries(store, prefix)
         .await
         .map_err(err)?;
@@ -394,6 +401,7 @@ pub(super) async fn cluster_version(
         "runningIndex": cv.running_index_on(),
         "sstLz4": cv.sst_lz4_on(),
         "manifestEnvelope": cv.manifest_envelope_on(),
+        "gates": gates,
         "upgrading": cv.upgrading.as_ref().map(|u| serde_json::json!({
             "from": u.from,
             "to": u.to,

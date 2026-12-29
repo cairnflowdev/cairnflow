@@ -643,6 +643,9 @@ pub struct ClusterStatus {
     pub manifest_envelope: bool,
     /// That gate's step — [`migrate::MANIFEST_ENVELOPE`].
     pub manifest_envelope_knows: u32,
+    /// Map of every gate in `MIGRATIONS` (step name -> enabled) for forward-compatible
+    /// clients and dynamic CLI display.
+    pub gates: BTreeMap<String, bool>,
     pub sessions: Vec<SessionView>,
 }
 
@@ -2039,6 +2042,12 @@ impl Ctl {
                 }
             })
             .collect();
+        let mut gates: BTreeMap<String, bool> = cv
+            .gates()
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect();
+        gates.insert(migrate::QUIET_LEASE_NAME.to_string(), gate.on);
         Ok(ClusterStatus {
             version: cv.version,
             min_binary: cv.min_binary,
@@ -2081,6 +2090,7 @@ impl Ctl {
             sst_lz4_knows: migrate::SST_LZ4,
             manifest_envelope: cv.manifest_envelope_on(),
             manifest_envelope_knows: migrate::MANIFEST_ENVELOPE,
+            gates,
             sessions: self.sessions(now).await?,
         })
     }
@@ -2927,6 +2937,24 @@ impl Ctl {
                 failpoint: "ctl::enable_manifest_envelope::raised",
                 on: migrate::ClusterVersion::manifest_envelope_on,
                 set: |cv| cv.manifest_envelope = true,
+            },
+        )
+        .await
+    }
+
+    /// `cluster enable-all`: enables every one-way gate in [`migrate::MIGRATIONS`] in one
+    /// step after verifying all live sessions know [`migrate::KNOWS`] (dry-run by default).
+    /// Note: `lease/quiet` is not enabled here because it requires the S3-5 conditional-GET
+    /// store probe (`cairn-ctl cluster enable-quiet-lease --apply`).
+    pub async fn enable_all_gates(&self, opts: &RepairOptions) -> CtlResult<RepairReport> {
+        self.enable_gate(
+            opts,
+            &OneWayGate {
+                k: migrate::KNOWS,
+                what: "all one-way cluster gates",
+                failpoint: "ctl::enable_all::raised",
+                on: migrate::ClusterVersion::all_one_way_gates_on,
+                set: migrate::ClusterVersion::enable_all_one_way_gates,
             },
         )
         .await
