@@ -2451,3 +2451,152 @@ async fn prefix_bloom_skips_unrelated_l0_ssts_on_scan_prefix() -> Result<()> {
     cold_w.seal().await?;
     Ok(())
 }
+
+/// Failover from a node whose wall clock ran +1h ahead must not cause the healthy replacement
+/// node's SlateDB GarbageCollector to delete recent manifests/SSTs or expire active checkpoints
+/// early (M1.2: GC and boundary_trust_window must run on the node's own clock, not FloorClock).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "red until M1.2"]
+async fn floor_clock_failover_does_not_accelerate_gc_or_freeze_boundary_trust() -> Result<()> {
+    use {
+        chrono::{DateTime, Duration as ChronoDuration, Utc},
+        slatedb::{
+            admin::Admin,
+            config::{CheckpointOptions, Settings},
+            Db,
+        },
+        slatedb_common::clock::{DefaultSystemClock, SystemClock, SystemClockTicker},
+        std::{future::Future, pin::Pin},
+    };
+
+    #[derive(Debug)]
+    struct AheadClock {
+        inner: DefaultSystemClock,
+        offset_secs: i64,
+    }
+
+    impl SystemClock for AheadClock {
+        fn now(&self) -> DateTime<Utc> {
+            self.inner.now() + ChronoDuration::seconds(self.offset_secs)
+        }
+        fn sleep<'a>(
+            &'a self,
+            duration: Duration,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+            self.inner.sleep(duration)
+        }
+        fn ticker<'a>(&'a self, duration: Duration) -> SystemClockTicker<'a> {
+            SystemClockTicker::new(self, duration)
+        }
+    }
+
+    let raw: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    bare_stores(Arc::clone(&raw))
+        .open_db(99)
+        .await?
+        .close()
+        .await?;
+
+    // 1. A doomed node whose wall clock is +1 hour ahead writes 3 L0 SSTs and seals.
+    let ahead_clock: Arc<dyn SystemClock> = Arc::new(AheadClock {
+        inner: DefaultSystemClock::new(),
+        offset_secs: 3600,
+    });
+    let doomed_db = Db::builder(Path::from("ranges/0"), Arc::clone(&raw))
+        .with_system_clock(ahead_clock)
+        .with_settings(Settings {
+            garbage_collector_options: None,
+            compactor_options: None,
+            ..Default::default()
+        })
+        .build()
+        .await?;
+    for i in 0u8..3 {
+        doomed_db.put(&[b'k', i], b"payload").await?;
+        doomed_db
+            .flush_with_options(slatedb::config::FlushOptions {
+                flush_type: slatedb::config::FlushType::MemTable,
+            })
+            .await?;
+    }
+    doomed_db.close().await?;
+
+    // 2. An Admin on real wall-clock time creates a checkpoint valid for 10 minutes.
+    let admin = Admin::builder(Path::from("ranges/0"), Arc::clone(&raw)).build();
+    let cp = admin
+        .create_detached_checkpoint(&CheckpointOptions {
+            lifetime: Some(Duration::from_secs(600)),
+            ..Default::default()
+        })
+        .await?;
+
+    let list_under = |sub: &str| {
+        let raw = Arc::clone(&raw);
+        let p = Path::from(format!("ranges/0/{sub}"));
+        async move {
+            let mut items: Vec<Path> = raw
+                .list(Some(&p))
+                .map_ok(|m| m.location)
+                .try_collect()
+                .await?;
+            items.sort();
+            Ok::<_, anyhow::Error>(items)
+        }
+    };
+    let before_manifests = list_under("manifest").await?;
+    let before_compacted = list_under("compacted").await?;
+    ensure!(
+        before_manifests.len() >= 3 && before_compacted.len() >= 3,
+        "expected >=3 manifests and compacted SSTs before failover, got {}, {}",
+        before_manifests.len(),
+        before_compacted.len()
+    );
+
+    // 3. Healthy node (at real time, gc_min_age = 300 s, fast gc interval = 50 ms) opens range 0.
+    //    Its writer uses FloorClock pinned at +1h, while GC must stay on real time.
+    let polls = cairn_store::PollIntervals {
+        gc: Duration::from_millis(50),
+        gc_min_age: Duration::from_secs(300),
+        compactor: Duration::from_millis(50),
+        compaction_worker: Duration::from_millis(50),
+        manifest: Duration::from_millis(50),
+        ..cairn_store::DEFAULT_POLLS
+    };
+    let stores = ObjectStores::single(StoreLocation::from_store(Arc::clone(&raw), "", "memory://"))
+        .with_polls(polls);
+    let healthy_db = stores.open_db(0).await?;
+    // Trigger one write + flush + full compaction so old manifests and SSTs become unreferenced
+    // (only protected by `gc_min_age = 300s` and the 600s checkpoint).
+    healthy_db.put(b"k9", b"after-failover").await?;
+    healthy_db.flush().await?;
+    let _ = stores.submit_full_compaction(0).await?;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    healthy_db.close().await?;
+
+    // Active checkpoint (600s lifetime) must NOT have been expired by the +1h FloorClock.
+    let latest = admin
+        .read_manifest(None)
+        .await?
+        .context("manifest disappeared")?;
+    ensure!(
+        latest.checkpoints().iter().any(|c| c.id == cp.id),
+        "active 10-minute checkpoint was prematurely expired by +1h FloorClock!"
+    );
+
+    // Pre-failover manifests and compacted SSTs are < 5s old (<< 300s gc_min_age) and must survive.
+    let after_manifests = list_under("manifest").await?;
+    let after_compacted = list_under("compacted").await?;
+    for m in &before_manifests {
+        ensure!(
+            after_manifests.contains(m),
+            "recent manifest {m} (< 5s old, gc_min_age=300s) was prematurely deleted by GC!"
+        );
+    }
+    for s in &before_compacted {
+        ensure!(
+            after_compacted.contains(s),
+            "recent compacted SST {s} (< 5s old, gc_min_age=300s) was prematurely deleted by GC!"
+        );
+    }
+    Ok(())
+}
