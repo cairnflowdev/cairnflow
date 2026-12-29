@@ -751,8 +751,8 @@ async fn gate_steps_are_skipped_by_the_cluster_runner() {
     assert_eq!((latest_data(TAIL), latest_data(MIDDLE)), (1, 3));
     assert_eq!(
         (migrate::VERSION, migrate::KNOWS),
-        (migrate::QUIET_LEASE - 1, migrate::SST_LZ4),
-        "real ledger: sixteen gate steps lease/quiet..sst/lz4 at the tail"
+        (migrate::QUIET_LEASE - 1, migrate::MANIFEST_ENVELOPE),
+        "real ledger: seventeen gate steps lease/quiet..manifest/envelope at the tail"
     );
 
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -1352,13 +1352,15 @@ async fn fresh_bucket_enables_queues_dlq_and_coalesce_gates_and_min_binary_15() 
             && cv.outputs_bulk_on()
             && cv.running_index_on()
             && cv.sst_lz4_on()
-            && cv.min_binary >= migrate::SST_LZ4
+            && cv.manifest_envelope_on()
+            && cv.min_binary >= migrate::MANIFEST_ENVELOPE
             && encoded.contains("queues=on\n")
             && encoded.contains("queues_dlq=on\n")
             && encoded.contains("queues_coalesce=on\n")
             && encoded.contains("outputs_bulk=on\n")
             && encoded.contains("running_index=on\n")
-            && encoded.contains("sst_lz4=on\n"),
-        "expected queues..sst_lz4=on and min_binary >= 18 on fresh bucket, got:\n{encoded}"
+            && encoded.contains("sst_lz4=on\n")
+            && encoded.contains("manifest_envelope=on\n"),
+        "expected queues..manifest_envelope=on and min_binary >= 19 on fresh bucket, got:\n{encoded}"
     );
 }

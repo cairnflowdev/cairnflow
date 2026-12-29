@@ -207,6 +207,7 @@ impl ObjectStores {
             let stats = crate::dbstats::DbStats::new();
             let mut builder = Db::builder(path.clone(), self.db_store())
                 .with_settings(settings)
+                .with_manifest_envelope(self.manifest_envelope)
                 .with_filter_policies(filter_policies())
                 .with_db_cache(
                     Arc::clone(&self.db_cache) as Arc<dyn DbCache>,

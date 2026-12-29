@@ -129,6 +129,10 @@ fn usage() -> ! {
          \x20 cluster enable-sst-lz4 [--apply]     enable the LZ4 SST compression gate (one-way, step 18):\n\
          \x20                                     checks every session knows step 18, sets min_binary=18, writes\n\
          \x20                                     sst_lz4=on; ranges write LZ4-compressed SSTs from their next open\n\
+         \x20 cluster enable-manifest-envelope [--apply]\n\
+         \x20                                     enable the 0xCF02 manifest envelope gate (one-way, step 19):\n\
+         \x20                                     checks every session knows step 19, sets min_binary=19, writes\n\
+         \x20                                     manifest_envelope=on; ranges write 0xCF02 manifests from their next open\n\
          \x20 keys create <tenant> <role> [--apply]\n\
          \x20                                     create an API key directly in the auth/keys registry (role: invoke | view |\n\
          \x20                                     admin | provision | cluster-admin; view/provision need\n\
@@ -785,7 +789,8 @@ async fn run(
         | "enable-queues-coalesce"
         | "enable-outputs-bulk"
         | "enable-running-index"
-        | "enable-sst-lz4")] => {
+        | "enable-sst-lz4"
+        | "enable-manifest-envelope")] => {
             let r = match *gate {
                 "enable-call-prefix" => ctl.enable_call_prefix(&repair).await?,
                 "enable-streams" => ctl.enable_streams(&repair).await?,
@@ -800,6 +805,7 @@ async fn run(
                 "enable-outputs-bulk" => ctl.enable_outputs_bulk(&repair).await?,
                 "enable-running-index" => ctl.enable_running_index(&repair).await?,
                 "enable-sst-lz4" => ctl.enable_sst_lz4(&repair).await?,
+                "enable-manifest-envelope" => ctl.enable_manifest_envelope(&repair).await?,
                 _ => ctl.enable_key_roles(&repair).await?,
             };
             keep(serde_json::to_value(&r));

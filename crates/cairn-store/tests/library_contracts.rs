@@ -2145,13 +2145,28 @@ async fn g32_a_full_compaction_keeps_what_an_open_snapshot_needs() -> Result<()>
 fn manifest_tracker(bytes: &[u8]) -> Result<(u64, Option<u8>)> {
     const VT_LAST_L0_SEQ: usize = 30;
     const VT_SEQUENCE_TRACKER: usize = 34;
+    const ENVELOPE_FORMAT: u16 = 0xCF02;
     ensure!(bytes.len() > 2, "empty manifest");
     let format = u16::from_be_bytes([bytes[0], bytes[1]]);
-    ensure!(
-        format == 2,
-        "manifest format {format}, the test only decodes ManifestV2"
-    );
-    let buf = &bytes[2..];
+    let inner = if format == ENVELOPE_FORMAT {
+        ensure!(bytes.len() > 6, "truncated manifest envelope");
+        let ext_len = u32::from_be_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]) as usize;
+        let start = 6 + ext_len;
+        ensure!(bytes.len() > start + 2, "truncated inner manifest");
+        let inner_fmt = u16::from_be_bytes([bytes[start], bytes[start + 1]]);
+        ensure!(
+            inner_fmt == 2,
+            "inner manifest format {inner_fmt}, expected ManifestV2"
+        );
+        &bytes[start + 2..]
+    } else {
+        ensure!(
+            format == 2,
+            "manifest format {format}, the test only decodes ManifestV2 or 0xCF02"
+        );
+        &bytes[2..]
+    };
+    let buf = inner;
     let slice = |at: usize, n: usize| buf.get(at..at + n).context("read outside the flatbuffer");
     let u16_at =
         |at: usize| -> Result<usize> { Ok(u16::from_le_bytes(slice(at, 2)?.try_into()?) as usize) };

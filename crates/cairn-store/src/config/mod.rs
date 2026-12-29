@@ -138,6 +138,10 @@ pub struct ObjectStores {
     /// [`crate::migrate::ClusterVersion::sst_lz4_on`], step 18). Default `false` so buckets
     /// opened before step 18 remain readable by pre-18 binaries.
     sst_lz4: bool,
+    /// Whether newly written SlateDB manifests use the `0xCF02` Cairnflow vendor envelope
+    /// (gated on [`crate::migrate::ClusterVersion::manifest_envelope_on`], step 19). Default
+    /// `false` so rolling upgrades from pre-19 binaries remain readable.
+    manifest_envelope: bool,
 }
 
 /// Which object-storage tier [`ObjectStores::map_stores`] is wrapping.
@@ -168,6 +172,7 @@ impl ObjectStores {
             compaction_semaphore: default_compaction_semaphore(),
             max_unflushed_bytes: None,
             sst_lz4: false,
+            manifest_envelope: false,
         }
     }
 
@@ -255,6 +260,15 @@ impl ObjectStores {
     pub fn with_sst_lz4(&self, on: bool) -> Self {
         let mut out = self.clone();
         out.sst_lz4 = on;
+        out
+    }
+
+    /// Returns a clone with the `0xCF02` SlateDB manifest envelope toggled
+    /// (`manifest/envelope`, migration step 19). Shares `db_cache`, `db_stats`, `disk_cache`,
+    /// `trash_seen`, and `compaction_semaphore`.
+    pub fn with_manifest_envelope(&self, on: bool) -> Self {
+        let mut out = self.clone();
+        out.manifest_envelope = on;
         out
     }
 
@@ -414,6 +428,7 @@ impl ObjectStores {
             compaction_semaphore: default_compaction_semaphore(),
             max_unflushed_bytes: None,
             sst_lz4: false,
+            manifest_envelope: false,
         })
     }
 
@@ -506,7 +521,8 @@ impl ObjectStores {
     /// Admin with the WAL named `wal_name` (the marker in the manifest, F1): `None` is the
     /// native WAL, [`crate::SHARED_WAL_NAME`] is the per-node shared WAL.
     pub(crate) fn admin_with(&self, path: Path, wal_name: Option<&str>) -> Admin {
-        let mut builder = admin_builder(path, Arc::clone(self.main.store()));
+        let mut builder = admin_builder(path, Arc::clone(self.main.store()))
+            .with_manifest_envelope(self.manifest_envelope);
         if let Some(wal) = &self.wal {
             builder = builder.with_wal_object_store(Arc::clone(wal.store()));
         }

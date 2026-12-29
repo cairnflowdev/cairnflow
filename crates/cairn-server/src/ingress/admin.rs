@@ -393,6 +393,7 @@ pub(super) async fn cluster_version(
         "outputsBulk": cv.outputs_bulk_on(),
         "runningIndex": cv.running_index_on(),
         "sstLz4": cv.sst_lz4_on(),
+        "manifestEnvelope": cv.manifest_envelope_on(),
         "upgrading": cv.upgrading.as_ref().map(|u| serde_json::json!({
             "from": u.from,
             "to": u.to,

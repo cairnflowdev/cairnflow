@@ -9816,6 +9816,80 @@ async fn enable_sst_lz4_reruns_after_death_between_min_binary_and_gate() -> Resu
     Ok(())
 }
 
+/// Dying between raising `min_binary=19` and writing `manifest_envelope=on` in
+/// `cairn-ctl cluster enable-manifest-envelope --apply`: step-18 binaries are blocked once
+/// `min_binary=19` lands, re-running finishes the gate, and `lower_min_binary` stays pinned
+/// at 19.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn enable_manifest_envelope_reruns_after_death_between_min_binary_and_gate() -> Result<()> {
+    use {
+        cairn_store::migrate::{self, MANIFEST_ENVELOPE, SST_LZ4},
+        slatedb::object_store::{
+            memory::InMemory, path::Path as ObjPath, ObjectStore, ObjectStoreExt, PutPayload,
+        },
+        std::sync::Arc,
+    };
+    let ctl = StepController::new();
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    store
+        .put(
+            &ObjPath::from("cluster-version"),
+            PutPayload::from(
+                "cairnflow-cluster-version/1\nversion=2\nmin_binary=18\ncall_prefix=on\ncall_placement=on\nstreams=on\nschedules=on\nkey_roles=on\ntenant_state=on\naudit=on\ntenant_purge=on\nvalues=on\nqueues=on\nqueues_dlq=on\nqueues_coalesce=on\noutputs_bulk=on\nrunning_index=on\nsst_lz4=on\n",
+            ),
+        )
+        .await?;
+    let cli = cairn_server::ctl::Ctl::new(cairn_store::ObjectStores::single(
+        cairn_store::StoreLocation::from_store(store.clone(), "", "memory://"),
+    ))
+    .with_clock(Arc::new(common::JumpClock::default()));
+    let opts = cairn_server::ctl::RepairOptions {
+        apply: true,
+        force: false,
+        who: "test@failpoints".into(),
+        command: "cairn-ctl cluster enable-manifest-envelope --apply".into(),
+        expect_version: None,
+        now_ms: cairn_store::entropy::now_ms(),
+    };
+    let cv_now = || {
+        let store = store.clone();
+        async move {
+            Ok::<_, anyhow::Error>(
+                migrate::read_cluster_version(&store, &ObjPath::default())
+                    .await?
+                    .map(|(cv, _)| cv)
+                    .unwrap_or_default(),
+            )
+        }
+    };
+    {
+        let _die = ctl.fail("ctl::enable_manifest_envelope::raised", "1*return(die)");
+        let r = cli.enable_manifest_envelope(&opts).await;
+        ensure!(r.is_err(), "failpoint did not fire: {r:?}");
+    }
+    let cv = cv_now().await?;
+    ensure!(
+        cv.min_binary == MANIFEST_ENVELOPE && !cv.manifest_envelope_on(),
+        "died mid-step: {cv:?}"
+    );
+    ensure!(
+        migrate::ensure_known(&store, &ObjPath::default(), SST_LZ4)
+            .await
+            .is_err(),
+        "a step-18 binary passed the check after min_binary=19 was written"
+    );
+    let rep = cli.enable_manifest_envelope(&opts).await?;
+    ensure!(rep.applied, "{rep:?}");
+    let cv = cv_now().await?;
+    ensure!(cv.manifest_envelope_on() && cv.sst_lz4_on(), "{cv:?}");
+    let lower = cli.lower_min_binary(&opts).await?;
+    ensure!(
+        !lower.applied && cv_now().await?.min_binary == MANIFEST_ENVELOPE,
+        "lower_min_binary below MANIFEST_ENVELOPE should stay pinned at 19: {lower:?}"
+    );
+    Ok(())
+}
+
 // ─────────────────── cross-range messages lost after a restore
 
 /// A one-node cluster with two ranges, SDK: `Caller/run` (object) = `ctx.call(Leaf/echo,
