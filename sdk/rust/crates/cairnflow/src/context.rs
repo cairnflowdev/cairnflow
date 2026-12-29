@@ -936,8 +936,9 @@ impl StreamHandle {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ArtifactRef {
     pub sha256: String,
-    pub bytes: usize,
-    #[serde(rename = "contentType")]
+    #[serde(alias = "bytes")]
+    pub size: usize,
+    #[serde(rename = "contentType", alias = "content_type")]
     pub content_type: String,
 }
 
@@ -955,7 +956,7 @@ impl ArtifactsHandle {
     ) -> HandlerResult<ArtifactRef> {
         let content = content.into();
         let content_type = content_type.into();
-        let bytes = content.len();
+        let size = content.len();
         let sha: [u8; 32] = Sha256::digest(&content).into();
         let sha_hex = match &self.target {
             HandleTarget::Run(scope) => scope.put_artifact(sha, content, &content_type)?,
@@ -963,7 +964,7 @@ impl ArtifactsHandle {
         };
         Ok(ArtifactRef {
             sha256: sha_hex,
-            bytes,
+            size,
             content_type,
         })
     }

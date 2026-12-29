@@ -261,6 +261,9 @@ class Endpoint:
             "register the deployment again"
         )
 
+    def is_invoke_path(self, method: str, path: str) -> bool:
+        return method == "POST" and _INVOKE.match(path) is not None
+
     def route(self, method: str, path: str) -> tuple[AnyService, HandlerDef] | None:
         m = _INVOKE.match(path)
         if method != "POST" or m is None:
@@ -295,12 +298,14 @@ class Endpoint:
     def open_bidi(self, headers: Mapping[str, str], signed_path: str) -> tuple[int, str] | IdentityClaims | None:
         """Whether a ``BIDI_STREAM`` request may open its stream: a refusal, or the claims
         the first frames must still match (``jti`` is only known once ``Start`` arrives)."""
-        refusal = self.check_bidi(headers)
-        if refusal is not None:
-            return refusal
+        # Authenticate BEFORE checking content-encoding/wire version or route lookup so
+        # unauthenticated callers cannot probe supported wire versions or route names.
         claims = self.identify(headers, signed_path, lambda _jti: True)
         if isinstance(claims, str):
             return 401, claims
+        refusal = self.check_bidi(headers)
+        if refusal is not None:
+            return refusal
         if claims is not None:
             sig = (headers.get(JWT_HEADER) or "").split(".")[-1]
             if not self.used_tokens.claim(sig, claims.exp):
@@ -329,18 +334,20 @@ class Endpoint:
             if isinstance(who, str):
                 return _json_answer(401, {"error": who})
             return _json_answer(200, self.manifest(), DISCOVERY_V1)
+        if not self.is_invoke_path(method, path):
+            return _json_answer(404, {"error": f"no route for {method} {path}"})
+        # Authenticate BEFORE wire-version or route lookup so unauthenticated callers
+        # cannot enumerate services/handlers or push a body into memory.
+        pre = self.identify(headers, signed, lambda _jti: True)
+        if isinstance(pre, str):
+            return _json_answer(401, {"error": pre})
+        too_new = self.too_new(headers.get("content-type"))
+        if too_new is not None:
+            return _json_answer(415, {"error": too_new})
         routed = self.route(method, path)
         if routed is None:
             return _json_answer(404, {"error": f"no route for {method} {path}"})
         svc, h = routed
-        too_new = self.too_new(headers.get("content-type"))
-        if too_new is not None:
-            return _json_answer(415, {"error": too_new})
-        # The header signature BEFORE reading the body: a stranger cannot push a body of
-        # any size into memory. jti and bsh are checked against the body afterwards.
-        pre = self.identify(headers, signed, lambda _jti: True)
-        if isinstance(pre, str):
-            return _json_answer(401, {"error": pre})
         declared = headers.get("content-length")
         if declared is not None and declared.isdigit() and int(declared) > MAX_REQUEST_BODY:
             return _json_answer(413, {"error": f"body exceeds {MAX_REQUEST_BODY} bytes"})

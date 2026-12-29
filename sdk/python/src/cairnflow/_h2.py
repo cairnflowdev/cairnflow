@@ -432,16 +432,19 @@ class _Session:
                 return
             self.respond(sid, 200, DISCOVERY_V1, json.dumps(ep.manifest(), separators=(",", ":")).encode())
             return
-        routed = ep.route(method, path)
-        if routed is None:
+        if not ep.is_invoke_path(method, path):
             self.respond(sid, 404, "application/json", json.dumps({"error": f"no route for {method} {path}"}).encode())
             return
-        svc, h = routed
         opened = ep.open_bidi(headers, path)
         if isinstance(opened, tuple):
             status, message = opened
             self.respond(sid, status, "application/json", json.dumps({"error": message}).encode())
             return
+        routed = ep.route(method, path)
+        if routed is None:
+            self.respond(sid, 404, "application/json", json.dumps({"error": f"no route for {method} {path}"}).encode())
+            return
+        svc, h = routed
         # Response headers go out at once, before reading any byte of the body: the
         # runtime takes them as "the stream is open" (section 4).
         self.conn.send_headers(sid, [(":status", "200"), ("content-type", INVOCATION_V1)])

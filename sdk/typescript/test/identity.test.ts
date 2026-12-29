@@ -550,7 +550,6 @@ test("host claim present while the request has no host ⇒ rejected", async () =
 
 test(
   "unauthenticated POST /invoke/{unknown}/{unknown} with future wire version returns 401 before 404/415 (RR and BIDI)",
-  { skip: "red until M4a.1" },
   async () => {
     const rt = await signer();
     for (const mode of ["REQUEST_RESPONSE", "BIDI_STREAM"] as const) {
@@ -572,13 +571,16 @@ test(
                 ":path": "/invoke/DoesNotExist/nope",
                 "content-type": "application/vnd.cairnflow.invocation.v99",
               });
-              req.on("response", (h) => resolve(Number(h[":status"])));
+              req.on("response", (h) => {
+                req.resume();
+                resolve(Number(h[":status"]));
+              });
               req.on("error", reject);
               req.end();
             });
             assert.equal(status, 401, `BIDI expected 401, got ${status}`);
           } finally {
-            client.close();
+            client.destroy();
           }
         }
       } finally {

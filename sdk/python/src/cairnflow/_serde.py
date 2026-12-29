@@ -16,14 +16,35 @@ from typing import Any
 from .errors import TerminalError
 
 
-def _default(value: Any) -> Any:
+def _to_plain(value: Any) -> Any:
+    to_cairn = getattr(value, "_cairn_to_json", None)
+    if callable(to_cairn):
+        return to_cairn()
+    if isinstance(value, dict):
+        return {k: _to_plain(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_to_plain(v) for v in value]
     dump = getattr(value, "model_dump", None)
     if callable(dump):  # Pydantic v2
-        return dump(mode="json")
+        return _to_plain(dump(mode="json"))
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        return dataclasses.asdict(value)
+        return {f.name: _to_plain(getattr(value, f.name)) for f in dataclasses.fields(value)}
     if isinstance(value, (set, frozenset, tuple)):
-        return list(value)
+        return [_to_plain(v) for v in value]
+    return value
+
+
+def _default(value: Any) -> Any:
+    to_cairn = getattr(value, "_cairn_to_json", None)
+    if callable(to_cairn):
+        return to_cairn()
+    dump = getattr(value, "model_dump", None)
+    if callable(dump):  # Pydantic v2
+        return _to_plain(dump(mode="json"))
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return {f.name: _to_plain(getattr(value, f.name)) for f in dataclasses.fields(value)}
+    if isinstance(value, (set, frozenset, tuple)):
+        return [_to_plain(v) for v in value]
     if isinstance(value, (bytes, bytearray)):
         raise TypeError("bytes are not JSON; encode them (base64) or use ctx.artifact")
     raise TypeError(f"{type(value).__name__} is not JSON serializable")
@@ -32,7 +53,7 @@ def _default(value: Any) -> Any:
 def to_json(value: Any) -> bytes:
     """Compact JSON (``JSON.stringify`` layout). ``NaN``/``Infinity`` are refused: they are
     not JSON, and a runtime or another SDK would fail to read them back."""
-    return json.dumps(value, separators=(",", ":"), ensure_ascii=False, allow_nan=False, default=_default).encode(
+    return json.dumps(_to_plain(value), separators=(",", ":"), ensure_ascii=False, allow_nan=False, default=_default).encode(
         "utf-8"
     )
 
@@ -67,6 +88,9 @@ def coerce(value: Any, annotation: Any) -> Any:
     """Turns parsed JSON into the annotated type when it is a dataclass or a Pydantic model."""
     if annotation is None or value is None or isinstance(annotation, str):
         return value
+    from_cairn = getattr(annotation, "_cairn_from_json", None)
+    if callable(from_cairn) and isinstance(value, dict):
+        return from_cairn(value)
     validate = getattr(annotation, "model_validate", None)
     if callable(validate):
         return validate(value)
