@@ -871,6 +871,9 @@ pub async fn run_once(
         let proof = match proven {
             Ok(p) => p,
             Err(why) => {
+                // X1 tripwire: D-d planned to delete this retired DB, and the fresh proof
+                // caught that it is still referenced or blocked.
+                cairn_store::failpoint!("gc::dd::delete_referenced_db");
                 tracing::info!(range = e.range, reason = %why, "D-d: no longer provable after the check — keeping the Db");
                 unproven += 1;
                 continue;

@@ -287,6 +287,29 @@ impl Inner {
         }
         let mut undeleted = Vec::new();
         if at > floor {
+            // X8 tripwire (under `failpoints`): double-check against stored manifest refs
+            // before advancing the floor and deleting objects in `floor..at`.
+            #[cfg(feature = "failpoints")]
+            {
+                let mut verify_cache: HashMap<u32, Refs> = HashMap::default();
+                for seq in floor..at {
+                    if let Some(frames) = index.get(&seq) {
+                        for (range, id) in frames {
+                            if !verify_cache.contains_key(range) {
+                                verify_cache.insert(*range, self.refs(*range).await?);
+                            }
+                            if verify_cache[range].iter().any(|r| contains(r, *id)) {
+                                crate::failpoint!("nodewal::gc::delete_uncovered_frame");
+                                return Ok(GcRound {
+                                    floor,
+                                    pinned_by: Some((*range, *id)),
+                                    undeleted,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
             store.write_floor(at).await?;
             // The floor is durable: the delete order no longer matters. If a seal lands on a
             // name just deleted, the sealer sees the floor past it (C2), as with a sequential delete.
