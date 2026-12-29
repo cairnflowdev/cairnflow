@@ -411,22 +411,20 @@ async fn forget_unlisted(
                         // dead immediately before sealing its log.
                         #[cfg(feature = "failpoints")]
                         if log.session != inner.session {
-                            let still_dead = matches!(
-                                crate::session::read_session(
-                                    inner.stores.main().store(),
-                                    inner.stores.main().prefix(),
+                            let still_dead = crate::session::read_session(
+                                inner.stores.main().store(),
+                                inner.stores.main().prefix(),
+                                &log.session,
+                            )
+                            .await
+                            .ok()
+                            .and_then(|read| {
+                                crate::proof::SessionDeath::observed(
                                     &log.session,
+                                    read.as_ref().map(|(r, _)| r.as_ref().map_err(|_| ())),
                                 )
-                                .await
-                                .ok()
-                                .and_then(|read| {
-                                    crate::proof::SessionDeath::observed(
-                                        &log.session,
-                                        read.as_ref().map(|(r, _)| r.as_ref().map_err(|_| ())),
-                                    )
-                                }),
-                                Some(_)
-                            );
+                            })
+                            .is_some();
                             if !still_dead {
                                 crate::failpoint!("nodewal::sweep::seal_live_session");
                                 let seen = crate::proof::SealSeen::observed(&log);

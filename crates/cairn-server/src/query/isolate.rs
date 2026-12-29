@@ -325,6 +325,7 @@ fn exit_reason(
 }
 
 /// A child request that has been served but not yet answered.
+#[allow(clippy::large_enum_variant)]
 enum Pending {
     Scan {
         node: String,

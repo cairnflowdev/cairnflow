@@ -672,7 +672,7 @@ async fn m2_4_extension_builder_exempt_audit_ingress_guard_and_registry_sync() -
                 assert!(workers.is_empty());
                 self.workers_checked.store(true, Ordering::SeqCst);
                 ctx.registry_sync
-                    .write(async { () }, |_| cairn_server::registry_sync::After::Quiet)
+                    .write(async {}, |_| cairn_server::registry_sync::After::Quiet)
                     .await
                     .map_err(|e| e.to_string())?;
                 self.sync_ran.store(true, Ordering::SeqCst);
