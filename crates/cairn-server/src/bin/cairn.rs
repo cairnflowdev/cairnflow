@@ -1515,11 +1515,7 @@ async fn run() -> Result<()> {
                         .into(),
                 ));
             }
-            let verb = if send { "send" } else { "invoke" };
-            let base = match &scope {
-                Some(sc) => format!("/scope/{sc}/{verb}/{service}/{handler}"),
-                None => format!("/{verb}/{service}/{handler}"),
-            };
+            let base = invoke_path(scope.as_deref(), &service, &handler, send);
             let mut qs = Vec::new();
             if let Some(k) = &key {
                 qs.push(format!("key={k}"));
@@ -2537,6 +2533,15 @@ async fn main() {
     }
 }
 
+/// Builds the HTTP path for `cairn invoke` (with or without `--send` and `--scope`).
+fn invoke_path(scope: Option<&str>, service: &str, handler: &str, send: bool) -> String {
+    let verb = if send { "send" } else { "invoke" };
+    match scope {
+        Some(sc) => format!("/scope/{sc}/{verb}/{service}/{handler}"),
+        None => format!("/{verb}/{service}/{handler}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2815,5 +2820,26 @@ mod tests {
         let only_orders = render_workers(&payload, Some("orders"));
         assert!(only_orders.contains("orders  w-1"));
         assert!(!only_orders.contains("billing"));
+    }
+
+    #[test]
+    #[ignore = "red until invoke --send uses trailing /send suffix"]
+    fn invoke_path_uses_trailing_send_suffix() {
+        assert_eq!(
+            invoke_path(None, "Orders", "submit", false),
+            "/invoke/Orders/submit"
+        );
+        assert_eq!(
+            invoke_path(None, "Orders", "submit", true),
+            "/invoke/Orders/submit/send"
+        );
+        assert_eq!(
+            invoke_path(Some("acme"), "Orders", "submit", false),
+            "/scope/acme/invoke/Orders/submit"
+        );
+        assert_eq!(
+            invoke_path(Some("acme"), "Orders", "submit", true),
+            "/scope/acme/invoke/Orders/submit/send"
+        );
     }
 }
