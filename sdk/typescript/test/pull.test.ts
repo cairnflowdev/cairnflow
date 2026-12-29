@@ -618,3 +618,52 @@ test("pull worker revision query param and fatal WS close codes (4401/4403/4410)
     server.close();
   }
 });
+
+test(
+  "pull worker keeps standalone Node event loop alive across reconnect backoff",
+  { skip: "red until sleepAbortable removes t.unref()" },
+  async () => {
+    const { spawn } = await import("node:child_process");
+    const { fileURLToPath } = await import("node:url");
+    const pullMod = fileURLToPath(new URL("../src/pull.ts", import.meta.url));
+    const idxMod = fileURLToPath(new URL("../src/index.ts", import.meta.url));
+    // Reserve an unused loopback port so the worker hits ECONNREFUSED and enters reconnect backoff.
+    const probe = createServer();
+    await new Promise<void>((r) => probe.listen(0, "127.0.0.1", r));
+    const deadPort = (probe.address() as AddressInfo).port;
+    await new Promise<void>((r) => probe.close(() => r()));
+
+    const script = `
+      import { connectWorker } from ${JSON.stringify(pullMod)};
+      import { service } from ${JSON.stringify(idxMod)};
+      let disconnects = 0;
+      const ac = new AbortController();
+      const svc = service("KeepAlive", { async ok() { return 1; } });
+      const w = connectWorker({
+        url: "http://127.0.0.1:${deadPort}",
+        pool: "keepalive-test",
+        services: [svc],
+        reconnectMinBackoffMs: 40,
+        reconnectMaxBackoffMs: 60,
+        signal: ac.signal,
+        onDisconnect() {
+          disconnects += 1;
+          if (disconnects >= 2) ac.abort();
+        },
+      });
+      await w.done;
+      if (disconnects < 2) process.exit(2);
+    `;
+    const child = spawn(process.execPath, ["--input-type=module", "-e", script], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stderr = "";
+    child.stderr.on("data", (d) => (stderr += String(d)));
+    const code = await new Promise<number | null>((resolve, reject) => {
+      child.once("error", reject);
+      child.once("exit", (c) => resolve(c));
+    });
+    assert.equal(code, 0, `worker exited early during reconnect backoff: ${stderr}`);
+    assert.doesNotMatch(stderr, /Detected unsettled top-level await/);
+  },
+);
