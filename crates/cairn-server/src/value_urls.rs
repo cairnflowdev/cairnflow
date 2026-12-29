@@ -268,6 +268,18 @@ impl ValueUrls {
     /// The URL of each segment, in the same order. `now_ms`: the engine's clock (token
     /// expiry). Never log the result.
     pub async fn urls(&self, segs: &[Segment], now_ms: u64) -> Result<Vec<pb::SegmentUrl>, String> {
+        self.urls_with_ttl(segs, now_ms, None).await
+    }
+
+    /// Like [`Self::urls`], extending the URL lifetime to at least `min_ttl` (clamped to
+    /// [`MAX_TTL`]) — used on long-lived `BIDI_STREAM` turns so URLs do not expire mid-turn.
+    pub async fn urls_with_ttl(
+        &self,
+        segs: &[Segment],
+        now_ms: u64,
+        min_ttl: Option<Duration>,
+    ) -> Result<Vec<pb::SegmentUrl>, String> {
+        let ttl = min_ttl.map_or(self.ttl, |m| self.ttl.max(m)).min(MAX_TTL);
         let mut out = Vec::with_capacity(segs.len());
         for s in segs {
             let url = match &self.kind {
@@ -275,7 +287,7 @@ impl ValueUrls {
                 Kind::Direct { signer, values } => {
                     let path = values.path(s);
                     signer
-                        .signed_url(reqwest::Method::GET, &path, self.ttl)
+                        .signed_url(reqwest::Method::GET, &path, ttl)
                         .await
                         .map_err(|e| format!("cannot presign a segment URL: {e}"))?
                         .to_string()
@@ -284,7 +296,7 @@ impl ValueUrls {
                     let Some(base) = base.get() else {
                         return Err("value proxy has no public URL yet".into());
                     };
-                    let exp = now_ms.saturating_add(self.ttl.as_millis() as u64);
+                    let exp = now_ms.saturating_add(ttl.as_millis() as u64);
                     format!("{base}{PROXY_ROUTE}{}", Token::seal(key, s, exp))
                 }
             };
@@ -312,6 +324,21 @@ impl ValueUrls {
         msgs: &[cairn_protocol::Message],
         now_ms: u64,
     ) -> Result<Vec<pb::SegmentUrl>, String> {
+        self.for_messages_with_ttl(tenant, pk, owner, msgs, now_ms, None)
+            .await
+    }
+
+    /// Like [`Self::for_messages`], extending the URL lifetime to at least `min_ttl`
+    /// (clamped to [`MAX_TTL`]).
+    pub async fn for_messages_with_ttl(
+        &self,
+        tenant: &str,
+        pk: PartitionKey,
+        owner: Owner,
+        msgs: &[cairn_protocol::Message],
+        now_ms: u64,
+        min_ttl: Option<Duration>,
+    ) -> Result<Vec<pb::SegmentUrl>, String> {
         let mut seen = std::collections::BTreeSet::new();
         let mut segs = Vec::new();
         for m in msgs {
@@ -330,7 +357,7 @@ impl ValueUrls {
         if segs.is_empty() {
             return Ok(Vec::new());
         }
-        self.urls(&segs, now_ms).await
+        self.urls_with_ttl(&segs, now_ms, min_ttl).await
     }
 }
 

@@ -524,9 +524,11 @@ pub(super) async fn put_queue(
     axum::Extension(who): axum::Extension<crate::auth::Identity>,
     audit: Option<axum::Extension<crate::audit::AuditNote>>,
     Path(name): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> ApiResult<Json<serde_json::Value>> {
-    put_inner(st, who.tenant, None, name, body, audit.map(|a| a.0)).await
+    let tenant = acting_tenant(&who, &q)?;
+    put_inner(st, tenant, None, name, body, audit.map(|a| a.0)).await
 }
 
 pub(super) async fn scoped_put_queue(
@@ -534,11 +536,13 @@ pub(super) async fn scoped_put_queue(
     axum::Extension(who): axum::Extension<crate::auth::Identity>,
     audit: Option<axum::Extension<crate::audit::AuditNote>>,
     Path((scope, name)): Path<(String, String)>,
+    Query(q): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> ApiResult<Json<serde_json::Value>> {
+    let tenant = acting_tenant(&who, &q)?;
     put_inner(
         st,
-        who.tenant,
+        tenant,
         scoped(Some(scope))?,
         name,
         body,
@@ -566,16 +570,20 @@ pub(super) async fn get_queue(
     State(st): State<AppState>,
     axum::Extension(who): axum::Extension<crate::auth::Identity>,
     Path(name): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    get_inner(st, who.tenant, None, name).await
+    let tenant = acting_tenant(&who, &q)?;
+    get_inner(st, tenant, None, name).await
 }
 
 pub(super) async fn scoped_get_queue(
     State(st): State<AppState>,
     axum::Extension(who): axum::Extension<crate::auth::Identity>,
     Path((scope, name)): Path<(String, String)>,
+    Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    get_inner(st, who.tenant, scoped(Some(scope))?, name).await
+    let tenant = acting_tenant(&who, &q)?;
+    get_inner(st, tenant, scoped(Some(scope))?, name).await
 }
 
 async fn delete_inner(
@@ -631,8 +639,10 @@ pub(super) async fn delete_queue(
     axum::Extension(who): axum::Extension<crate::auth::Identity>,
     audit: Option<axum::Extension<crate::audit::AuditNote>>,
     Path(name): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
-    delete_inner(st, who.tenant, None, name, audit.map(|a| a.0)).await
+    let tenant = acting_tenant(&who, &q)?;
+    delete_inner(st, tenant, None, name, audit.map(|a| a.0)).await
 }
 
 pub(super) async fn scoped_delete_queue(
@@ -640,15 +650,10 @@ pub(super) async fn scoped_delete_queue(
     axum::Extension(who): axum::Extension<crate::auth::Identity>,
     audit: Option<axum::Extension<crate::audit::AuditNote>>,
     Path((scope, name)): Path<(String, String)>,
+    Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
-    delete_inner(
-        st,
-        who.tenant,
-        scoped(Some(scope))?,
-        name,
-        audit.map(|a| a.0),
-    )
-    .await
+    let tenant = acting_tenant(&who, &q)?;
+    delete_inner(st, tenant, scoped(Some(scope))?, name, audit.map(|a| a.0)).await
 }
 
 async fn toggle_inner(
@@ -678,8 +683,10 @@ pub(super) async fn pause_queue(
     axum::Extension(who): axum::Extension<crate::auth::Identity>,
     audit: Option<axum::Extension<crate::audit::AuditNote>>,
     Path(name): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    toggle_inner(st, who.tenant, None, name, true, audit.map(|a| a.0)).await
+    let tenant = acting_tenant(&who, &q)?;
+    toggle_inner(st, tenant, None, name, true, audit.map(|a| a.0)).await
 }
 
 pub(super) async fn scoped_pause_queue(
@@ -687,10 +694,12 @@ pub(super) async fn scoped_pause_queue(
     axum::Extension(who): axum::Extension<crate::auth::Identity>,
     audit: Option<axum::Extension<crate::audit::AuditNote>>,
     Path((scope, name)): Path<(String, String)>,
+    Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult<Json<serde_json::Value>> {
+    let tenant = acting_tenant(&who, &q)?;
     toggle_inner(
         st,
-        who.tenant,
+        tenant,
         scoped(Some(scope))?,
         name,
         true,
@@ -704,8 +713,10 @@ pub(super) async fn resume_queue(
     axum::Extension(who): axum::Extension<crate::auth::Identity>,
     audit: Option<axum::Extension<crate::audit::AuditNote>>,
     Path(name): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    toggle_inner(st, who.tenant, None, name, false, audit.map(|a| a.0)).await
+    let tenant = acting_tenant(&who, &q)?;
+    toggle_inner(st, tenant, None, name, false, audit.map(|a| a.0)).await
 }
 
 pub(super) async fn scoped_resume_queue(
@@ -713,10 +724,12 @@ pub(super) async fn scoped_resume_queue(
     axum::Extension(who): axum::Extension<crate::auth::Identity>,
     audit: Option<axum::Extension<crate::audit::AuditNote>>,
     Path((scope, name)): Path<(String, String)>,
+    Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult<Json<serde_json::Value>> {
+    let tenant = acting_tenant(&who, &q)?;
     toggle_inner(
         st,
-        who.tenant,
+        tenant,
         scoped(Some(scope))?,
         name,
         false,
@@ -807,9 +820,11 @@ pub(super) async fn advance_queue(
     axum::Extension(who): axum::Extension<crate::auth::Identity>,
     audit: Option<axum::Extension<crate::audit::AuditNote>>,
     Path(name): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> ApiResult<Json<serde_json::Value>> {
-    advance_inner(st, who.tenant, None, name, body, audit.map(|a| a.0)).await
+    let tenant = acting_tenant(&who, &q)?;
+    advance_inner(st, tenant, None, name, body, audit.map(|a| a.0)).await
 }
 
 pub(super) async fn scoped_advance_queue(
@@ -817,11 +832,13 @@ pub(super) async fn scoped_advance_queue(
     axum::Extension(who): axum::Extension<crate::auth::Identity>,
     audit: Option<axum::Extension<crate::audit::AuditNote>>,
     Path((scope, name)): Path<(String, String)>,
+    Query(q): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> ApiResult<Json<serde_json::Value>> {
+    let tenant = acting_tenant(&who, &q)?;
     advance_inner(
         st,
-        who.tenant,
+        tenant,
         scoped(Some(scope))?,
         name,
         body,
@@ -1470,7 +1487,14 @@ async fn enqueue_tail(
             store
                 .put_with_items(&chunk_ref, encoded, sha, Arc::clone(&items))
                 .await
-                .map_err(store_error)?;
+                .map_err(|e| {
+                    tracing::warn!(queue = %name, error = %e, "queue chunk S3 upload failed");
+                    ApiError::coded(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Code::StoreUnavailable,
+                        "queue chunk storage is temporarily unavailable — retry".into(),
+                    )
+                })?;
             cairn_store::failpoint!("queue::enqueue::after_put", |m| Err(ApiError(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 m.unwrap_or_else(|| "failpoint: queue::enqueue::after_put".to_string()),
@@ -1591,20 +1615,24 @@ pub(super) async fn enqueue_messages(
     State(st): State<AppState>,
     axum::Extension(who): axum::Extension<crate::auth::Identity>,
     Path(name): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<Json<serde_json::Value>> {
-    enqueue_inner(st, who.tenant, None, name, headers, body).await
+    let tenant = acting_tenant(&who, &q)?;
+    enqueue_inner(st, tenant, None, name, headers, body).await
 }
 
 pub(super) async fn scoped_enqueue_messages(
     State(st): State<AppState>,
     axum::Extension(who): axum::Extension<crate::auth::Identity>,
     Path((scope, name)): Path<(String, String)>,
+    Query(q): Query<HashMap<String, String>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<Json<serde_json::Value>> {
-    enqueue_inner(st, who.tenant, scoped(Some(scope))?, name, headers, body).await
+    let tenant = acting_tenant(&who, &q)?;
+    enqueue_inner(st, tenant, scoped(Some(scope))?, name, headers, body).await
 }
 
 // ─────────────────────────────────────────────────────────── Debounce & Singleton inspection/ops
@@ -1613,6 +1641,7 @@ pub(super) async fn scoped_enqueue_messages(
 pub(super) struct DebounceListQuery {
     limit: Option<usize>,
     cursor: Option<String>,
+    tenant: Option<String>,
 }
 
 fn render_debounce_meta(entry: &DebounceMeta) -> serde_json::Value {
@@ -1699,7 +1728,13 @@ pub(super) async fn list_debounce(
     Path(name): Path<String>,
     Query(q): Query<DebounceListQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    debounce_list_inner(st, who.tenant, None, name, q).await
+    let tenant_map: HashMap<String, String> = q
+        .tenant
+        .clone()
+        .map(|t| [("tenant".to_string(), t)].into_iter().collect())
+        .unwrap_or_default();
+    let tenant = acting_tenant(&who, &tenant_map)?;
+    debounce_list_inner(st, tenant, None, name, q).await
 }
 
 pub(super) async fn scoped_list_debounce(
@@ -1708,7 +1743,13 @@ pub(super) async fn scoped_list_debounce(
     Path((scope, name)): Path<(String, String)>,
     Query(q): Query<DebounceListQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    debounce_list_inner(st, who.tenant, scoped(Some(scope))?, name, q).await
+    let tenant_map: HashMap<String, String> = q
+        .tenant
+        .clone()
+        .map(|t| [("tenant".to_string(), t)].into_iter().collect())
+        .unwrap_or_default();
+    let tenant = acting_tenant(&who, &tenant_map)?;
+    debounce_list_inner(st, tenant, scoped(Some(scope))?, name, q).await
 }
 
 async fn debounce_get_inner(
@@ -1747,16 +1788,20 @@ pub(super) async fn get_debounce(
     State(st): State<AppState>,
     axum::Extension(who): axum::Extension<crate::auth::Identity>,
     Path((name, key)): Path<(String, String)>,
+    Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    debounce_get_inner(st, who.tenant, None, name, key).await
+    let tenant = acting_tenant(&who, &q)?;
+    debounce_get_inner(st, tenant, None, name, key).await
 }
 
 pub(super) async fn scoped_get_debounce(
     State(st): State<AppState>,
     axum::Extension(who): axum::Extension<crate::auth::Identity>,
     Path((scope, name, key)): Path<(String, String, String)>,
+    Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    debounce_get_inner(st, who.tenant, scoped(Some(scope))?, name, key).await
+    let tenant = acting_tenant(&who, &q)?;
+    debounce_get_inner(st, tenant, scoped(Some(scope))?, name, key).await
 }
 
 async fn debounce_flush_inner(
@@ -1814,8 +1859,10 @@ pub(super) async fn flush_debounce(
     axum::Extension(who): axum::Extension<crate::auth::Identity>,
     audit: Option<axum::Extension<crate::audit::AuditNote>>,
     Path((name, key)): Path<(String, String)>,
+    Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
-    debounce_flush_inner(st, who.tenant, None, name, key, audit.map(|a| a.0)).await
+    let tenant = acting_tenant(&who, &q)?;
+    debounce_flush_inner(st, tenant, None, name, key, audit.map(|a| a.0)).await
 }
 
 pub(super) async fn scoped_flush_debounce(
@@ -1823,10 +1870,12 @@ pub(super) async fn scoped_flush_debounce(
     axum::Extension(who): axum::Extension<crate::auth::Identity>,
     audit: Option<axum::Extension<crate::audit::AuditNote>>,
     Path((scope, name, key)): Path<(String, String, String)>,
+    Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
+    let tenant = acting_tenant(&who, &q)?;
     debounce_flush_inner(
         st,
-        who.tenant,
+        tenant,
         scoped(Some(scope))?,
         name,
         key,
@@ -1890,8 +1939,10 @@ pub(super) async fn delete_debounce(
     axum::Extension(who): axum::Extension<crate::auth::Identity>,
     audit: Option<axum::Extension<crate::audit::AuditNote>>,
     Path((name, key)): Path<(String, String)>,
+    Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult<StatusCode> {
-    debounce_delete_inner(st, who.tenant, None, name, key, audit.map(|a| a.0)).await
+    let tenant = acting_tenant(&who, &q)?;
+    debounce_delete_inner(st, tenant, None, name, key, audit.map(|a| a.0)).await
 }
 
 pub(super) async fn scoped_delete_debounce(
@@ -1899,10 +1950,12 @@ pub(super) async fn scoped_delete_debounce(
     axum::Extension(who): axum::Extension<crate::auth::Identity>,
     audit: Option<axum::Extension<crate::audit::AuditNote>>,
     Path((scope, name, key)): Path<(String, String, String)>,
+    Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult<StatusCode> {
+    let tenant = acting_tenant(&who, &q)?;
     debounce_delete_inner(
         st,
-        who.tenant,
+        tenant,
         scoped(Some(scope))?,
         name,
         key,
@@ -1915,13 +1968,15 @@ pub(super) async fn scoped_get_singleton(
     State(st): State<AppState>,
     axum::Extension(who): axum::Extension<crate::auth::Identity>,
     Path((scope, name, key)): Path<(String, String, String)>,
+    Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult<Json<serde_json::Value>> {
+    let tenant = acting_tenant(&who, &q)?;
     check_name(&name)?;
     let sc = scoped(Some(scope))?;
-    let id = cairn_store::queue_id(&who.tenant, sc.as_ref(), &name);
+    let id = cairn_store::queue_id(&tenant, sc.as_ref(), &name);
     match ask(
         &st,
-        &who.tenant,
+        &tenant,
         sc.as_ref(),
         &name,
         QueueOp::SingletonGet {

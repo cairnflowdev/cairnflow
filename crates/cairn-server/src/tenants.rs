@@ -678,6 +678,15 @@ impl TenantSettings {
         let Ok(mut tat) = self.deploy_tat.lock() else {
             return Ok(());
         };
+        const MAX_DEPLOY_TAT_ENTRIES: usize = 4_096;
+        if tat.len() >= MAX_DEPLOY_TAT_ENTRIES && !tat.contains_key(tenant) {
+            tat.retain(|_, v| *v > now_ms);
+            if tat.len() >= MAX_DEPLOY_TAT_ENTRIES {
+                if let Some(oldest) = tat.iter().min_by_key(|(_, v)| **v).map(|(k, _)| k.clone()) {
+                    tat.remove(&oldest);
+                }
+            }
+        }
         let t = tat.get(tenant).copied().unwrap_or(0).max(now_ms);
         if t.saturating_sub(tolerance) > now_ms {
             return Err(t - tolerance - now_ms);

@@ -51,6 +51,33 @@ pub(super) const MERGE_FANOUT: usize = 4;
 /// Size cap of one merged segment: never GET/PUT more than this within one turn.
 pub(super) const MERGE_MAX: u64 = 16 << 20;
 
+/// Byte threshold above which SHA-256 hashing is offloaded to `spawn_blocking`
+/// outside the engine lock (`Lease::released`) so multi-megabyte values never
+/// stall the single-threaded engine actor.
+const SHA256_OFFLOAD_BYTES: usize = 64 << 10;
+
+/// Computes SHA-256 of `bytes`, releasing the engine and offloading to
+/// `spawn_blocking` when `bytes.len() >= SHA256_OFFLOAD_BYTES`.
+async fn sha256_off_engine(engine: &mut Lease, bytes: Bytes) -> [u8; 32] {
+    if bytes.len() < SHA256_OFFLOAD_BYTES {
+        return cairn_store::artifact::sha256(&bytes);
+    }
+    engine
+        .released(async move |_: &Released| sha256_blocking(bytes).await)
+        .await
+}
+
+/// Computes SHA-256 of `bytes`, offloading to `spawn_blocking` when `>= 64 KiB`
+/// (callable when already inside `Lease::released`).
+async fn sha256_blocking(bytes: Bytes) -> [u8; 32] {
+    if bytes.len() < SHA256_OFFLOAD_BYTES {
+        return cairn_store::artifact::sha256(&bytes);
+    }
+    tokio::task::spawn_blocking(move || cairn_store::artifact::sha256(&bytes))
+        .await
+        .expect("sha256 blocking task panicked")
+}
+
 /// The tier of a segment: `⌊log_W(max(len, seal) / seal)⌋`, `W` = [`MERGE_FANOUT`].
 fn tier(len: u64, seal: u64) -> u32 {
     let w = MERGE_FANOUT as u64;
@@ -231,7 +258,9 @@ pub(super) async fn seal_frame(
             let mut off = 0usize;
             for r in &old {
                 let end = off.saturating_add(r.len as usize);
-                if end > full.len() || cairn_store::artifact::sha256(&full[off..end]) != r.sha {
+                if end > full.len()
+                    || sha256_off_engine(engine, full.slice(off..end)).await != r.sha
+                {
                     break;
                 }
                 refs.push(SegmentRef {
@@ -386,14 +415,20 @@ async fn merge_into(
                         gen: r.gen,
                     };
                     let st: &ValueStore = store;
+                    let want_len = r.len;
+                    let want_sha = r.sha256;
                     engine
-                        .released(async |_: &Released| st.get(&seg).await)
-                        .await
-                        .ok()
-                        .flatten()
-                        .filter(|b| {
-                            b.len() as u64 == r.len && cairn_store::artifact::sha256(b) == r.sha256
+                        .released(async |_: &Released| {
+                            let Some(b) = st.get(&seg).await.ok().flatten() else {
+                                return None;
+                            };
+                            if b.len() as u64 != want_len {
+                                return None;
+                            }
+                            let got_sha = sha256_blocking(b.clone()).await;
+                            (got_sha == want_sha).then_some(b)
                         })
+                        .await
                 }
             };
             let Some(b) = got else {
@@ -423,7 +458,7 @@ async fn put_sealed(
     (pk, owner): (cairn_store::PartitionKey, cairn_store::value::Owner),
     bytes: Bytes,
 ) -> Result<SegmentRef> {
-    let sha = cairn_store::artifact::sha256(&bytes);
+    let sha = sha256_off_engine(engine, bytes.clone()).await;
     let deadline = engine.artifact_put_deadline();
     for round in 0..PUT_ROUNDS {
         let seg = Segment {
@@ -610,9 +645,11 @@ pub(super) async fn deliver_output(
     let (pk, owner) = cairn_engine::output_owner(&target, caller);
     let st: &ValueStore = &store;
     let tenant = target.tenant.clone();
+    let clock = std::sync::Arc::clone(engine.clock());
+    let deadline = engine.artifact_put_deadline();
     let (value, fresh) = engine
         .released(async |_: &Released| {
-            crate::value_output::copy(st, &o, (&tenant, pk, owner)).await
+            crate::value_output::copy(st, &o, (&tenant, pk, owner), clock.as_ref(), deadline).await
         })
         .await
         .map_err(|e| store_err(e.into()))?;
@@ -639,6 +676,7 @@ pub(super) async fn prepare_down(
     inv: &Invocation,
     msgs: &mut Vec<Message>,
     down: Down,
+    min_ttl: Option<std::time::Duration>,
 ) -> Result<()> {
     if wire_version < crate::discovery::WIRE_SEGMENTED || !urls.sends_refs() {
         return assemble(engine, inv, msgs).await;
@@ -657,7 +695,10 @@ pub(super) async fn prepare_down(
     let batch: &[Message] = msgs;
     // Signing may need credentials from the network (IMDS) ⇒ outside the engine (D16).
     let signed = engine
-        .released(async |_: &Released| urls.for_messages(&tenant, pk, owner, batch, now).await)
+        .released(async |_: &Released| {
+            urls.for_messages_with_ttl(&tenant, pk, owner, batch, now, min_ttl)
+                .await
+        })
         .await
         .map_err(|e| store_err(cairn_store::StoreError::Io(e)))?;
     match down {
@@ -721,13 +762,22 @@ pub(super) async fn assemble(
                     gen: r.gen,
                 };
                 let st: &ValueStore = &store;
+                let want_len = r.len;
+                let want_sha = r.sha256;
                 let got = engine
-                    .released(async |_: &Released| st.get(&seg).await)
+                    .released(async |_: &Released| -> cairn_store::Result<Option<Bytes>> {
+                        let Some(b) = st.get(&seg).await? else {
+                            return Ok(None);
+                        };
+                        if b.len() as u64 != want_len {
+                            return Ok(None);
+                        }
+                        let got_sha = sha256_blocking(b.clone()).await;
+                        Ok((got_sha == want_sha).then_some(b))
+                    })
                     .await
                     .map_err(store_err)?;
-                let Some(b) = got.filter(|b| {
-                    b.len() as u64 == r.len && cairn_store::artifact::sha256(b) == r.sha256
-                }) else {
+                let Some(b) = got else {
                     return Err(store_err(cairn_store::StoreError::Io(format!(
                         "value: segment {} missing or corrupt",
                         st.path(&seg)

@@ -106,45 +106,78 @@ pub async fn assemble(
     Ok(full.freeze())
 }
 
+/// Maximum COPY PUT attempts when a slow store exceeds `T_put` (mirrors `turn/values.rs`).
+const COPY_PUT_ROUNDS: usize = 3;
+
 /// Copy every segment of `o` to the receiver's `(tenant, pk, owner)` under a new
 /// `gen`. Returns the new value (new refs + the same tail) and the `(sha, gen)` just PUT —
 /// the list the engine receives through `stage_copied`.
+///
+/// Enforces the `T_put` deadline (`deadline`, measured via `clock`) across the COPY batch:
+/// if a segment PUT exceeds `deadline` (meaning the object could be older than the orphan
+/// sweep's `min_age` before commit), abandons that object and retries under a fresh `gen`
+/// up to [`COPY_PUT_ROUNDS`] times.
 pub async fn copy(
     values: &ValueStore,
     o: &SegmentedOutput,
     to: (&TenantId, PartitionKey, Owner),
+    clock: &dyn cairn_store::clock::Clock,
+    deadline: std::time::Duration,
 ) -> Result<(Logical, Vec<([u8; 32], u64)>), OutputError> {
     let (tenant, pk, owner) = to;
-    let mut refs = Vec::with_capacity(o.refs().len());
-    let mut fresh = Vec::with_capacity(o.refs().len());
+    let mut fetched = Vec::with_capacity(o.refs().len());
     for r in o.refs() {
-        let bytes = fetch(values, o, r).await?;
-        let seg = Segment {
-            tenant: tenant.as_str().to_string(),
-            pk,
-            owner,
-            sha: r.sha256,
-            gen: fresh_gen(),
-        };
-        values.put(&seg, bytes).await.map_err(OutputError::Store)?;
-        crate::metrics::agent::bump(&crate::metrics::agent::VALUE_COPIES);
-        refs.push(SegmentRef {
-            sha256: r.sha256,
-            len: r.len,
-            gen: seg.gen,
-        });
-        fresh.push((seg.sha, seg.gen));
+        fetched.push((r, fetch(values, o, r).await?));
     }
-    // The gap "the COPY is durable, the receiver's completion has not committed" (AP-1).
-    cairn_store::failpoint!("value::copy_after_put", err);
-    Ok((
-        Logical::Segmented {
-            refs,
-            tail: o.tail().clone(),
-            len: o.len(),
-        },
-        fresh,
-    ))
+    for round in 0..COPY_PUT_ROUNDS {
+        let started = clock.mono();
+        let mut refs = Vec::with_capacity(fetched.len());
+        let mut fresh = Vec::with_capacity(fetched.len());
+        let mut timed_out = false;
+        for (r, bytes) in &fetched {
+            let seg = Segment {
+                tenant: tenant.as_str().to_string(),
+                pk,
+                owner,
+                sha: r.sha256,
+                gen: fresh_gen(),
+            };
+            values
+                .put(&seg, bytes.clone())
+                .await
+                .map_err(OutputError::Store)?;
+            crate::metrics::agent::bump(&crate::metrics::agent::VALUE_COPIES);
+            refs.push(SegmentRef {
+                sha256: r.sha256,
+                len: r.len,
+                gen: seg.gen,
+            });
+            fresh.push((seg.sha, seg.gen));
+            if clock.mono().saturating_duration_since(started) > deadline {
+                timed_out = true;
+                break;
+            }
+        }
+        if !timed_out {
+            // The gap "the COPY is durable, the receiver's completion has not committed" (AP-1).
+            cairn_store::failpoint!("value::copy_after_put", err);
+            return Ok((
+                Logical::Segmented {
+                    refs,
+                    tail: o.tail().clone(),
+                    len: o.len(),
+                },
+                fresh,
+            ));
+        }
+        tracing::debug!(
+            round,
+            "value_output: T_put exceeded during COPY — retrying with fresh gen"
+        );
+    }
+    Err(OutputError::Store(StoreError::Io(format!(
+        "value_output: all {COPY_PUT_ROUNDS} COPY rounds exceeded T_put {deadline:?} — next attempt"
+    ))))
 }
 
 fn fresh_gen() -> u64 {

@@ -348,37 +348,50 @@ impl Flusher {
     }
 }
 
+/// Maximum concurrent object-store PUTs/GETs during metering flush and range reads.
+const METERING_CONCURRENCY: usize = 16;
+
 /// Flushes this process's numbers: one object per `(tenant, hour)` changed
-/// since last time. Keeps the two most recent hours in RAM (the previous hour
-/// can still receive late numbers from a turn straddling the hour boundary);
-/// older ones get one last flush and are dropped.
+/// since last time (in parallel up to [`METERING_CONCURRENCY`]). Keeps the two
+/// most recent hours in RAM (the previous hour can still receive late numbers
+/// from a turn straddling the hour boundary); older ones get one last flush and
+/// are dropped.
 pub async fn flush(
     store: &Arc<dyn ObjectStore>,
     prefix: &Path,
     node: &str,
     last: &mut BTreeMap<(String, String), Usage>,
 ) {
+    use futures::stream::{self, StreamExt as _};
     let now = snapshot();
     let hour = hour_now();
-    for ((tenant, h), usage) in &now {
-        if last.get(&(tenant.clone(), h.clone())) == Some(usage) {
-            continue;
-        }
-        let path = Path::from(format!(
-            "{}/{tenant}/{h}/{}.{}",
-            dir(prefix),
-            segment(node),
-            boot_id()
-        ));
-        let body = serde_json::to_vec(usage).unwrap_or_default();
-        match store.put(&path, PutPayload::from(body)).await {
-            Ok(_) => {
-                last.insert((tenant.clone(), h.clone()), usage.clone());
+    let base_dir = dir(prefix);
+    let node_seg = segment(node);
+    let boot = boot_id();
+    let dirty: Vec<(String, String, Usage)> = now
+        .into_iter()
+        .filter(|(k, u)| last.get(k) != Some(u))
+        .map(|((tenant, h), u)| (tenant, h, u))
+        .collect();
+    let results: Vec<_> = stream::iter(dirty.into_iter().map(|(tenant, h, usage)| {
+        let store = Arc::clone(store);
+        let path = Path::from(format!("{base_dir}/{tenant}/{h}/{node_seg}.{boot}"));
+        async move {
+            let body = serde_json::to_vec(&usage).unwrap_or_default();
+            match store.put(&path, PutPayload::from(body)).await {
+                Ok(_) => Some((tenant, h, usage)),
+                Err(e) => {
+                    tracing::debug!(tenant, hour = %h, error = %e, "metering flush failed, next tick retries");
+                    None
+                }
             }
-            Err(e) => {
-                tracing::debug!(tenant, hour = %h, error = %e, "metering flush failed, next tick retries")
-            }
         }
+    }))
+    .buffer_unordered(METERING_CONCURRENCY)
+    .collect()
+    .await;
+    for done in results.into_iter().flatten() {
+        last.insert((done.0, done.1), done.2);
     }
     // Drop hours already flushed and older than the previous hour.
     let keep_from = {
@@ -405,17 +418,24 @@ pub async fn read(
     tenant: &str,
     hour: &str,
 ) -> Result<Usage, String> {
+    use futures::stream::{self, StreamExt as _};
     let dir = Path::from(format!("{}/{tenant}/{hour}", dir(prefix)));
-    let mut total = Usage::default();
     let listed = list(store, &dir).await?;
-    for loc in listed {
-        if let Ok(got) = store.get(&loc).await {
-            if let Ok(b) = got.bytes().await {
-                if let Ok(u) = serde_json::from_slice::<Usage>(&b) {
-                    total.add(&u);
-                }
-            }
+    let parts: Vec<Usage> = stream::iter(listed.into_iter().map(|loc| {
+        let store = Arc::clone(store);
+        async move {
+            let got = store.get(&loc).await.ok()?;
+            let b = got.bytes().await.ok()?;
+            serde_json::from_slice::<Usage>(&b).ok()
         }
+    }))
+    .buffer_unordered(METERING_CONCURRENCY)
+    .filter_map(|u| async move { u })
+    .collect()
+    .await;
+    let mut total = Usage::default();
+    for u in &parts {
+        total.add(u);
     }
     Ok(total)
 }
@@ -466,7 +486,10 @@ pub async fn read_range(
     from: &str,
     to: &str,
 ) -> Result<Vec<(String, Usage)>, String> {
-    use futures::TryStreamExt;
+    use futures::{
+        stream::{self, StreamExt as _},
+        TryStreamExt,
+    };
     let base = format!("{}/{tenant}", dir(prefix));
     let dir_path = Path::from(base.clone());
     // Every object of hour `from` has a name > `<base>/<from>` (plus `/node.boot`).
@@ -476,28 +499,38 @@ pub async fn read_range(
         .try_collect()
         .await
         .map_err(|e| e.to_string())?;
-    let mut by_hour: BTreeMap<String, Usage> = BTreeMap::new();
-    for meta in listed {
-        let rel = meta
-            .location
-            .as_ref()
-            .strip_prefix(dir_path.as_ref())
-            .map(|r| r.trim_start_matches('/'))
-            .unwrap_or_default();
-        let Some(hour) = rel.split('/').next().filter(|h| hour_index(h).is_some()) else {
-            continue;
-        };
-        if hour < from || hour > to {
-            continue;
-        }
-        let hour = hour.to_string();
-        if let Ok(got) = store.get(&meta.location).await {
-            if let Ok(b) = got.bytes().await {
-                if let Ok(u) = serde_json::from_slice::<Usage>(&b) {
-                    by_hour.entry(hour).or_default().add(&u);
-                }
+    let targets: Vec<(String, Path)> = listed
+        .into_iter()
+        .filter_map(|meta| {
+            let rel = meta
+                .location
+                .as_ref()
+                .strip_prefix(dir_path.as_ref())
+                .map(|r| r.trim_start_matches('/'))
+                .unwrap_or_default();
+            let hour = rel.split('/').next().filter(|h| hour_index(h).is_some())?;
+            if hour < from || hour > to {
+                return None;
             }
+            Some((hour.to_string(), meta.location))
+        })
+        .collect();
+    let fetched: Vec<(String, Usage)> = stream::iter(targets.into_iter().map(|(hour, loc)| {
+        let store = Arc::clone(store);
+        async move {
+            let got = store.get(&loc).await.ok()?;
+            let b = got.bytes().await.ok()?;
+            let u = serde_json::from_slice::<Usage>(&b).ok()?;
+            Some((hour, u))
         }
+    }))
+    .buffer_unordered(METERING_CONCURRENCY)
+    .filter_map(|x| async move { x })
+    .collect()
+    .await;
+    let mut by_hour: BTreeMap<String, Usage> = BTreeMap::new();
+    for (hour, u) in fetched {
+        by_hour.entry(hour).or_default().add(&u);
     }
     Ok(by_hour.into_iter().collect())
 }
