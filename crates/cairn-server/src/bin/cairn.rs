@@ -27,7 +27,7 @@ const DEFAULT_SERVER: &str = "http://127.0.0.1:8080";
 
 fn usage() -> ! {
     eprintln!(
-        "cairn [--server URL] [--token KEY] [--json] <command>\n\
+        "cairn [--server URL] [--token KEY] [--json] [--no-follow-leader] <command>\n\
          \n\
          Commands:\n\
          \x20 dev [--port 8080] [--host 127.0.0.1] start a local dev server + Console UI (/ui/)\n\
@@ -36,10 +36,12 @@ fn usage() -> ! {
          \x20 register <uri>                       register an SDK deployment\n\
          \x20 deployments                          registered deployments (id, revision)\n\
          \x20 deployments rm <id>                  remove a deployment that is no longer a revision\n\
+         \x20 workers [--all-nodes] [--pool P]     list connected pull-mode workers\n\
          \x20 revision <service> <id> [--expect ID] move a service's revision (rollback)\n\
          \x20 services                             callable services and handlers\n\
          \x20 invoke <service> <handler>           call a service\n\
          \x20        [--key K] [--input DATA]      DATA is the body; `-` reads stdin\n\
+         \x20        [--send]                      fire-and-forget (/send); returns invocation id\n\
          \x20        [--scope S] [--limit-key L]   flow control; a limit key needs a scope\n\
          \x20 status <id>                          status of one invocation\n\
          \x20 journal <id>                         journal of an invocation\n\
@@ -110,6 +112,7 @@ fn usage() -> ! {
          \n\
          --server defaults to CAIRNFLOW_SERVER, then {DEFAULT_SERVER}\n\
          --token API key (sent as `Authorization: Bearer`), defaults to CAIRNFLOW_TOKEN\n\
+         --no-follow-leader disables automatic 503 leader redirects\n\
          --json prints the API's raw JSON instead of a table"
     );
     std::process::exit(2);
@@ -118,9 +121,41 @@ fn usage() -> ! {
 struct Cli {
     server: String,
     json: bool,
+    follow_leader: bool,
     client: reqwest::Client,
     /// API key — every route except `/health` requires it when the cluster has auth on.
     token: Option<String>,
+}
+
+/// Validates a `leader` URL returned in a `503` response before forwarding the bearer token.
+/// Blocks scheme downgrade (`https` -> `http`), non-HTTP(S) schemes, userinfo, and query/fragment.
+fn safe_leader_url(origin: &str, candidate: &str) -> Option<String> {
+    let orig = reqwest::Url::parse(origin).ok()?;
+    let cand = reqwest::Url::parse(candidate.trim()).ok()?;
+    let scheme = cand.scheme();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    if orig.scheme() == "https" && scheme != "https" {
+        return None;
+    }
+    if !cand.username().is_empty() || cand.password().is_some() {
+        return None;
+    }
+    if cand.query().is_some() || cand.fragment().is_some() {
+        return None;
+    }
+    let host = cand.host_str()?;
+    let mut out = format!("{scheme}://{host}");
+    if let Some(port) = cand.port() {
+        out.push(':');
+        out.push_str(&port.to_string());
+    }
+    let path = cand.path().trim_end_matches('/');
+    if !path.is_empty() {
+        out.push_str(path);
+    }
+    Some(out)
 }
 
 #[derive(Debug)]
@@ -174,10 +209,12 @@ impl Cli {
             let resp = req.send().await?;
             let status = resp.status();
             let text = resp.text().await?;
-            if status == reqwest::StatusCode::SERVICE_UNAVAILABLE && hop == 0 {
+            if self.follow_leader && status == reqwest::StatusCode::SERVICE_UNAVAILABLE && hop == 0
+            {
                 if let Some(leader) = serde_json::from_str::<Value>(&text)
                     .ok()
                     .and_then(|v| v.get("leader")?.as_str().map(String::from))
+                    .and_then(|cand| safe_leader_url(&self.server, &cand))
                 {
                     base = leader;
                     continue;
@@ -390,12 +427,72 @@ fn render_services(v: &Value) -> String {
         .join("\n")
 }
 
+fn render_workers(v: &Value, pool_filter: Option<&str>) -> String {
+    let rows: Vec<&Value> = v
+        .get("workers")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter(|w| pool_filter.is_none_or(|p| s(w, "pool") == p))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut lines = Vec::new();
+    if v.get("partial").and_then(Value::as_bool) == Some(true) {
+        let missing = v
+            .get("missing")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        lines.push(format!(
+            "warning: partial response; missing nodes: {missing}"
+        ));
+    }
+    if rows.is_empty() {
+        lines.push("(no pull workers connected)".into());
+        return lines.join("\n");
+    }
+    for w in rows {
+        let rev_part = w
+            .get("revision")
+            .and_then(Value::as_str)
+            .filter(|r| !r.is_empty())
+            .map(|r| format!("  rev={r}"))
+            .unwrap_or_default();
+        let warn = if w.get("attachedToNonCurrent").and_then(Value::as_bool) == Some(true) {
+            "  [non-current]"
+        } else {
+            ""
+        };
+        lines.push(format!(
+            "{}  {}  node={}  dep={}{}  inflight={}/{}{}",
+            s(w, "pool"),
+            s(w, "workerId"),
+            s(w, "node"),
+            s(w, "deploymentId"),
+            rev_part,
+            n(w, "inflight"),
+            n(w, "maxConcurrency"),
+            warn,
+        ));
+    }
+    lines.join("\n")
+}
+
 fn render_invoke(v: &Value) -> String {
     let id = s(v, "id");
     match s(v, "status") {
         "completed" => format!("completed  {id}\n{}", s(v, "output")),
         "waiting" => {
             format!("waiting    {id}\n(waiting on a timer or call: see `cairn status {id}`)")
+        }
+        "accepted" | "pending" | "running" => {
+            format!("{}  {id}", s(v, "status"))
         }
         other => format!(
             "{other}  {id}\ncode {}: {}",
@@ -1301,6 +1398,7 @@ async fn run() -> Result<()> {
         None => std::env::var("CAIRNFLOW_SERVER").unwrap_or_else(|_| DEFAULT_SERVER.into()),
     };
     let json = take_switch(&mut args, "--json");
+    let no_follow_leader = take_switch(&mut args, "--no-follow-leader");
     let token = match take_flag(&mut args, "--token")? {
         Some(t) => Some(t),
         None => std::env::var("CAIRNFLOW_TOKEN")
@@ -1310,6 +1408,7 @@ async fn run() -> Result<()> {
     let cli = Cli {
         server: server.trim_end_matches('/').to_string(),
         json,
+        follow_leader: !no_follow_leader,
         client: reqwest::Client::new(),
         token,
     };
@@ -1352,6 +1451,18 @@ async fn run() -> Result<()> {
             let (st, text) = cli.get("/deployments").await?;
             emit(&cli, st, &text, render_deployments)
         }
+        "workers" => {
+            let all_nodes = take_switch(&mut args, "--all-nodes");
+            let pool = take_flag(&mut args, "--pool")?;
+            reject_remaining(&args)?;
+            let path = if all_nodes {
+                "/workers?scope=cluster"
+            } else {
+                "/workers"
+            };
+            let (st, text) = cli.get(path).await?;
+            emit(&cli, st, &text, |v| render_workers(v, pool.as_deref()))
+        }
         "revision" => {
             if args.len() < 2 {
                 usage();
@@ -1392,6 +1503,8 @@ async fn run() -> Result<()> {
             };
             let scope = take_flag(&mut rest, "--scope")?;
             let limit_key = take_flag(&mut rest, "--limit-key")?;
+            let send = take_switch(&mut rest, "--send");
+            reject_remaining(&rest)?;
             // Caught here instead of letting the ingress return `400`: the person typing
             // the command has the screen in front of them, and a round trip to learn they
             // forgot `--scope` is a wasted round trip.
@@ -1402,9 +1515,10 @@ async fn run() -> Result<()> {
                         .into(),
                 ));
             }
+            let verb = if send { "send" } else { "invoke" };
             let base = match &scope {
-                Some(sc) => format!("/scope/{sc}/invoke/{service}/{handler}"),
-                None => format!("/invoke/{service}/{handler}"),
+                Some(sc) => format!("/scope/{sc}/{verb}/{service}/{handler}"),
+                None => format!("/{verb}/{service}/{handler}"),
             };
             let mut qs = Vec::new();
             if let Some(k) = &key {
@@ -2626,5 +2740,80 @@ mod tests {
         let mut typo = vec!["--ephemral".into()];
         let err = parse_dev_options(&mut typo).unwrap_err();
         assert!(err.0.contains("unknown flag: --ephemral"), "{}", err.0);
+    }
+
+    #[test]
+    fn safe_leader_url_blocks_downgrade_userinfo_and_query() {
+        assert_eq!(
+            safe_leader_url(
+                "https://node-a.example:8080",
+                "https://node-b.example:8080/"
+            ),
+            Some("https://node-b.example:8080".into())
+        );
+        assert_eq!(
+            safe_leader_url("http://127.0.0.1:8080", "http://127.0.0.1:8082"),
+            Some("http://127.0.0.1:8082".into())
+        );
+        // Must block HTTPS -> HTTP downgrade to prevent bearer token exfiltration.
+        assert_eq!(
+            safe_leader_url("https://node-a.example", "http://evil.example"),
+            None
+        );
+        assert_eq!(
+            safe_leader_url("http://node-a.example", "https://user:pass@node-b.example"),
+            None
+        );
+        assert_eq!(
+            safe_leader_url("http://node-a.example", "http://node-b.example?x=1"),
+            None
+        );
+        assert_eq!(
+            safe_leader_url("http://node-a.example", "file:///etc/passwd"),
+            None
+        );
+    }
+
+    #[test]
+    fn render_workers_formats_rows_and_pool_filter() {
+        let payload = serde_json::json!({
+            "scope": "cluster",
+            "partial": false,
+            "missing": [],
+            "workers": [
+                {
+                    "workerId": "w-1",
+                    "node": "n1",
+                    "pool": "orders",
+                    "deploymentId": "dep_1",
+                    "revision": "sha-123",
+                    "inflight": 2,
+                    "maxConcurrency": 100,
+                    "attachedToNonCurrent": false
+                },
+                {
+                    "workerId": "w-2",
+                    "node": "n2",
+                    "pool": "billing",
+                    "deploymentId": "dep_2",
+                    "inflight": 0,
+                    "maxConcurrency": 50,
+                    "attachedToNonCurrent": true
+                }
+            ]
+        });
+        let all = render_workers(&payload, None);
+        assert!(
+            all.contains("orders  w-1  node=n1  dep=dep_1  rev=sha-123  inflight=2/100"),
+            "{all}"
+        );
+        assert!(
+            all.contains("billing  w-2  node=n2  dep=dep_2  inflight=0/50  [non-current]"),
+            "{all}"
+        );
+
+        let only_orders = render_workers(&payload, Some("orders"));
+        assert!(only_orders.contains("orders  w-1"));
+        assert!(!only_orders.contains("billing"));
     }
 }
