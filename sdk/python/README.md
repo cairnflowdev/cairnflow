@@ -4,13 +4,12 @@ The Python SDK for Cairnflow. It implements [`docs/protocol-v1.md`](https://gith
 on the side of whoever writes the code, and passes every trace of the language-neutral
 conformance suite in [`conformance/`](https://github.com/cairnflowdev/cairnflow/tree/main/conformance) byte for byte.
 
-**No runtime dependencies.** The protocol surface is small and fixed, so the codec, the state
-machine, the HTTP/1.1 server, the client and Ed25519 verification are all standard library.
-Two optional extras:
+**Minimal dependencies.** The codec, state machine, HTTP/1.1 server, client, and Ed25519
+verification are all standard library; only pure-Python `h2` is installed by default so
+`BIDI_STREAM` and pull-mode workers work out of the box. One optional extra:
 
 | Extra | Adds | Needed for |
 |---|---|---|
-| `cairnflow[bidi]` | `h2` | `BIDI_STREAM` (h2c with prior knowledge, same port as HTTP/1.1) |
 | `cairnflow[crypto]` | `cryptography` | faster request-identity verification (a pure-Python Ed25519 is built in) |
 
 Python ≥ 3.11.

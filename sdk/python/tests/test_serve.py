@@ -72,5 +72,25 @@ class UnreadBodyTest(unittest.IsolatedAsyncioTestCase):
             writer.close()
 
 
+class SlowlorisTimeoutTest(unittest.IsolatedAsyncioTestCase):
+    async def test_slow_headers_timed_out(self) -> None:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            server = await start(Endpoint([svc]), port=0, head_timeout=0.12)
+        port = server.sockets[0].getsockname()[1]
+        try:
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            try:
+                writer.write(b"GET /discover HTTP/1.1\r\n")
+                await writer.drain()
+                status, _ = await asyncio.wait_for(_status_and_head(reader), 2.0)
+                self.assertEqual(status, 408)
+            finally:
+                writer.close()
+        finally:
+            server.close()
+            await server.wait_closed()
+
+
 if __name__ == "__main__":
     unittest.main()
