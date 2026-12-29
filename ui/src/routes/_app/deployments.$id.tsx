@@ -15,7 +15,7 @@ import { QueryError } from "@/components/cairn/query-state";
 import { RoleGate } from "@/components/cairn/role-gate";
 import { Skeleton } from "@/components/cairn/skeleton";
 import { Time } from "@/components/cairn/time";
-import { DeploymentState } from "@/components/deploy/state";
+import { DeploymentState, PullWorkerBadge } from "@/components/deploy/state";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { useToast } from "@/components/ui/toast";
 import { ApiError, ok, rest } from "@/data/api";
@@ -37,6 +37,15 @@ function Deployment() {
     queryFn: () =>
       ok(rest.GET("/deployments/{deploymentId}", { params: { path: { deploymentId: id } } })),
   });
+  const isPull = q.data?.endpoint.startsWith("pull://") ?? false;
+  const workers = useQuery({
+    queryKey: ["workers", "cluster"],
+    queryFn: () => ok(rest.GET("/workers", { params: { query: { scope: "cluster" } } })),
+    enabled: isPull,
+    retry: false,
+    refetchInterval: 5_000,
+  });
+  const onlineWorkers = (workers.data?.workers ?? []).filter((w) => w.deploymentId === id);
   const remove = useMutation({
     mutationFn: () =>
       ok(rest.DELETE("/deployments/{deploymentId}", { params: { path: { deploymentId: id } } })),
@@ -110,6 +119,21 @@ function Deployment() {
         <dl className="grid grid-cols-[auto_1fr] gap-x-6 gap-y-2">
           <dt className="text-muted-foreground">{m.deployment_endpoint()}</dt>
           <dd className="font-mono break-all">{q.data.endpoint}</dd>
+          {isPull && workers.data ? (
+            <>
+              <dt className="text-muted-foreground">{m.deployment_workers()}</dt>
+              <dd className="flex flex-wrap items-center gap-2">
+                <PullWorkerBadge count={onlineWorkers.length} />
+                {onlineWorkers.length > 0 ? (
+                  <span className="font-mono text-xs text-muted-foreground">
+                    {onlineWorkers
+                      .map((w) => (w.revision ? `${w.workerId} (${w.revision})` : w.workerId))
+                      .join(", ")}
+                  </span>
+                ) : null}
+              </dd>
+            </>
+          ) : null}
           <dt className="text-muted-foreground">{m.deployment_mode()}</dt>
           <dd>
             {q.data.protocolMode} · v{q.data.wireVersion}

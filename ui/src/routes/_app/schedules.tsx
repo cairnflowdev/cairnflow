@@ -34,6 +34,9 @@ export const Route = createFileRoute("/_app/schedules")({ component: Schedules }
 
 type Schedule = components["schemas"]["Schedule"];
 
+/** Unique row key: scoped schedules can share a name across different scopes. */
+const scheduleRowKey = (s: Schedule) => (s.scope ? `${s.scope}:${s.name}` : s.name);
+
 /** Most recent run — `last` has at most 10 entries, newest last. */
 const latest = (s: Schedule) => s.last.at(-1);
 
@@ -53,10 +56,24 @@ function Schedules() {
   const [confirm, setConfirm] = useState<{ kind: "trigger" | "delete"; s: Schedule } | null>(null);
   const done = async () => qc.invalidateQueries({ queryKey: ["schedules"] });
   const pause = useMutation({
-    mutationFn: (s: Schedule) =>
-      s.paused
+    mutationFn: (s: Schedule) => {
+      if (s.scope) {
+        return s.paused
+          ? ok(
+              rest.POST("/scope/{scope}/schedules/{name}/resume", {
+                params: { path: { scope: s.scope, name: s.name } },
+              }),
+            )
+          : ok(
+              rest.POST("/scope/{scope}/schedules/{name}/pause", {
+                params: { path: { scope: s.scope, name: s.name } },
+              }),
+            );
+      }
+      return s.paused
         ? ok(rest.POST("/schedules/{name}/resume", { params: { path: { name: s.name } } }))
-        : ok(rest.POST("/schedules/{name}/pause", { params: { path: { name: s.name } } })),
+        : ok(rest.POST("/schedules/{name}/pause", { params: { path: { name: s.name } } }));
+    },
     onSuccess: async (s) => {
       toast.add({
         title: s.paused
@@ -69,10 +86,24 @@ function Schedules() {
       toast.add({ title: m.action_failed(), description: actionError(e), type: "error" }),
   });
   const act = useMutation({
-    mutationFn: async (c: { kind: "trigger" | "delete"; s: Schedule }) =>
-      c.kind === "trigger"
+    mutationFn: async (c: { kind: "trigger" | "delete"; s: Schedule }) => {
+      if (c.s.scope) {
+        return c.kind === "trigger"
+          ? ok(
+              rest.POST("/scope/{scope}/schedules/{name}/trigger", {
+                params: { path: { scope: c.s.scope, name: c.s.name } },
+              }),
+            )
+          : ok(
+              rest.DELETE("/scope/{scope}/schedules/{name}", {
+                params: { path: { scope: c.s.scope, name: c.s.name } },
+              }),
+            );
+      }
+      return c.kind === "trigger"
         ? ok(rest.POST("/schedules/{name}/trigger", { params: { path: { name: c.s.name } } }))
-        : ok(rest.DELETE("/schedules/{name}", { params: { path: { name: c.s.name } } })),
+        : ok(rest.DELETE("/schedules/{name}", { params: { path: { name: c.s.name } } }));
+    },
     onSuccess: async (out, c) => {
       setConfirm(null);
       await done();
@@ -130,10 +161,15 @@ function Schedules() {
             </THead>
             <TBody>
               {list.data.schedules.map((s) => (
-                <TRow key={s.name} className={cn(s.paused && "text-muted-foreground")}>
+                <TRow key={scheduleRowKey(s)} className={cn(s.paused && "text-muted-foreground")}>
                   <TD priority="primary" className="font-medium whitespace-nowrap">
                     <span className="inline-flex items-center gap-2">
                       {s.name}
+                      {s.scope ? (
+                        <span className="rounded bg-muted px-1.5 py-0.5 text-xs font-normal text-muted-foreground">
+                          {s.scope}
+                        </span>
+                      ) : null}
                       {s.paused ? <StatusBadge status="paused" /> : null}
                     </span>
                   </TD>
