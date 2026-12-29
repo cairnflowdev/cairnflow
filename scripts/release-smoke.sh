@@ -53,7 +53,7 @@ WORK=""
 fail() {
   echo "SMOKE FAIL: $*" >&2
   if [ -n "$WORK" ]; then
-    for f in node.log node-restart.log sdk.log; do
+    for f in node.log node-restart.log sdk.log pull.log; do
       if [ -f "$WORK/$f" ]; then
         echo "--- $f (last 20 lines) ---" >&2
         tail -n 20 "$WORK/$f" >&2
@@ -167,7 +167,7 @@ const orders = service("OrderService", {
     const soFar = (await ctx.get("total")) ?? 0;
     await ctx.sleep(input.waitMs ?? 1000, "wait for confirmation"); // durable: wakes up in the right place after a crash
     const receipt = await ctx.run("charge", () => chargeCard(ctx.key, input.amount)); // runs exactly once
-    await ctx.set("total", soFar + input.amount);
+    ctx.set("total", soFar + input.amount);
     return { receipt, total: soFar + input.amount, order: ctx.key };
   },
 }, { type: "VIRTUAL_OBJECT" });
@@ -355,6 +355,87 @@ cairn status "$ID" --json >"$WORK/after.json" || fail "cairn status after the re
 [ "$(charged smoke-2)" = 1 ] || fail "the side effect ran $(charged smoke-2) times for smoke-2: exactly once expected"
 [ "$(charged smoke-1)" = 1 ] || fail "the side effect ran $(charged smoke-1) times for smoke-1: exactly once expected"
 ok "resumed after the crash: receipt-7, total 7, the side effect ran once"
+
+# ── 5. query worker check: POST /query exercises cairn-query-worker
+
+Q_CODE="$(curl -s -o "$WORK/query.json" -w '%{http_code}' -X POST "$NODE_URL/query" \
+  -H "authorization: Bearer $KEY" -H 'content-type: application/json' \
+  -d '{"sql":"SELECT count(*) AS n FROM sys_invocation"}')"
+[ "$Q_CODE" = 200 ] || fail "POST /query returned $Q_CODE: $(cat "$WORK/query.json")"
+ok "query worker: POST /query answered 200"
+
+# ── 6. Pull-Mode worker check (connectWorker, no inbound port) + SIGKILL
+
+cat >"$WORK/app/pull-worker.mjs" <<'EOF'
+import { appendFileSync } from "node:fs";
+import { connectWorker, service } from "@cairnflow/sdk";
+
+const log = process.env.SMOKE_CHARGES;
+
+const pullOrders = service("PullOrderService", {
+  async submit(ctx, input) {
+    const soFar = (await ctx.get("total")) ?? 0;
+    await ctx.sleep(input.waitMs ?? 1000, "wait for confirmation");
+    const receipt = await ctx.run("charge", () => {
+      appendFileSync(log, `${ctx.key}:${input.amount}\n`);
+      return `receipt-${input.amount}`;
+    });
+    ctx.set("total", soFar + input.amount);
+    return { receipt, total: soFar + input.amount, order: ctx.key };
+  },
+}, { type: "VIRTUAL_OBJECT" });
+
+const worker = connectWorker({
+  server: process.env.SMOKE_SERVER,
+  token: process.env.SMOKE_TOKEN,
+  pool: "smoke-pull",
+  revision: "smoke-r1",
+  services: [pullOrders],
+});
+await worker.ready;
+EOF
+
+SMOKE_SERVER="$NODE_URL" SMOKE_TOKEN="$KEY" SMOKE_CHARGES="$WORK/charges.log" \
+  node "$WORK/app/pull-worker.mjs" >"$WORK/pull.log" 2>&1 &
+PULL_PID=$!
+PIDS="$PIDS $PULL_PID"
+disown "$PULL_PID" 2>/dev/null || true
+
+for ((i = 0; i < 80; i++)); do
+  if cairn workers --pool smoke-pull --json 2>/dev/null | grep -q '"smoke-pull"'; then break; fi
+  kill -0 "$PULL_PID" 2>/dev/null || fail "pull worker exited at startup"
+  sleep 0.25
+done
+cairn workers --pool smoke-pull --json >"$WORK/workers.json" || fail "cairn workers failed"
+[ "$(field "$WORK/workers.json" 'v.workers.filter(w => w.pool === "smoke-pull" && w.revision === "smoke-r1").length')" -ge 1 ] \
+  || fail "pull worker not listed with revision smoke-r1: $(cat "$WORK/workers.json")"
+ok "pull worker connected: pool=smoke-pull revision=smoke-r1"
+
+PULL_ID="$(cairn invoke PullOrderService submit --key pull-smoke-1 --input '{"amount":11,"waitMs":5000}' --send --json \
+  | jval 'v.id')" || fail "cairn invoke --send on PullOrderService failed"
+[ -n "$PULL_ID" ] || fail "cairn invoke --send returned empty id"
+for ((i = 0; i < 80; i++)); do
+  [ "$(status_of "$PULL_ID")" = suspended ] && break
+  sleep 0.25
+done
+[ "$(status_of "$PULL_ID")" = suspended ] || fail "pull invocation did not park in ctx.sleep: $(status_of "$PULL_ID")"
+[ "$(charged pull-smoke-1)" = 0 ] || fail "pull side effect ran before the crash"
+kill_node
+[ "$(charged pull-smoke-1)" = 0 ] || fail "pull side effect ran before the crash"
+ok "pull invocation parked in ctx.sleep, node killed (SIGKILL), no side effect yet"
+
+start_node "$WORK/node-restart.log"
+
+for ((i = 0; i < 240; i++)); do
+  [ "$(status_of "$PULL_ID")" = completed ] && break
+  sleep 0.25
+done
+cairn status "$PULL_ID" --json >"$WORK/pull-after.json" || fail "cairn status after pull restart"
+[ "$(field "$WORK/pull-after.json" 'v.status')" = completed ] || fail "pull invocation after restart is $(field "$WORK/pull-after.json" 'v.status')"
+[ "$(field "$WORK/pull-after.json" 'JSON.parse(v.output).receipt')" = receipt-11 ] || fail "wrong pull receipt"
+[ "$(field "$WORK/pull-after.json" 'JSON.parse(v.output).total')" = 11 ] || fail "wrong pull total"
+[ "$(charged pull-smoke-1)" = 1 ] || fail "pull side effect ran $(charged pull-smoke-1) times: exactly once expected"
+ok "pull mode resumed after crash: receipt-11, total 11, side effect ran once"
 
 if [ -n "$IMAGE" ]; then WHAT="image $IMAGE"; else WHAT="binaries in $BIN_DIR"; fi
 echo "SMOKE OK ($WHAT, $(basename "$TGZ"))"

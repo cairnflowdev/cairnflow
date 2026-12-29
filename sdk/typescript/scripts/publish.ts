@@ -8,8 +8,9 @@
  * would be published, sends nothing. Only `--yes` publishes for real. Checks before
  * publishing:
  *
- * 1. `version` of the form `X.Y.Z-beta.N`, `publishConfig` is `{access: "public", tag:
- *    "beta"}` — a beta release never becomes `latest`.
+ * 1. `version` is either stable (`X.Y.Z` → dist-tag `latest`) or a prerelease
+ *    (`X.Y.Z-(alpha|beta|rc).N` → dist-tag `alpha`/`beta`/`rc`, never `latest`), and
+ *    `publishConfig.access` is `"public"`.
  * 2. The `sdk/typescript` tree is clean in git (the release matches a commit).
  * 3. `tsc --noEmit` and the tarball smoke test (`scripts/smoke-pack.ts`, needs the
  *    `cairnflow` binary; `--skip-smoke` skips it when it already ran in the full check).
@@ -17,7 +18,6 @@
  *    Outside CI you must say `--no-provenance` explicitly; otherwise it stops.
  *
  * `node scripts/publish.ts [--yes] [--skip-smoke] [--no-provenance]` (from `sdk/typescript`).
- * The person running it has done `npm login` to the `cairnflow` org (2FA).
  */
 
 import { execFileSync } from "node:child_process";
@@ -41,11 +41,18 @@ const pkg = JSON.parse(readFileSync(join(sdkDir, "package.json"), "utf8")) as {
   license: string;
   publishConfig?: { access?: string; tag?: string };
 };
-if (!/^\d+\.\d+\.\d+-beta\.\d+$/.test(pkg.version)) {
-  fail(`version ${pkg.version} is not X.Y.Z-beta.N — beta releases only for now`);
+
+const semverMatch = /^(\d+\.\d+\.\d+)(?:-(alpha|beta|rc)\.\d+)?$/.exec(pkg.version);
+if (!semverMatch) {
+  fail(`version ${pkg.version} must be X.Y.Z or X.Y.Z-(alpha|beta|rc).N`);
 }
-if (pkg.publishConfig?.access !== "public" || pkg.publishConfig?.tag !== "beta") {
-  fail(`publishConfig must be {"access": "public", "tag": "beta"}, found ${JSON.stringify(pkg.publishConfig)}`);
+const distTag = semverMatch[2] ?? "latest";
+
+if (pkg.publishConfig?.access !== "public") {
+  fail(`publishConfig.access must be "public", found ${JSON.stringify(pkg.publishConfig)}`);
+}
+if (pkg.publishConfig?.tag && pkg.publishConfig.tag !== distTag) {
+  fail(`publishConfig.tag (${pkg.publishConfig.tag}) conflicts with inferred dist-tag (${distTag})`);
 }
 if (pkg.license !== "Apache-2.0") fail(`license must be Apache-2.0, found ${pkg.license}`);
 
@@ -63,12 +70,12 @@ const run = (cmd: string, argv: string[]) => {
 run(join(sdkDir, "node_modules", ".bin", "tsc"), ["--noEmit"]);
 if (!args.has("--skip-smoke")) run(process.execPath, [join(sdkDir, "scripts", "smoke-pack.ts")]);
 
-const publish = ["publish", "--access", "public", "--tag", "beta"];
+const publish = ["publish", "--access", "public", "--tag", distTag];
 if (inCi) publish.push("--provenance");
 if (!real) publish.push("--dry-run");
 run("npm", publish);
 console.log(
   real
-    ? `published ${pkg.name}@${pkg.version} with dist-tag beta`
-    : `dry run of ${pkg.name}@${pkg.version} done — rerun with --yes to publish`,
+    ? `published ${pkg.name}@${pkg.version} with dist-tag ${distTag}`
+    : `dry run of ${pkg.name}@${pkg.version} (dist-tag ${distTag}) done — rerun with --yes to publish`,
 );

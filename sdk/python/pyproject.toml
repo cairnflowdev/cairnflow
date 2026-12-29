@@ -12,7 +12,7 @@ license-files = ["LICENSE"]
 requires-python = ">=3.11"
 keywords = ["durable-execution", "workflow", "agents", "cairnflow"]
 classifiers = [
-  "Development Status :: 4 - Beta",
+  "Development Status :: 5 - Production/Stable",
   "Framework :: AsyncIO",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3 :: Only",

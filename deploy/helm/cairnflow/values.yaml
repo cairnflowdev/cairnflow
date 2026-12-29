@@ -1,8 +1,8 @@
 # Sample values — see docs/self-hosting.md §4 (cluster), §7 "Disk cache", §8 (security).
 
 image:
-  repository: cairnflow
-  tag: local
+  repository: ghcr.io/cairnflowdev/cairnflow
+  tag: v0.1.0-beta.2
   pullPolicy: IfNotPresent
 
 # Number of nodes (pods) in the cluster. Nodes hold no state: add or remove them
@@ -47,6 +47,12 @@ diskCache:
   sizeLimit: 10Gi
 
 shutdownTimeoutMs: 20000
+
+# PodDisruptionBudget: keeps at least one node available during voluntary drains
+# (node upgrades, cluster autoscaler) when replicas > 1.
+pdb:
+  enabled: true
+  minAvailable: 1
 
 resources: {}
 nodeSelector: {}

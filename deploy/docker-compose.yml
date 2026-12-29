@@ -16,9 +16,9 @@
 #
 # Do NOT use this verbatim in production: the S3 key is a sample key, for trial use only
 # (deploy/seaweed-s3.json, Admin rights on the local SeaweedFS); create per-tenant keys
-# with `cairn keys create`; SeaweedFS runs as one process on one disk, without TLS. The
-# SeaweedFS image is left at `latest`, like the repository's benchmarks — in production pin
-# the version and rerun the conditional PUT/CAS check (the node runs it at startup).
+# with `cairn keys create`; SeaweedFS runs as one process on one disk, without TLS. When
+# bumping the pinned SeaweedFS image in production, rerun the conditional PUT/CAS check
+# (the node runs it at startup).
 #
 # Two things that are not obvious:
 #
@@ -78,7 +78,7 @@ x-cairn: &cairn
 
 services:
   seaweedfs:
-    image: chrislusf/seaweedfs:latest
+    image: chrislusf/seaweedfs:4.40
     command: >
       server -dir=/data -s3 -s3.config=/etc/seaweed/s3.json
       -volume.max=0 -master.volumeSizeLimitMB=1024
@@ -97,7 +97,7 @@ services:
 
   # Creates the bucket once, then exits. Idempotent.
   create-bucket:
-    image: amazon/aws-cli:latest
+    image: amazon/aws-cli:2.42.1
     environment:
       AWS_ACCESS_KEY_ID: dev-only-access-key # local trial only, not a secret
       AWS_SECRET_ACCESS_KEY: dev-only-not-a-secret # local trial only

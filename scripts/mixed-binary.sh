@@ -49,10 +49,10 @@ git worktree prune
 git worktree add --detach "$WT" "$OLD_SHA" >/dev/null
 trap 'git worktree remove --force "$WT" >/dev/null 2>&1 || true' EXIT
 (cd "$WT" && git -c protocol.file.allow=always submodule update --init --quiet)
-(cd "$WT" && CARGO_TARGET_DIR=$OLD_TARGET cargo build --quiet --bin cairnflow)
+(cd "$WT" && CARGO_TARGET_DIR=$OLD_TARGET cargo build --quiet --bin cairnflow --bin cairn-query-worker)
 
 echo "── new binary: $(git rev-parse --short HEAD)$(git diff --quiet || echo '+dirty')"
-cargo build --quiet --bin cairnflow --bin cairn-ctl
+cargo build --quiet --bin cairnflow --bin cairn-query-worker --bin cairn-ctl
 
 if [ -z "${AWS_ENDPOINT:-}" ] && ! curl -s -o /dev/null --max-time 2 http://localhost:18333/; then
   echo "SeaweedFS is not running on localhost:18333 — scripts/dev-store/up.sh" >&2

@@ -43,8 +43,7 @@
     "node": ">=22.6"
   },
   "publishConfig": {
-    "access": "public",
-    "tag": "beta"
+    "access": "public"
   },
   "scripts": {
     "test": "node --test \"test/*.test.ts\"",
@@ -57,7 +56,8 @@
     "build": "tsc -p tsconfig.build.json",
     "prepack": "rm -rf dist && tsc -p tsconfig.build.json",
     "smoke:pack": "node scripts/smoke-pack.ts",
-    "publish:beta": "node scripts/publish.ts"
+    "publish:beta": "node scripts/publish.ts",
+    "publish:release": "node scripts/publish.ts"
   },
   "devDependencies": {
     "@ai-sdk/openai-compatible": "3.0.65",

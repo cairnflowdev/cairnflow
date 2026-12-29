@@ -24,19 +24,20 @@ reproduce, and the impact you expect.
 
 ## Supported versions
 
-Cairnflow is in beta. Security fixes land on `main` and in the latest release
-only.
+Security fixes land on `main` and are backported to the current `1.x` release
+line.
 
 | Version | Supported |
 |---|---|
-| latest `0.x` release | yes |
-| older releases | no — upgrade (see [`docs/compatibility.md`](docs/compatibility.md)) |
+| `1.x` (latest minor) | yes |
+| `0.1.0-beta.2` | upgrade path to `1.0.0` (see [`docs/compatibility.md`](docs/compatibility.md)) |
+| older `0.x` releases | no — upgrade |
 
 ## Scope
 
 In scope: the engine (`cairnflow`, `cairn-query-worker`, `cairn`, `cairn-ctl`), the
-web console, the TypeScript SDK, the container image and the sample deployment
-files in `deploy/`.
+web console, all four official SDKs (TypeScript, Python, Go, Rust), the container
+image, and the deployment manifests in `deploy/`.
 
 Before deploying for several mutually untrusted tenants, read
 [`docs/self-hosting-security.md`](docs/self-hosting-security.md): several
