@@ -58,11 +58,26 @@ impl<T> DurableFuture for CairnFuture<T> {
     }
 }
 
-/// Concrete durable future returned by Cairnflow context operations (`sleep`, `call`,
-/// `run_async`, `signal`, `awakeable`, `promise`, `attach`, etc.).
+enum FutureState {
+    Ticket(CommandTicket),
+    Failed(Option<HandlerError>),
+    Done,
+}
+
+fn failed_decode<T>(_res: JournalResult) -> HandlerResult<T> {
+    Err(TerminalError::with_code(500, "failed future cannot decode journal result").into())
+}
+
+/// Concrete durable future returned by Cairnflow context operations (`get`, `state_keys`,
+/// `after`, `call`, `run_async`, `signal`, `awakeable`, `promise`, `attach`, etc.).
+///
+/// Synchronous setup errors (such as serialization failure or wire-version rejection) are
+/// stored inside the future and returned when awaited or polled in a combinator, so handlers
+/// write `.await?` rather than `?.await?`.
+#[must_use = "CairnFuture does nothing unless awaited or passed to a combinator"]
 pub struct CairnFuture<T> {
     turn: TurnHandle,
-    ticket: Option<CommandTicket>,
+    state: FutureState,
     leaf_cache: Option<Leaf>,
     cancellable: bool,
     waiter_id: Option<u64>,
@@ -85,7 +100,7 @@ impl<T> CairnFuture<T> {
         };
         Self {
             turn,
-            ticket: Some(ticket),
+            state: FutureState::Ticket(ticket),
             leaf_cache,
             cancellable,
             waiter_id: None,
@@ -93,15 +108,65 @@ impl<T> CairnFuture<T> {
         }
     }
 
-    /// Returns true if the future's result is already available in this turn.
-    pub fn is_done(&self) -> bool {
-        match &self.leaf_cache {
-            None => true,
-            Some(l) => self.turn.is_leaf_done(l),
+    /// Constructs a future that immediately yields `err` when polled (or fails fast in any
+    /// combinator before `poll_combinator` runs).
+    #[doc(hidden)]
+    pub fn failed(turn: TurnHandle, err: HandlerError) -> Self {
+        Self {
+            turn,
+            state: FutureState::Failed(Some(err)),
+            leaf_cache: None,
+            cancellable: false,
+            waiter_id: None,
+            decode: failed_decode::<T>,
         }
     }
 
-    /// Returns the journal leaf backing this future (if not immediately resolved).
+    /// Convenience constructor converting a synchronous `HandlerResult<CommandTicket>` into a
+    /// `CairnFuture<T>`.
+    #[doc(hidden)]
+    pub fn from_result(
+        turn: TurnHandle,
+        res: HandlerResult<CommandTicket>,
+        cancellable: bool,
+        decode: fn(JournalResult) -> HandlerResult<T>,
+    ) -> Self {
+        match res {
+            Ok(ticket) => Self::new(turn, ticket, cancellable, decode),
+            Err(err) => Self::failed(turn, err),
+        }
+    }
+
+    /// Returns true if this future holds a synchronous setup error.
+    pub fn is_failed(&self) -> bool {
+        matches!(self.state, FutureState::Failed(_))
+    }
+
+    /// Extracts and consumes a synchronous setup error, transitioning the future to `Done`.
+    pub(crate) fn take_failed(&mut self) -> Option<HandlerError> {
+        if matches!(self.state, FutureState::Failed(_)) {
+            let prev = std::mem::replace(&mut self.state, FutureState::Done);
+            if let FutureState::Failed(err) = prev {
+                return Some(err.unwrap_or_else(|| {
+                    TerminalError::with_code(500, "future polled after error").into()
+                }));
+            }
+        }
+        None
+    }
+
+    /// Returns true if the future's result is already available in this turn.
+    pub fn is_done(&self) -> bool {
+        match &self.state {
+            FutureState::Failed(_) | FutureState::Done => true,
+            FutureState::Ticket(_) => match &self.leaf_cache {
+                None => true,
+                Some(l) => self.turn.is_leaf_done(l),
+            },
+        }
+    }
+
+    /// Returns the journal leaf backing this future (if not immediately resolved or failed).
     pub fn leaf(&self) -> Option<&Leaf> {
         self.leaf_cache.as_ref()
     }
@@ -132,14 +197,18 @@ impl<T> Future for CairnFuture<T> {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
         let this = self.as_mut().get_mut();
-        match this.ticket.as_ref() {
-            Some(CommandTicket::Immediate(_)) => {
-                let Some(CommandTicket::Immediate(res)) = this.ticket.take() else {
+        if let Some(err) = this.take_failed() {
+            return Poll::Ready(Err(err));
+        }
+        match &this.state {
+            FutureState::Ticket(CommandTicket::Immediate(_)) => {
+                let prev = std::mem::replace(&mut this.state, FutureState::Done);
+                let FutureState::Ticket(CommandTicket::Immediate(res)) = prev else {
                     unreachable!();
                 };
                 Poll::Ready((this.decode)(res))
             }
-            Some(CommandTicket::Leaf(leaf)) => {
+            FutureState::Ticket(CommandTicket::Leaf(leaf)) => {
                 let leaf = leaf.clone();
                 let cancellable = this.cancellable;
                 let mut wid = this.waiter_id;
@@ -147,59 +216,22 @@ impl<T> Future for CairnFuture<T> {
                 this.waiter_id = wid;
                 match poll {
                     Poll::Pending => Poll::Pending,
-                    Poll::Ready(Ok(res)) => Poll::Ready((this.decode)(res)),
-                    Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                    Poll::Ready(Ok(res)) => {
+                        this.state = FutureState::Done;
+                        Poll::Ready((this.decode)(res))
+                    }
+                    Poll::Ready(Err(e)) => {
+                        this.state = FutureState::Done;
+                        Poll::Ready(Err(e))
+                    }
                 }
             }
-            None => Poll::Ready(Err(TerminalError::with_code(
+            FutureState::Failed(_) => unreachable!(),
+            FutureState::Done => Poll::Ready(Err(TerminalError::with_code(
                 500,
                 "future polled after completion",
             )
             .into())),
-        }
-    }
-}
-
-/// Helper used internally when creating a future could fail synchronously (e.g. wire error).
-pub enum FailedOrFuture<T> {
-    Future(CairnFuture<T>),
-    Failed(Option<HandlerError>, TurnHandle),
-}
-
-impl<T> Unpin for FailedOrFuture<T> {}
-
-impl<T> FailedOrFuture<T> {
-    pub fn leaf(&self) -> Option<&Leaf> {
-        match self {
-            FailedOrFuture::Future(f) => f.leaf(),
-            FailedOrFuture::Failed(_, _) => None,
-        }
-    }
-
-    pub fn turn(&self) -> &TurnHandle {
-        match self {
-            FailedOrFuture::Future(f) => f.turn(),
-            FailedOrFuture::Failed(_, t) => t,
-        }
-    }
-
-    pub fn is_done(&self) -> bool {
-        match self {
-            FailedOrFuture::Future(f) => f.is_done(),
-            FailedOrFuture::Failed(_, _) => true,
-        }
-    }
-}
-
-impl<T> Future for FailedOrFuture<T> {
-    type Output = HandlerResult<T>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
-        match self.as_mut().get_mut() {
-            FailedOrFuture::Future(f) => Pin::new(f).poll(cx),
-            FailedOrFuture::Failed(err, _) => Poll::Ready(Err(err
-                .take()
-                .unwrap_or_else(|| HandlerError::terminal(500, "future polled after error")))),
         }
     }
 }
@@ -233,6 +265,13 @@ impl<A, B> Future for All2<A, B> {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
         let this = self.as_mut().get_mut();
+        // Fail fast on synchronous setup errors before registering any suspension tree.
+        if let Some(err) = this.a.take_failed() {
+            return Poll::Ready(Err(err));
+        }
+        if let Some(err) = this.b.take_failed() {
+            return Poll::Ready(Err(err));
+        }
         let mut leaves = Vec::with_capacity(2);
         let a_leaf = this.a.leaf().cloned();
         let b_leaf = this.b.leaf().cloned();
@@ -319,6 +358,13 @@ impl<A, B> Future for Race2<A, B> {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
         let this = self.as_mut().get_mut();
+        // Fail fast on synchronous setup errors before inspecting immediate winners or suspending.
+        if let Some(err) = this.a.take_failed() {
+            return Poll::Ready(Err(err));
+        }
+        if let Some(err) = this.b.take_failed() {
+            return Poll::Ready(Err(err));
+        }
         if this.a.leaf().is_none() {
             return match Pin::new(&mut this.a).poll(cx) {
                 Poll::Ready(r) => Poll::Ready(r.map(Either::Left)),
@@ -391,6 +437,11 @@ impl<T> Future for WaitAll<T> {
         let this = self.as_mut().get_mut();
         if this.futs.is_empty() {
             return Poll::Ready(Ok(Vec::new()));
+        }
+        for f in &mut this.futs {
+            if let Some(err) = f.take_failed() {
+                return Poll::Ready(Err(err));
+            }
         }
         let leaves: Vec<Leaf> = this.futs.iter().filter_map(|f| f.leaf().cloned()).collect();
         let cancellable = this.futs.iter().any(|f| f.cancellable());
@@ -470,6 +521,11 @@ impl<T> Future for WaitFirst<T> {
                 "wait_first requires at least one future",
             )
             .into()));
+        }
+        for f in &mut this.futs {
+            if let Some(err) = f.take_failed() {
+                return Poll::Ready(Err(err));
+            }
         }
         for (i, f) in this.futs.iter_mut().enumerate() {
             if f.leaf().is_none() {
@@ -571,7 +627,7 @@ impl Future for SelectIndex {
 /// async fn decide(ctx: Context<'_>) -> HandlerResult<String> {
 ///     let decision = cairnflow::select! {
 ///         v = ctx.signal::<String>("approve") => v,
-///         _ = ctx.after(Duration::from_secs(60))? => "timeout".to_string(),
+///         _ = ctx.after(Duration::from_secs(60)) => "timeout".to_string(),
 ///     }?;
 ///     Ok(decision)
 /// }
@@ -604,10 +660,19 @@ pub enum Either3<A, B, C> {
 }
 
 pub async fn race3<A, B, C>(
-    a: CairnFuture<A>,
-    b: CairnFuture<B>,
-    c: CairnFuture<C>,
+    mut a: CairnFuture<A>,
+    mut b: CairnFuture<B>,
+    mut c: CairnFuture<C>,
 ) -> HandlerResult<Either3<A, B, C>> {
+    if let Some(err) = a.take_failed() {
+        return Err(err);
+    }
+    if let Some(err) = b.take_failed() {
+        return Err(err);
+    }
+    if let Some(err) = c.take_failed() {
+        return Err(err);
+    }
     if a.leaf().is_none() {
         return a.await.map(Either3::First);
     }

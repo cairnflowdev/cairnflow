@@ -289,8 +289,8 @@ fn p0_6_suspension_tree_recurses_nested_under_first() {
 async fn p0_6_partial_all2_emits_flat_single_completion_suspension() {
     let svc = ServiceBuilder::new("AllPartial")
         .handler_no_input("h", |ctx| async move {
-            let a = ctx.after(Duration::from_secs(1))?;
-            let b = ctx.after(Duration::from_secs(2))?;
+            let a = ctx.after(Duration::from_secs(1));
+            let b = ctx.after(Duration::from_secs(2));
             all2(a, b).await?;
             Ok("done".to_string())
         })
@@ -347,8 +347,8 @@ async fn p0_6_partial_all2_emits_flat_single_completion_suspension() {
 async fn p0_7_futures_unordered_wakes_per_child_wakers() {
     let svc = ServiceBuilder::new("FU")
         .handler_no_input("h", |ctx| async move {
-            let f1 = ctx.after(Duration::from_secs(1))?;
-            let f2 = ctx.after(Duration::from_secs(2))?;
+            let f1 = ctx.after(Duration::from_secs(1));
+            let f2 = ctx.after(Duration::from_secs(2));
             let mut set: FuturesUnordered<
                 Pin<Box<dyn Future<Output = HandlerResult<u32>> + Send>>,
             > = FuturesUnordered::new();
@@ -765,9 +765,9 @@ async fn p1_5_generic_macro_service_and_three_arm_select() {
     let sel = ServiceBuilder::new("Sel3")
         .handler_no_input("h", |ctx| async move {
             let out = cairnflow::select! {
-                _ = ctx.after(Duration::from_secs(10))? => "t1".to_string(),
+                _ = ctx.after(Duration::from_secs(10)) => "t1".to_string(),
                 s = ctx.signal::<String>("go") => s,
-                _ = ctx.after(Duration::from_secs(20))? => "t2".to_string(),
+                _ = ctx.after(Duration::from_secs(20)) => "t2".to_string(),
             }?;
             Ok(out)
         })
@@ -1287,8 +1287,8 @@ async fn r2_p0_3_and_p1_5_bidi_multi_member_gzip_and_malformed_frame_violation()
 async fn r2_p1_3_tokio_select_replays_earlier_completion_before_later_cancel() {
     let svc = ServiceBuilder::new("SelCancel")
         .handler_no_input("h", |ctx| async move {
-            let a = ctx.after(Duration::from_secs(1))?;
-            let b = ctx.after(Duration::from_secs(2))?;
+            let a = ctx.after(Duration::from_secs(1));
+            let b = ctx.after(Duration::from_secs(2));
             let winner = tokio::select! {
                 res = a => { res?; "a".to_string() }
                 res = b => { res?; "b".to_string() }
@@ -1353,5 +1353,121 @@ async fn r2_p1_3_tokio_select_replays_earlier_completion_before_later_cancel() {
             assert_eq!(v.content.as_ref(), br#""a""#);
         }
         other => panic!("expected `a` to win before later CANCEL, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn m4a5b_failed_future_fails_fast_in_all_combinators() {
+    // Wire v1 rejects scoped calls synchronously -> CairnFuture enters Failed state.
+    // Every combinator must surface the error immediately without emitting Suspension or hanging.
+    let cfg = TurnConfig {
+        wire_version: 1,
+        ..TurnConfig::default()
+    };
+    let cases: Vec<(&str, cairnflow::ServiceDef)> = vec![
+        (
+            "all2",
+            ServiceBuilder::new("F1")
+                .handler_no_input("h", |ctx| async move {
+                    let pending = ctx.after(Duration::from_secs(10));
+                    let failed = ctx
+                        .scoped("tenant-a", "k1")
+                        .call::<i64, i64>("Callee", "work", &1);
+                    let _ = all2(pending, failed).await?;
+                    Ok("unexpected".to_string())
+                })
+                .build(),
+        ),
+        (
+            "race2",
+            ServiceBuilder::new("F2")
+                .handler_no_input("h", |ctx| async move {
+                    let pending = ctx.after(Duration::from_secs(10));
+                    let failed = ctx
+                        .scoped("tenant-a", "k1")
+                        .call::<i64, i64>("Callee", "work", &1);
+                    let _ = race2(pending, failed).await?;
+                    Ok("unexpected".to_string())
+                })
+                .build(),
+        ),
+        (
+            "wait_all",
+            ServiceBuilder::new("F3")
+                .handler_no_input("h", |ctx| async move {
+                    let pending = ctx.call::<i64, i64>("Callee", "ok", &1);
+                    let failed = ctx
+                        .scoped("tenant-a", "k1")
+                        .call::<i64, i64>("Callee", "work", &1);
+                    let _ = wait_all(vec![pending, failed]).await?;
+                    Ok("unexpected".to_string())
+                })
+                .build(),
+        ),
+        (
+            "wait_first",
+            ServiceBuilder::new("F4")
+                .handler_no_input("h", |ctx| async move {
+                    let pending = ctx.call::<i64, i64>("Callee", "ok", &1);
+                    let failed = ctx
+                        .scoped("tenant-a", "k1")
+                        .call::<i64, i64>("Callee", "work", &1);
+                    let _ = wait_first(vec![pending, failed]).await?;
+                    Ok("unexpected".to_string())
+                })
+                .build(),
+        ),
+        (
+            "race3",
+            ServiceBuilder::new("F5")
+                .handler_no_input("h", |ctx| async move {
+                    let a = ctx.after(Duration::from_secs(10));
+                    let b = ctx
+                        .scoped("tenant-a", "k1")
+                        .call::<i64, i64>("Callee", "work", &1);
+                    let c = ctx.after(Duration::from_secs(20));
+                    let _ = race3(a, b, c).await?;
+                    Ok("unexpected".to_string())
+                })
+                .build(),
+        ),
+        (
+            "select",
+            ServiceBuilder::new("F6")
+                .handler_no_input("h", |ctx| async move {
+                    let _ = cairnflow::select! {
+                        _ = ctx.after(Duration::from_secs(10)) => "t".to_string(),
+                        v = ctx.scoped("tenant-a", "k1").call::<i64, i64>("Callee", "work", &1) => format!("{v}"),
+                    }?;
+                    Ok("unexpected".to_string())
+                })
+                .build(),
+        ),
+    ];
+
+    for (name, svc) in cases {
+        let body = svc.find_handler("h").unwrap().body.clone();
+        let req = encode_frames(&[make_start(1, false), make_input(b"null")]);
+        let resp = request_response(body, req, cfg.clone()).await;
+        let frames = decode_frames(resp).unwrap();
+        assert!(
+            !frames.iter().any(|f| f.ty == MessageType::SUSPENSION),
+            "{name}: failed future must not emit Suspension"
+        );
+        let out = frames
+            .iter()
+            .find_map(|f| match decode_message(f).ok()? {
+                Message::Output(m) => Some(m),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{name}: expected terminal Output failure"));
+        assert!(
+            matches!(
+                out.result,
+                Some(pb::output_command_message::Result::Failure(_))
+            ),
+            "{name}: expected Failure output, got {:?}",
+            out.result
+        );
     }
 }

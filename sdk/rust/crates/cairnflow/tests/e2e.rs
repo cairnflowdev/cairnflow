@@ -159,7 +159,7 @@ impl E2eOrders {
         if order.amount <= 0 {
             return Err(TerminalError::with_code(400, "amount must be positive").into());
         }
-        let total = ctx.get::<i64>("total")?.await?.unwrap_or(0);
+        let total = ctx.get::<i64>("total").await?.unwrap_or(0);
         ctx.sleep(Duration::from_millis(50)).await?;
         let charges = self.charges.clone();
         let amount = order.amount;
@@ -179,7 +179,7 @@ impl E2eOrders {
 
     #[shared]
     async fn total(&self, ctx: SharedObjectContext<'_>) -> HandlerResult<i64> {
-        Ok(ctx.get::<i64>("total")?.await?.unwrap_or(0))
+        Ok(ctx.get::<i64>("total").await?.unwrap_or(0))
     }
 }
 

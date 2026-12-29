@@ -31,7 +31,7 @@ impl OrderService {
         if order.amount <= 0 {
             return Err(TerminalError::with_code(400, "amount must be positive").into());
         }
-        let total = ctx.get::<i64>("total")?.await?.unwrap_or(0);
+        let total = ctx.get::<i64>("total").await?.unwrap_or(0);
         ctx.sleep(Duration::from_secs(1)).await?;
 
         let charges = self.charges.clone();
@@ -55,7 +55,7 @@ impl OrderService {
 
     #[shared]
     async fn total(&self, ctx: SharedObjectContext<'_>) -> HandlerResult<i64> {
-        Ok(ctx.get::<i64>("total")?.await?.unwrap_or(0))
+        Ok(ctx.get::<i64>("total").await?.unwrap_or(0))
     }
 }
 
@@ -67,7 +67,7 @@ impl ApprovalService {
     async fn wait_for_decision(&self, ctx: Context<'_>, _: ()) -> HandlerResult<String> {
         let decision = cairnflow::select! {
             sig = ctx.signal::<String>("approve") => sig,
-            _ = ctx.after(Duration::from_secs(30))? => "timeout".to_string(),
+            _ = ctx.after(Duration::from_secs(30)) => "timeout".to_string(),
         }?;
         Ok(decision)
     }
@@ -75,7 +75,7 @@ impl ApprovalService {
     #[handler]
     async fn call_order(&self, ctx: Context<'_>, amount: i64) -> HandlerResult<Receipt> {
         ctx.object_client::<OrderServiceClient>("o-1")
-            .submit(&Order { amount })?
+            .submit(&Order { amount })
             .await
     }
 }
@@ -173,7 +173,7 @@ impl CombinedWorkflow {
 
         let (sig, ()) = cairnflow::all2(
             ctx.signal::<String>("go"),
-            ctx.after(Duration::from_secs(10))?,
+            ctx.after(Duration::from_secs(10)),
         )
         .await?;
         Ok(sig)
