@@ -7,16 +7,19 @@ use {
     super::*,
     crate::tunnel::{
         self, CloseReason, InternalBidiOpenReply, PullWorkerDetail, PullWorkerSummary,
-        DEFAULT_MAX_CONCURRENCY, INTERNAL_PULL_PROXY_ERR_HEADER, INTERNAL_PULL_PROXY_ERR_TOO_LARGE,
-        INTERNAL_PULL_PROXY_ERR_TRANSPORT, MAX_WORKER_CONCURRENCY, PULL_SUBPROTOCOL,
-        WS_CLOSE_CONFLICT, WS_CLOSE_GOING_AWAY, WS_CLOSE_KEY_REVOKED, WS_CLOSE_TENANT_FORBIDDEN,
-        WS_MAX_FRAME_SIZE, WS_MAX_MESSAGE_SIZE, WS_MAX_WRITE_BUFFER_SIZE,
+        DEFAULT_MAX_CONCURRENCY, INTERNAL_BIDI_OPENING_CHUNKED, INTERNAL_BIDI_OPENING_END,
+        INTERNAL_BIDI_OPENING_HEADER, INTERNAL_PULL_PROXY_ERR_HEADER,
+        INTERNAL_PULL_PROXY_ERR_TOO_LARGE, INTERNAL_PULL_PROXY_ERR_TRANSPORT,
+        MAX_WORKER_CONCURRENCY, PULL_SUBPROTOCOL, WS_CLOSE_CONFLICT, WS_CLOSE_GOING_AWAY,
+        WS_CLOSE_KEY_REVOKED, WS_CLOSE_TENANT_FORBIDDEN, WS_MAX_FRAME_SIZE, WS_MAX_MESSAGE_SIZE,
+        WS_MAX_WRITE_BUFFER_SIZE,
     },
     axum::{
         extract::ws::{Message as WsMessage, WebSocketUpgrade},
         http::{header, HeaderMap, HeaderValue},
         response::{IntoResponse, Response},
     },
+    bytes::BytesMut,
     futures::StreamExt,
     std::{collections::BTreeSet, time::Duration},
 };
@@ -153,7 +156,9 @@ pub(super) async fn connect_worker(
             })?,
     };
 
-    // Enforce tenant operational state and deploy rate limit before upgrading.
+    // Enforce tenant operational state and dedicated worker-connect rate limit before
+    // upgrading. `deploy-rate=` is only charged later if this worker actually mints a new
+    // deployment revision, so replica reconnects never starve deploys.
     if let Some(settings) = &st.tenant_settings {
         let state = settings.flags(&tenant).state();
         if state.refuses_turns() {
@@ -161,21 +166,31 @@ pub(super) async fn connect_worker(
                 cairn_engine::TenantRefusal::State(state),
             ));
         }
-        if let Err(wait_ms) = settings.admit_deploy(&tenant, now_ms()) {
-            crate::metrics::tenant::bump(&crate::metrics::tenant::DEPLOY_RATE_LIMITED);
-            let wait = u32::try_from(wait_ms).unwrap_or(u32::MAX).max(1);
-            return Err(ApiError::coded(
-                StatusCode::TOO_MANY_REQUESTS,
-                super::error::Code::DeployRateLimited,
-                format!("tenant {tenant} exceeded the deployment registration rate limit"),
-            )
-            .retry_after_ms(wait));
-        }
+    }
+    if let Err(wait_ms) = st.tunnels.admit_connect(tenant.as_str(), now_ms()) {
+        let wait = u32::try_from(wait_ms).unwrap_or(u32::MAX).max(1);
+        return Err(ApiError::coded(
+            StatusCode::TOO_MANY_REQUESTS,
+            super::error::Code::TooManyWorkers,
+            format!("tenant {tenant} exceeded the worker connection rate limit"),
+        )
+        .retry_after_ms(wait));
     }
 
-    // Hold a per-tenant long-lived connection slot for the full lifetime of the worker tunnel.
-    let Some(slot) = streams::TenantSlot::take(&st, &tenant) else {
-        return Ok(streams::too_many_open_streams(&st));
+    // Hold a dedicated per-tenant worker slot (separate from SSE `TenantSlot`) for the
+    // full lifetime of the worker tunnel so SSE and pull workers cannot starve each other.
+    let Some(slot) =
+        streams::TenantSlot::take_in(&st.worker_open, &tenant, st.max_workers_per_tenant)
+    else {
+        return Err(ApiError::coded(
+            StatusCode::TOO_MANY_REQUESTS,
+            super::error::Code::TooManyWorkers,
+            format!(
+                "tenant already has {} pull workers connected on this node — retry later",
+                st.max_workers_per_tenant
+            ),
+        )
+        .retry_after_ms(1_000));
     };
 
     let req_meta = meta.map(|axum::Extension(m)| m);
@@ -687,9 +702,19 @@ async fn register_or_reuse_pull_deployment(
         }
     }
 
-    // Re-snapshot and check max-deployments limit before creating a new revision.
+    // Charge `deploy-rate=` and check `max-deployments=` ONLY when minting a new revision.
     let snapshot = st.registry.snapshot();
     if let Some(settings) = &st.tenant_settings {
+        if let Err(wait_ms) = settings.admit_deploy(tenant, now_ms()) {
+            crate::metrics::tenant::bump(&crate::metrics::tenant::DEPLOY_RATE_LIMITED);
+            let wait = u32::try_from(wait_ms).unwrap_or(u32::MAX).max(1);
+            return Err(ApiError::coded(
+                StatusCode::TOO_MANY_REQUESTS,
+                super::error::Code::DeployRateLimited,
+                format!("tenant {tenant} exceeded the deployment registration rate limit"),
+            )
+            .retry_after_ms(wait));
+        }
         if let Some(max) = settings.limits_of(tenant).max_deployments {
             let have = snapshot
                 .deployments()
@@ -876,6 +901,8 @@ pub(super) struct PullProxyQuery {
     pool: String,
     service: String,
     handler: String,
+    #[serde(default)]
+    opening: Option<String>,
 }
 
 /// `GET /workers[?scope=local|cluster][&tenant=<t>]` — lists live pull-mode workers for
@@ -1050,6 +1077,7 @@ pub(super) async fn internal_pull_bidi(
             .into_response();
     };
 
+    let chunked_opening = q.opening.as_deref() == Some(INTERNAL_BIDI_OPENING_CHUNKED);
     let tunnels = st.tunnels.clone();
     let max_internal_msg = crate::invoker::RESPONSE_BODY_MAX + (64 << 10);
     let mut resp = ws
@@ -1062,8 +1090,9 @@ pub(super) async fn internal_pull_bidi(
                 drop(guard);
                 return;
             }
-            // First binary WS message carries the opening turn frames (bounded by BIDI_HEADERS_TIMEOUT
-            // and interrupted immediately on node shutdown).
+            // Receive the opening turn frames (bounded by BIDI_HEADERS_TIMEOUT and interrupted
+            // immediately on node shutdown). Supports negotiated chunked mode (`?opening=chunked`)
+            // and legacy single-frame mode for N-1 rolling-upgrade compatibility.
             let opening = {
                 let stop_wait = async {
                     let _ = shutdown_rx.wait_for(|v| *v).await;
@@ -1072,11 +1101,36 @@ pub(super) async fn internal_pull_bidi(
                     biased;
                     _ = stop_wait => None,
                     res = tokio::time::timeout(crate::invoker::BIDI_HEADERS_TIMEOUT, async {
-                        loop {
-                            match socket.next().await {
-                                Some(Ok(WsMessage::Binary(b))) => return Some(b),
-                                Some(Ok(WsMessage::Close(_))) | None | Some(Err(_)) => return None,
-                                Some(Ok(_)) => continue,
+                        if chunked_opening {
+                            let mut buf = BytesMut::new();
+                            loop {
+                                match socket.next().await {
+                                    Some(Ok(WsMessage::Binary(b))) => {
+                                        if buf.len().saturating_add(b.len()) > max_internal_msg {
+                                            return None;
+                                        }
+                                        buf.extend_from_slice(&b);
+                                    }
+                                    Some(Ok(WsMessage::Text(t)))
+                                        if t.as_str() == INTERNAL_BIDI_OPENING_END =>
+                                    {
+                                        return Some(buf.freeze());
+                                    }
+                                    Some(Ok(WsMessage::Close(_))) | None | Some(Err(_)) => {
+                                        return None;
+                                    }
+                                    Some(Ok(_)) => continue,
+                                }
+                            }
+                        } else {
+                            loop {
+                                match socket.next().await {
+                                    Some(Ok(WsMessage::Binary(b))) => return Some(b),
+                                    Some(Ok(WsMessage::Close(_))) | None | Some(Err(_)) => {
+                                        return None;
+                                    }
+                                    Some(Ok(_)) => continue,
+                                }
                             }
                         }
                     }) => res.ok().flatten(),
@@ -1131,5 +1185,11 @@ pub(super) async fn internal_pull_bidi(
         });
     resp.headers_mut()
         .insert("x-cairn-pull-hop", HeaderValue::from_static("1"));
+    if chunked_opening {
+        resp.headers_mut().insert(
+            INTERNAL_BIDI_OPENING_HEADER,
+            HeaderValue::from_static(INTERNAL_BIDI_OPENING_CHUNKED),
+        );
+    }
     resp
 }

@@ -138,6 +138,8 @@ struct Args {
     max_open_streams: usize,
     /// The cap on long-lived connections (SSE, attach) per tenant per node. `0` = no cap.
     max_open_streams_per_tenant: usize,
+    /// The cap on concurrent pull-mode worker connections per tenant per node. `0` = no cap.
+    max_workers_per_tenant: usize,
     /// The node's default slow log threshold, ms.
     slow_log_ms: u64,
     /// The default cut window of the shared WAL (`NodeWalConfig::window` without
@@ -393,6 +395,7 @@ struct Parsing {
     replay_ram_budget_explicit: bool,
     max_open_streams_explicit: bool,
     max_open_streams_per_tenant_explicit: bool,
+    max_workers_per_tenant_explicit: bool,
     /// `main_store` here is not used until `finish`.
     args: Args,
 }
@@ -406,6 +409,7 @@ impl Parsing {
             replay_ram_budget_explicit: false,
             max_open_streams_explicit: false,
             max_open_streams_per_tenant_explicit: false,
+            max_workers_per_tenant_explicit: false,
             args: Args {
                 main_store: String::new(),
                 wal_store: None,
@@ -449,6 +453,7 @@ impl Parsing {
                 allow_non_linux_saas: false,
                 max_open_streams: crate::streams::StreamConfig::default().sse_max,
                 max_open_streams_per_tenant: crate::streams::StreamConfig::default().tenant_max,
+                max_workers_per_tenant: crate::node::DEFAULT_MAX_WORKERS_PER_TENANT,
                 schedule_min_period_ms: crate::node::DEFAULT_SCHEDULE_MIN_PERIOD.as_millis() as u64,
                 slow_log_ms: crate::slowlog::DEFAULT_THRESHOLD.as_millis() as u64,
                 flush_interval_ms: cairn_store::DEFAULT_FLUSH_INTERVAL.as_millis() as u64,
@@ -531,6 +536,7 @@ impl Parsing {
                 &mut args,
                 self.max_open_streams_explicit,
                 self.max_open_streams_per_tenant_explicit,
+                self.max_workers_per_tenant_explicit,
             )?;
         }
         // Requiring SDKs to declare compression while dropping compression for every new
@@ -684,10 +690,14 @@ const SAAS_MAX_OPEN_STREAMS: usize = 8_192;
 /// Default per-tenant long-lived stream cap under `--profile saas`.
 const SAAS_MAX_OPEN_STREAMS_PER_TENANT: usize = 64;
 
+/// Default per-tenant pull-mode worker cap under `--profile saas`.
+const SAAS_MAX_WORKERS_PER_TENANT: usize = 64;
+
 fn apply_saas(
     a: &mut Args,
     max_open_streams_explicit: bool,
     max_open_streams_per_tenant_explicit: bool,
+    max_workers_per_tenant_explicit: bool,
 ) -> Result<(), String> {
     let mut missing = Vec::new();
     if a.no_auth {
@@ -800,6 +810,9 @@ fn apply_saas(
     }
     if !max_open_streams_per_tenant_explicit {
         a.max_open_streams_per_tenant = SAAS_MAX_OPEN_STREAMS_PER_TENANT;
+    }
+    if !max_workers_per_tenant_explicit {
+        a.max_workers_per_tenant = SAAS_MAX_WORKERS_PER_TENANT;
     }
     Ok(())
 }
@@ -1073,6 +1086,16 @@ const ENV: &[EnvVar] = &[
             if let Ok(n) = v.parse() {
                 p.args.max_open_streams_per_tenant = n;
                 p.max_open_streams_per_tenant_explicit = true;
+            }
+            Ok(())
+        },
+    },
+    EnvVar {
+        name: "CAIRNFLOW_MAX_WORKERS_PER_TENANT",
+        apply: |p, v| {
+            if let Ok(n) = v.parse() {
+                p.args.max_workers_per_tenant = n;
+                p.max_workers_per_tenant_explicit = true;
             }
             Ok(())
         },
@@ -1855,6 +1878,14 @@ const FLAGS: &[Flag] = &[
         }),
     },
     Flag {
+        name: "--max-workers-per-tenant",
+        apply: Apply::Value(|p, f, v| {
+            p.args.max_workers_per_tenant = number(f, v)?;
+            p.max_workers_per_tenant_explicit = true;
+            Ok(())
+        }),
+    },
+    Flag {
         name: "--allow-non-linux-saas",
         apply: Apply::Switch(|p| p.args.allow_non_linux_saas = true),
     },
@@ -2293,6 +2324,10 @@ fn print_help() {
          waiting attaches) of one tenant on the node (default 256; --profile saas: 64;\n\
          0 = no cap; env CAIRNFLOW_MAX_OPEN_STREAMS_PER_TENANT). Over it ⇒ 429\n\
          too_many_open_streams.\n\
+         \n\
+         --max-workers-per-tenant N  cap on concurrent pull-mode workers of one tenant\n\
+         on the node (default 256; --profile saas: 64; 0 = no cap; env\n\
+         CAIRNFLOW_MAX_WORKERS_PER_TENANT). Over it ⇒ 429 too_many_workers.\n\
          \n\
          --schedule-min-period-ms N  smallest period of an everyMs schedule in\n\
          PUT /schedules/{{name}} (default 10000, env\n\
@@ -2736,6 +2771,7 @@ async fn run(
             tenant_max: args.max_open_streams_per_tenant,
             ..Default::default()
         },
+        max_workers_per_tenant: args.max_workers_per_tenant,
         http_header_timeout: Duration::from_millis(args.http_header_timeout_ms),
         query_limits: cairn_query::Limits::default(),
         query_tenant_budget: Default::default(),
@@ -3006,6 +3042,7 @@ mod tests {
                 a.max_open_streams_per_tenant,
                 SAAS_MAX_OPEN_STREAMS_PER_TENANT
             );
+            assert_eq!(a.max_workers_per_tenant, SAAS_MAX_WORKERS_PER_TENANT);
         }
         // No profile: no flag turns on by itself.
         let a = parse(SAAS_ENV, &[]).expect("no profile");

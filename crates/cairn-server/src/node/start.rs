@@ -70,6 +70,7 @@ pub async fn start(cfg: NodeConfig) -> Result<RunningNode, Error> {
         quarantine,
         quiet_lease,
         mut streams,
+        max_workers_per_tenant,
         http_header_timeout,
         query_limits,
         query_tenant_budget,
@@ -803,6 +804,7 @@ pub async fn start(cfg: NodeConfig) -> Result<RunningNode, Error> {
     .with_control(Some(control))
     .with_scrub_last(Some(scrub_last))
     .with_streams(streams)
+    .with_max_workers_per_tenant(max_workers_per_tenant)
     .with_egress(egress)
     .with_identity(identity)
     .with_deploy_require_identity(deploy_require_identity)

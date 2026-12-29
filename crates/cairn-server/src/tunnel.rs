@@ -98,6 +98,20 @@ pub(crate) const INTERNAL_PULL_PROXY_ERR_TOO_LARGE: &str = "too_large";
 /// without tearing down the WebSocket (so the worker's response drains without `RST_STREAM`).
 pub(crate) const INTERNAL_BIDI_END_STREAM: &str = "END_STREAM";
 
+/// Control text frame terminating a chunked opening batch on `/internal/pull/bidi?opening=chunked`.
+pub(crate) const INTERNAL_BIDI_OPENING_END: &str = "OPENING_END";
+
+/// Response header echoed on `/internal/pull/bidi` `101` upgrade when the peer supports chunked
+/// opening frames (absent on N-1 peers so callers fall back to a single binary frame).
+pub(crate) const INTERNAL_BIDI_OPENING_HEADER: &str = "x-cairn-pull-opening";
+pub(crate) const INTERNAL_BIDI_OPENING_CHUNKED: &str = "chunked";
+
+/// Per-tenant worker WebSocket connect rate cap (GCRA: burst 100, 100/s) — separate from
+/// `deploy-rate=` so mass worker reconnects to an existing revision do not starve deploys.
+const WORKER_CONNECT_BURST: u64 = 100;
+const WORKER_CONNECT_WINDOW_MS: u64 = 1_000;
+const WORKER_CONNECT_TAT_CAP: usize = 4_096;
+
 /// First control frame sent back by `/internal/pull/bidi` after opening the stream on the worker.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -589,6 +603,8 @@ struct PeerCluster {
     secret: ClusterSecret,
     http: reqwest::Client,
     cache: Mutex<PeerCache>,
+    /// Singleflight mutex serializing peer discovery refreshes across concurrent turns.
+    refresh_lock: tokio::sync::Mutex<()>,
 }
 
 #[derive(Default)]
@@ -609,6 +625,8 @@ struct TunnelPoolInner {
     cluster: RwLock<Option<Arc<PeerCluster>>>,
     /// Serializes `register_or_reuse_pull_deployment` per `(tenant, pool)` on this node.
     reg_locks: Mutex<RegLockMap>,
+    /// Per-tenant GCRA TAT for `GET /workers/connect` (separate from `deploy-rate=`).
+    connect_tat: Mutex<BTreeMap<String, u64>>,
     /// Broadcasts node shutdown to all upgraded worker sessions and internal BIDI bridges.
     shutdown_tx: watch::Sender<bool>,
     /// Live upgraded tasks (`run_worker_session` + `internal_pull_bidi`).
@@ -687,6 +705,7 @@ impl TunnelPool {
                 workers: RwLock::new(BTreeMap::new()),
                 cluster: RwLock::new(None),
                 reg_locks: Mutex::new(BTreeMap::new()),
+                connect_tat: Mutex::new(BTreeMap::new()),
                 shutdown_tx,
                 active_sessions: AtomicUsize::new(0),
                 drained: Notify::new(),
@@ -712,8 +731,36 @@ impl TunnelPool {
             secret,
             http: invoker::internal_http(),
             cache: Mutex::new(PeerCache::default()),
+            refresh_lock: tokio::sync::Mutex::new(()),
         });
         *self.inner.cluster.write().unwrap() = Some(peer);
+    }
+
+    /// Per-tenant GCRA admission for `GET /workers/connect` (burst 100, 100/s). Kept
+    /// separate from `TenantSettings::admit_deploy` so reconnecting replicas do not burn
+    /// the tenant's `deploy-rate=` quota.
+    pub fn admit_connect(&self, tenant: &str, now_ms: u64) -> Result<(), u64> {
+        let interval = (WORKER_CONNECT_WINDOW_MS / WORKER_CONNECT_BURST).max(1);
+        let tolerance = WORKER_CONNECT_WINDOW_MS.saturating_sub(interval);
+        let mut tat = self
+            .inner
+            .connect_tat
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if tat.len() >= WORKER_CONNECT_TAT_CAP && !tat.contains_key(tenant) {
+            tat.retain(|_, v| *v > now_ms);
+            if tat.len() >= WORKER_CONNECT_TAT_CAP {
+                if let Some(first) = tat.keys().next().cloned() {
+                    tat.remove(&first);
+                }
+            }
+        }
+        let t = tat.get(tenant).copied().unwrap_or(0).max(now_ms);
+        if t.saturating_sub(tolerance) > now_ms {
+            return Err(t - tolerance - now_ms);
+        }
+        tat.insert(tenant.to_string(), t.saturating_add(interval));
+        Ok(())
     }
 
     /// Returns `true` once node shutdown has been triggered on this pool.
@@ -1068,25 +1115,46 @@ impl TunnelPool {
             .unwrap_or(0)
     }
 
-    /// Picks the live local worker with the lowest active in-flight stream count.
+    /// Picks a live local worker for `(tenant, deployment_id)`.
+    ///
+    /// When `require_capacity` is `true`, only workers with `inflight < max_concurrency`
+    /// are eligible so saturated nodes spill over to peers before overloading local tunnels.
+    /// When `affinity` is provided (Wire v5 RR incremental replay), prefers the pinned
+    /// worker (`pullw<id>`) or deterministic consistent-hash slot among eligible workers.
     fn pick_local(
         &self,
         tenant: &str,
         deployment_id: &str,
+        require_capacity: bool,
+        affinity: Option<&Affinity>,
     ) -> Option<(Arc<WorkerConn>, InflightGuard)> {
         if self.is_shutting_down() {
             return None;
         }
         let map = self.inner.workers.read().unwrap();
         let list = map.get(&(tenant.to_string(), deployment_id.to_string()))?;
-        let best = list
+        let mut eligible: Vec<&Arc<WorkerConn>> = list
             .iter()
-            .filter(|w| w.is_alive())
-            .min_by_key(|w| {
-                let n = w.inflight.load(Ordering::Acquire);
-                let over = usize::from(n >= w.max_concurrency);
-                (over, n)
-            })?
+            .filter(|w| {
+                w.is_alive()
+                    && (!require_capacity || w.inflight.load(Ordering::Acquire) < w.max_concurrency)
+            })
+            .collect();
+        if eligible.is_empty() {
+            return None;
+        }
+        let best = pick_by_affinity(&mut eligible, affinity)
+            .unwrap_or_else(|| {
+                eligible
+                    .iter()
+                    .copied()
+                    .min_by_key(|w| {
+                        let n = w.inflight.load(Ordering::Acquire);
+                        let over = usize::from(n >= w.max_concurrency);
+                        (over, n)
+                    })
+                    .expect("eligible is non-empty")
+            })
             .clone();
         best.inflight.fetch_add(1, Ordering::AcqRel);
         let guard = InflightGuard {
@@ -1096,8 +1164,10 @@ impl TunnelPool {
         Some((best, guard))
     }
 
-    /// Executes a `REQUEST_RESPONSE` turn against a pull-mode deployment (local fast path,
-    /// falling back to a single signed cluster hop when `allow_peer_proxy` is true).
+    /// Executes a `REQUEST_RESPONSE` turn against a pull-mode deployment (local fast path
+    /// when a local worker has spare capacity, spilling to peers when local workers are
+    /// saturated or absent, and falling back to an overloaded local worker if no peer can
+    /// serve it).
     #[allow(clippy::too_many_arguments)]
     pub async fn call_rr(
         &self,
@@ -1114,7 +1184,8 @@ impl TunnelPool {
         affinity: &Affinity,
         allow_peer_proxy: bool,
     ) -> Result<RrReply, InvokeError> {
-        if let Some((worker, _guard)) = self.pick_local(tenant, deployment_id) {
+        if let Some((worker, _guard)) = self.pick_local(tenant, deployment_id, true, Some(affinity))
+        {
             return call_rr_on_worker(
                 &worker,
                 pool,
@@ -1129,9 +1200,9 @@ impl TunnelPool {
             )
             .await;
         }
+        let mut last_err: Option<InvokeError> = None;
         if allow_peer_proxy {
             let peers = self.find_peers_for(tenant, deployment_id).await;
-            let mut last_err: Option<InvokeError> = None;
             for peer_addr in peers {
                 match self
                     .proxy_rr_to_peer(
@@ -1158,17 +1229,37 @@ impl TunnelPool {
                     Err(e) => return Err(e),
                 }
             }
-            if let Some(err) = last_err {
-                return Err(err);
-            }
+        }
+        // Fallback: if all peers were saturated/absent but a local worker is still alive
+        // at/above `max_concurrency`, use it rather than failing the turn outright.
+        if let Some((worker, _guard)) =
+            self.pick_local(tenant, deployment_id, false, Some(affinity))
+        {
+            return call_rr_on_worker(
+                &worker,
+                pool,
+                service,
+                handler,
+                wire_version,
+                body,
+                signing,
+                metered,
+                gzip,
+                affinity,
+            )
+            .await;
+        }
+        if let Some(err) = last_err {
+            return Err(err);
         }
         Err(InvokeError::Transport(format!(
             "no connected pull worker for pool {pool:?} (deployment {deployment_id})"
         )))
     }
 
-    /// Opens a `BIDI_STREAM` turn against a pull-mode deployment (local fast path,
-    /// falling back to a single signed WebSocket hop when `allow_peer_proxy` is true).
+    /// Opens a `BIDI_STREAM` turn against a pull-mode deployment (local fast path when a
+    /// local worker has spare capacity, spilling to peers when saturated or absent, and
+    /// falling back to an overloaded local worker if no peer can take it).
     #[allow(clippy::too_many_arguments)]
     pub async fn open_bidi(
         &self,
@@ -1183,7 +1274,7 @@ impl TunnelPool {
         metered: Option<&str>,
         allow_peer_proxy: bool,
     ) -> Result<BidiSession, InvokeError> {
-        if let Some((worker, guard)) = self.pick_local(tenant, deployment_id) {
+        if let Some((worker, guard)) = self.pick_local(tenant, deployment_id, true, None) {
             return open_bidi_on_worker(
                 &worker,
                 guard,
@@ -1197,9 +1288,9 @@ impl TunnelPool {
             )
             .await;
         }
+        let mut last_err: Option<InvokeError> = None;
         if allow_peer_proxy {
             let peers = self.find_peers_for(tenant, deployment_id).await;
-            let mut last_err: Option<InvokeError> = None;
             for peer_addr in peers {
                 match self
                     .proxy_bidi_to_peer(
@@ -1224,9 +1315,23 @@ impl TunnelPool {
                     Err(e) => return Err(e),
                 }
             }
-            if let Some(err) = last_err {
-                return Err(err);
-            }
+        }
+        if let Some((worker, guard)) = self.pick_local(tenant, deployment_id, false, None) {
+            return open_bidi_on_worker(
+                &worker,
+                guard,
+                pool,
+                service,
+                handler,
+                wire_version,
+                opening,
+                signing,
+                metered,
+            )
+            .await;
+        }
+        if let Some(err) = last_err {
+            return Err(err);
         }
         Err(InvokeError::Transport(format!(
             "no connected pull worker for pool {pool:?} (deployment {deployment_id})"
@@ -1246,9 +1351,20 @@ impl TunnelPool {
         forward_headers: &HeaderMap,
         body: Bytes,
     ) -> Result<(StatusCode, HeaderMap, Bytes), InvokeError> {
-        let Some((worker, _guard)) = self.pick_local(tenant, deployment_id) else {
+        let aff = Affinity {
+            cookie: forward_headers
+                .get(header::COOKIE)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string),
+            fly: forward_headers
+                .get("fly-force-instance-id")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string),
+        };
+        let Some((worker, _guard)) = self.pick_local(tenant, deployment_id, true, Some(&aff))
+        else {
             return Err(InvokeError::Transport(format!(
-                "no connected pull worker locally for pool {pool:?} (deployment {deployment_id})"
+                "no local pull worker with spare capacity for pool {pool:?} (deployment {deployment_id})"
             )));
         };
         if worker.pool() != pool {
@@ -1290,18 +1406,26 @@ impl TunnelPool {
             .await
             .map_err(|e| InvokeError::Transport(format!("pull tunnel send failed: {e}")))?;
         let status = resp.status();
-        let headers = resp.headers().clone();
+        let mut headers = resp.headers().clone();
+        if headers.contains_key(invoker::REPLAY_CACHE_HEADER)
+            && !headers.contains_key(invoker::AFFINITY_HEADER)
+        {
+            if let Ok(val) = axum::http::HeaderValue::from_str(&format!("fly=pullw{}", worker.id()))
+            {
+                headers.insert(invoker::AFFINITY_HEADER, val);
+            }
+        }
         let bytes = read_hyper_capped(resp.into_body(), RESPONSE_BODY_MAX).await?;
         Ok((status, headers, bytes))
     }
 
-    /// Picks the live local worker with the lowest active in-flight stream count.
+    /// Picks a live local worker with spare capacity (`inflight < max_concurrency`).
     pub fn pick_local_worker(
         &self,
         tenant: &str,
         deployment_id: &str,
     ) -> Option<(Arc<WorkerConn>, InflightGuard)> {
-        self.pick_local(tenant, deployment_id)
+        self.pick_local(tenant, deployment_id, true, None)
     }
 
     /// Opens a raw HTTP/2 BIDI stream on a pre-selected local worker (for `/internal/pull/bidi`).
@@ -1395,6 +1519,23 @@ impl TunnelPool {
             return Vec::new();
         };
         let key = (tenant.to_string(), deployment_id.to_string());
+        {
+            let cache = cluster.cache.lock().unwrap();
+            if cache
+                .fetched_at
+                .is_some_and(|t| t.elapsed() < PEER_CACHE_TTL)
+            {
+                return cache
+                    .by_deployment
+                    .get(&key)
+                    .cloned()
+                    .map(|v| self.rotate_peers(v))
+                    .unwrap_or_default();
+            }
+        }
+
+        // Singleflight peer cache refresh so concurrent cache misses share one cluster poll.
+        let _refresh_guard = cluster.refresh_lock.lock().await;
         {
             let cache = cluster.cache.lock().unwrap();
             if cache
@@ -1617,6 +1758,7 @@ impl TunnelPool {
                 ("pool", pool),
                 ("service", service),
                 ("handler", handler),
+                ("opening", INTERNAL_BIDI_OPENING_CHUNKED),
             ],
         )
         .map_err(|e| InvokeError::Transport(e.to_string()))?;
@@ -1626,9 +1768,11 @@ impl TunnelPool {
         };
         let ws_url = if let Some(rest) = parsed.as_str().strip_prefix("http://") {
             format!("ws://{rest}")
+        } else if let Some(rest) = parsed.as_str().strip_prefix("https://") {
+            format!("wss://{rest}")
         } else {
             return Err(InvokeError::Transport(format!(
-                "internal pull bidi proxy requires http:// peer internal address, got {peer_addr:?}"
+                "internal pull bidi proxy requires http:// or https:// peer internal address, got {peer_addr:?}"
             )));
         };
 
@@ -1667,7 +1811,7 @@ impl TunnelPool {
             }
         }
 
-        let (mut ws_stream, _resp) = tokio::time::timeout(
+        let (mut ws_stream, resp) = tokio::time::timeout(
             BIDI_HEADERS_TIMEOUT,
             tokio_tungstenite::connect_async(ws_req),
         )
@@ -1691,13 +1835,45 @@ impl TunnelPool {
             other => InvokeError::Transport(format!("pull peer bidi connect failed: {other}")),
         })?;
 
-        // Send opening frames as the first binary message over the internal WebSocket,
-        // then await the peer's open ACK/error control reply before returning BidiSession.
+        // Negotiated chunked opening frames: if the peer echoed `x-cairn-pull-opening: chunked`,
+        // split `opening` into `WS_WRITE_CHUNK` binary frames followed by `OPENING_END`; otherwise
+        // fall back to a single binary frame for N-1 rolling-upgrade compatibility.
+        let chunked_opening = resp
+            .headers()
+            .get(INTERNAL_BIDI_OPENING_HEADER)
+            .and_then(|v| v.to_str().ok())
+            == Some(INTERNAL_BIDI_OPENING_CHUNKED);
         let opening_len = opening.len();
-        ws_stream
-            .send(tokio_tungstenite::tungstenite::Message::Binary(opening))
-            .await
-            .map_err(|e| InvokeError::Transport(format!("pull peer bidi opening failed: {e}")))?;
+        if chunked_opening {
+            let mut offset = 0usize;
+            while offset < opening.len() {
+                let end = (offset + WS_WRITE_CHUNK).min(opening.len());
+                ws_stream
+                    .send(tokio_tungstenite::tungstenite::Message::Binary(
+                        opening.slice(offset..end),
+                    ))
+                    .await
+                    .map_err(|e| {
+                        InvokeError::Transport(format!("pull peer bidi opening chunk failed: {e}"))
+                    })?;
+                offset = end;
+            }
+            ws_stream
+                .send(tokio_tungstenite::tungstenite::Message::Text(
+                    INTERNAL_BIDI_OPENING_END.into(),
+                ))
+                .await
+                .map_err(|e| {
+                    InvokeError::Transport(format!("pull peer bidi opening end failed: {e}"))
+                })?;
+        } else {
+            ws_stream
+                .send(tokio_tungstenite::tungstenite::Message::Binary(opening))
+                .await
+                .map_err(|e| {
+                    InvokeError::Transport(format!("pull peer bidi opening failed: {e}"))
+                })?;
+        }
 
         let open_reply = tokio::time::timeout(BIDI_HEADERS_TIMEOUT, async {
             while let Some(item) = ws_stream.next().await {
@@ -1938,7 +2114,41 @@ async fn call_rr_on_worker(
     let status = resp.status();
     let headers = resp.headers().clone();
     let raw_body = read_hyper_capped(resp.into_body(), RESPONSE_BODY_MAX).await?;
-    invoker::parse_rr_response(status, &headers, raw_body, gzip, metered).await
+    let mut reply = invoker::parse_rr_response(status, &headers, raw_body, gzip, metered).await?;
+    if reply.cache.is_some() && reply.affinity.fly.is_none() {
+        reply.affinity.fly = Some(format!("pullw{}", worker.id()));
+    }
+    Ok(reply)
+}
+
+/// Selects an eligible local worker honoring Wire v5 RR affinity (`pullw<id>` exact match,
+/// otherwise deterministic FNV-1a hash over `fly` / `cookie` sorted by worker id).
+fn pick_by_affinity<'a>(
+    eligible: &mut [&'a Arc<WorkerConn>],
+    affinity: Option<&Affinity>,
+) -> Option<&'a Arc<WorkerConn>> {
+    let aff = affinity?;
+    if let Some(fly) = aff.fly.as_deref() {
+        if let Some(id) = fly
+            .strip_prefix("pullw")
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            if let Some(&w) = eligible.iter().find(|w| w.id() == id) {
+                return Some(w);
+            }
+        }
+    }
+    let key = aff.fly.as_deref().or(aff.cookie.as_deref())?;
+    if key.is_empty() {
+        return None;
+    }
+    eligible.sort_by_key(|w| w.id());
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in key.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    Some(eligible[(h as usize) % eligible.len()])
 }
 
 #[allow(clippy::too_many_arguments)]
