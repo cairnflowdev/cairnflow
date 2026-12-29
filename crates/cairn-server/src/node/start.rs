@@ -677,6 +677,7 @@ pub async fn start(cfg: NodeConfig) -> Result<RunningNode, Error> {
         let (routing, me) = (routing.clone(), node_id.clone());
         FollowerReads::new(stores.clone(), reader_poll.max(Duration::from_millis(50)))
             .with_leader_check(move |p| routing.leader_of(p).is_some_and(|l| l.node_id == me))
+            .with_cluster(cluster.clone())
     });
 
     let range_ops = crate::split::RangeOps {

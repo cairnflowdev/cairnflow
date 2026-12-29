@@ -449,7 +449,8 @@ impl RangeSpawner {
                 let opened = async {
                     let mut writer = PartitionWriter::open(grant, db)
                         .await?
-                        .with_db_stats(me.stores.take_db_stats(partition.0));
+                        .with_db_stats(me.stores.take_db_stats(partition.0))
+                        .with_floor_clock(range_stores.take_floor_clock(partition.0));
                     // The part after opening: the missing range-level steps, durable, then the
                     // `data=` mark written **last** on the owner record — dying in between means
                     // the next open runs them again (the steps are idempotent). Before the

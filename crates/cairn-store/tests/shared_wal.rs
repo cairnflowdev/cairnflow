@@ -2720,7 +2720,6 @@ async fn gc_floor_advances_past_frames_of_retired_range_whose_db_remains() -> Re
 /// **X10:** a dirty retirement (`LeaseKeeper::retire` without sealing first) must still
 /// clear `wal_segments` on the owner tombstone so the dead WAL log is not pinned forever.
 #[tokio::test]
-#[ignore = "red until M1.4b"]
 async fn dirty_retire_clears_wal_segments_on_tombstone() -> Result<()> {
     let b = bucket();
     let a = node(&b, "a", fast()).await?;

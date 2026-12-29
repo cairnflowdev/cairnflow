@@ -340,6 +340,8 @@ pub struct PartitionWriter<S: RangeStore = Db> {
     units: Option<std::sync::Arc<crate::units::UnitMeter>>,
     /// Durable streams riding along every batch — see [`Rider`].
     rider: Option<Box<dyn Rider>>,
+    /// Writer `FloorClock` attached at open so `seal`/`abandon` freeze it on step-down.
+    floor_clock: Option<std::sync::Arc<crate::writer_clock::FloorClock>>,
     _not_send_sync: PhantomData<*const ()>,
 }
 
@@ -548,6 +550,7 @@ impl<S: RangeStore> PartitionWriter<S> {
             artifact_bytes: None,
             units: None,
             rider: None,
+            floor_clock: None,
             _not_send_sync: PhantomData,
         })
     }
@@ -571,6 +574,17 @@ impl<S: RangeStore> PartitionWriter<S> {
     /// [`crate::ObjectStores::take_db_stats`] right after opening the Db.
     pub fn with_db_stats(mut self, stats: Option<Arc<crate::dbstats::DbStats>>) -> Self {
         self.db_stats = stats;
+        self
+    }
+
+    /// Attaches the monotonic [`crate::writer_clock::FloorClock`] of this Db — taken from
+    /// [`crate::ObjectStores::take_floor_clock`] right after opening the Db — so `seal` and
+    /// `abandon` freeze it before closing the Db.
+    pub fn with_floor_clock(
+        mut self,
+        floor_clock: Option<Arc<crate::writer_clock::FloorClock>>,
+    ) -> Self {
+        self.floor_clock = floor_clock;
         self
     }
 
@@ -1163,6 +1177,9 @@ impl<S: RangeStore> PartitionWriter<S> {
             Ok::<_, StoreError>(())
         }
         .await;
+        if let Some(fc) = &self.floor_clock {
+            fc.freeze();
+        }
         let closed = self.db.close().await;
         flushed.and(closed)
     }
@@ -1171,6 +1188,9 @@ impl<S: RangeStore> PartitionWriter<S> {
     /// a stalled object store cannot block step-down, and closes SlateDB's background tasks
     /// with `flush_type = None`.
     pub async fn abandon(self) -> Result<()> {
+        if let Some(fc) = &self.floor_clock {
+            fc.freeze();
+        }
         self.db.close_no_flush().await
     }
 }

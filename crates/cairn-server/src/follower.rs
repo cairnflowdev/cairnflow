@@ -34,8 +34,8 @@
 use {
     cairn_engine::{InvocationStatus, JournalRow},
     cairn_store::{
-        Freshness, NodeTailers, ObjectStores, PartitionId, PartitionReader, ReaderHealth,
-        StallDetector,
+        ClusterConfig, Freshness, NodeTailers, ObjectStores, PartitionId, PartitionReader,
+        ReaderHealth, StallDetector,
     },
     std::{
         collections::BTreeMap,
@@ -125,6 +125,9 @@ pub struct FollowerReads {
     /// This node leads the partition (per the routing table) — its reader is
     /// closed at the next sampling tick. `None` = unknown, do not close.
     leads: Option<Arc<dyn Fn(PartitionId) -> bool + Send + Sync>>,
+    /// Live range table — readers for retired ranges are evicted immediately on
+    /// table updates and never reopened.
+    cluster: Option<ClusterConfig>,
 }
 
 impl FollowerReads {
@@ -135,6 +138,7 @@ impl FollowerReads {
             poll,
             slots: Arc::new(Mutex::new(BTreeMap::new())),
             leads: None,
+            cluster: None,
         }
     }
 
@@ -144,6 +148,13 @@ impl FollowerReads {
         leads: impl Fn(PartitionId) -> bool + Send + Sync + 'static,
     ) -> Self {
         self.leads = Some(Arc::new(leads));
+        self
+    }
+
+    /// Watches `cluster` so retired ranges are refused and their open follower
+    /// readers are evicted immediately instead of polling until `EVICT_AFTER`.
+    pub fn with_cluster(mut self, cluster: ClusterConfig) -> Self {
+        self.cluster = Some(cluster);
         self
     }
 
@@ -340,6 +351,10 @@ impl FollowerReads {
     /// misbehaving, or the open did not finish within [`OPEN_WAIT`] — and
     /// **failures are not cached**: the next query tries again.
     async fn slot(&self, p: PartitionId, reason: Reason) -> Option<Slot> {
+        if self.cluster.as_ref().is_some_and(|c| !c.contains(p)) {
+            self.slots.lock().expect("slots lock").remove(&p.0);
+            return None;
+        }
         // Someone is reading: a backing-off tailer reads again at once.
         self.tailers.nudge();
         let mut opened = {
@@ -431,20 +446,35 @@ impl FollowerReads {
         let poll = self.poll;
         let all_slots = Arc::clone(&self.slots);
         let leads = self.leads.clone();
+        let cluster = self.cluster.clone();
+        let mut table_rx = cluster.as_ref().map(|c| c.subscribe());
         tokio::spawn(cairn_store::io_source::tagged(
             "follower.sample",
             async move {
                 let mut detector = StallDetector::default();
                 loop {
-                    cairn_store::pace::poll_gap(poll).await;
+                    match &mut table_rx {
+                        Some(rx) => {
+                            tokio::select! {
+                                _ = cairn_store::pace::poll_gap(poll) => {}
+                                res = rx.changed() => {
+                                    if res.is_err() {
+                                        table_rx = None;
+                                    }
+                                }
+                            }
+                        }
+                        None => cairn_store::pace::poll_gap(poll).await,
+                    }
 
-                    // Nobody asks any more ⇒ close: remove it from the map and
-                    // end the task — the reader (and its poll loop) dies with
-                    // the last drop. Requests holding a clone of the slot still
-                    // finish normally.
+                    // Nobody asks any more, this node now leads, or the range retired
+                    // ⇒ close: remove it from the map and end the task — the reader
+                    // (and its poll loop) dies with the last drop. Requests holding a
+                    // clone of the slot still finish normally.
                     let idle = last_used.read().expect("last_used lock").elapsed();
                     let leading = leads.as_ref().is_some_and(|l| l(p));
-                    if idle > EVICT_AFTER || leading {
+                    let retired = cluster.as_ref().is_some_and(|c| !c.contains(p));
+                    if idle > EVICT_AFTER || leading || retired {
                         let mut slots = all_slots.lock().expect("slots lock");
                         if matches!(slots.get(&p.0), Some(Entry::Open(s)) if Arc::ptr_eq(&s.status, &status))
                         {
@@ -456,7 +486,8 @@ impl FollowerReads {
                             partition = p.0,
                             idle_s = idle.as_secs(),
                             leading,
-                            "closing follower reader (nobody asks, or the node now leads the range)"
+                            retired,
+                            "closing follower reader (idle, leading, or range retired)"
                         );
                         return;
                     }
@@ -479,5 +510,88 @@ impl FollowerReads {
                 }
             },
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::*,
+        cairn_store::{LeadershipGrant, PartitionWriter, StoreLocation},
+        slatedb::object_store::{memory::InMemory, path::Path, ObjectStore},
+    };
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn follower_evicts_reader_when_range_retires() {
+        let mem: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let prefix = Path::from("");
+        let cluster = ClusterConfig::open(&mem, &prefix, 1).await.unwrap();
+        let stores = ObjectStores::single(StoreLocation::from_store(mem, "", "memory://"));
+        // Seed range 0's Db so FollowerReads can open a reader for it.
+        let w = PartitionWriter::open(
+            LeadershipGrant::single_node(PartitionId(0)),
+            stores.open_db(0).await.unwrap(),
+        )
+        .await
+        .unwrap();
+        w.seal().await.unwrap();
+
+        let followers =
+            FollowerReads::new(stores, Duration::from_secs(60)).with_cluster(cluster.clone());
+        let id = [0u8; 24];
+        let _ = followers.status(PartitionId(0), &id).await;
+        assert!(
+            followers.statuses().await.contains_key(&0),
+            "reader for live range 0 should be open"
+        );
+
+        // Retire range 0 via a split (intent -> commit) on ClusterConfig.
+        let v1 = cluster.table().version();
+        cluster
+            .update(v1, |t| {
+                let mut r = t.ranges()[0].clone();
+                r.intent = Some(cairn_store::RangeIntent::Splitting {
+                    at: 1u64 << 63,
+                    left: PartitionId(1),
+                    right: PartitionId(2),
+                });
+                cairn_store::PartitionTable::from_entries(t.version() + 1, 3, vec![r])
+            })
+            .await
+            .unwrap();
+        let v2 = cluster.table().version();
+        cluster
+            .update(v2, |t| {
+                cairn_store::PartitionTable::from_entries(
+                    t.version() + 1,
+                    3,
+                    vec![
+                        cairn_store::RangeEntry::new(0, (1u64 << 63) - 1, PartitionId(1)),
+                        cairn_store::RangeEntry::new(1u64 << 63, u64::MAX, PartitionId(2)),
+                    ],
+                )
+            })
+            .await
+            .unwrap();
+        assert!(!cluster.contains(PartitionId(0)));
+
+        // The sampling task wakes immediately on table_rx.changed() and evicts range 0
+        // well before the 60s poll interval.
+        let mut evicted = false;
+        for _ in 0..40 {
+            if !followers.statuses().await.contains_key(&0) {
+                evicted = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            evicted,
+            "retired range 0 reader was not evicted immediately"
+        );
+
+        // Subsequent queries for retired range 0 return None and do NOT reopen a reader.
+        assert!(followers.status(PartitionId(0), &id).await.is_none());
+        assert!(!followers.statuses().await.contains_key(&0));
     }
 }

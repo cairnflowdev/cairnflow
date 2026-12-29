@@ -318,6 +318,7 @@ impl SealedLog {
 
 /// Result of the centralised seal + replay for **one** range: every frame of the range in
 /// the logs of `wal_segment`, by `wal_file_id`.
+#[derive(Clone)]
 pub struct Takeover {
     range: u32,
     frames: Vec<Frame>,

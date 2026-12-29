@@ -12,18 +12,39 @@ pub(crate) async fn open_db(
     takeover: Takeover,
 ) -> Result<(Db, u64)> {
     let range = takeover.range;
-    let first = Arc::new(OnceLock::new());
-    let init = wal.writer_init(takeover, Arc::clone(&first));
-    let db = stores
-        .build_db(range, Some((Box::new(init), wal.wal_gc())))
-        .await?;
-    let first = *first.get().ok_or_else(|| {
-        StoreError::Corrupt(format!(
-            "range {range}: SlateDB opened the Db without calling WriterInit"
-        ))
-    })?;
-    wal.register_db(range, &db);
-    Ok((db, first))
+    let mut attempt = 0usize;
+    loop {
+        let first = Arc::new(OnceLock::new());
+        let init = wal.writer_init(takeover.clone(), Arc::clone(&first));
+        match stores
+            .build_db(range, Some((Box::new(init), wal.wal_gc())))
+            .await
+        {
+            Ok(db) => {
+                let first = *first.get().ok_or_else(|| {
+                    StoreError::Corrupt(format!(
+                        "range {range}: SlateDB opened the Db without calling WriterInit"
+                    ))
+                })?;
+                wal.register_db(range, &db);
+                return Ok((db, first));
+            }
+            Err(e)
+                if e.is_clock_tick_refused()
+                    && attempt < crate::writer_clock::MAX_CLOCK_FLOOR_REOPENS =>
+            {
+                attempt += 1;
+                tracing::warn!(
+                    range,
+                    attempt,
+                    error = %e,
+                    "SlateDB refused clock tick during shared-WAL open — re-reading stored floor and retrying"
+                );
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// The sequence for **acquiring a range** that uses the shared WAL:

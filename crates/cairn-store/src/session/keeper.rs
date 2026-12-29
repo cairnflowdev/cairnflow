@@ -364,12 +364,19 @@ impl LeaseKeeper {
     }
 
     fn pending(&self, version: UpdateVersion, retired: bool) -> PendingRelease {
+        let mut wal = self.released_wal();
+        if retired {
+            // X10: nobody replays the WAL of a retired (tombstoned) range — children and
+            // forks read only SSTs. Clearing `wal_segments` here (matching `gc::tomb_segments`)
+            // prevents a dirty retirement from pinning a dead WAL log on the bucket forever.
+            wal.segments.clear();
+        }
         PendingRelease {
             session: self.session.clone(),
             term: self.term,
             version,
             retired,
-            wal: self.released_wal(),
+            wal,
             held: self.wal.segments.clone(),
             wal_clean: self.wal_clean,
             data: self.data,
