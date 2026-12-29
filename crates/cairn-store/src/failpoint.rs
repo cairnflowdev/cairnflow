@@ -193,6 +193,8 @@ pub const NAMES: &[&str] = &[
     "ctl::enable_running_index::raised",
     // The same gap in `cairn-ctl cluster enable-sst-lz4`.
     "ctl::enable_sst_lz4::raised",
+    // The same gap in `cairn-ctl cluster enable-manifest-envelope`.
+    "ctl::enable_manifest_envelope::raised",
     // Tenant purge: tripwire — a row carrying another tenant slipped into the engine's
     // row-delete batch.
     "tenant_purge::foreign_row",

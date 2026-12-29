@@ -1101,6 +1101,52 @@ async fn manifest_fields_keep_their_slots() -> Result<()> {
         wal_name.as_deref() == Some(cairn_store::SHARED_WAL_NAME),
         "slot 40 of the just-closed manifest decodes by hand to {wal_name:?}"
     );
+
+    // 3. Reopen and close with the 0xCF02 vendor manifest envelope enabled: the outer
+    //    header carries `wal_name` and `closed`, while the inner `[0x00, 0x02] + ManifestV2`
+    //    leaves both fork vtable slots (40 & 42) empty so upstream SlateDB upgrades cannot
+    //    collide with them.
+    let env_admin = Admin::builder(ObjPath::from(format!("ranges/{range}")), store.clone())
+        .with_manifest_envelope(true)
+        .build();
+    env_admin.reopen_for_writes().await?;
+    env_admin.close_for_writes().await?;
+    let latest_env = env_admin
+        .read_manifest(None)
+        .await?
+        .ok_or_else(|| anyhow!("manifest lost after envelope close"))?;
+    ensure!(
+        latest_env.closed_for_writes()
+            && latest_env.wal_name() == Some(cairn_store::SHARED_WAL_NAME),
+        "0xCF02 manifest did not round-trip closed/wal_name: ({:?}, {})",
+        latest_env.wal_name(),
+        latest_env.closed_for_writes()
+    );
+    let newest_env = std::fs::read_dir(ranges_dir.join(range).join("manifest"))?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "manifest"))
+        .max()
+        .ok_or_else(|| anyhow!("no manifest after envelope close"))?;
+    let raw = std::fs::read(&newest_env)?;
+    ensure!(
+        raw.len() > 6 && u16::from_be_bytes([raw[0], raw[1]]) == 0xCF02,
+        "expected 0xCF02 envelope format tag, got {:?}",
+        &raw[..raw.len().min(6)]
+    );
+    let ext_len = u32::from_be_bytes([raw[2], raw[3], raw[4], raw[5]]) as usize;
+    let ext = &raw[6..6 + ext_len];
+    ensure!(
+        ext[0] == 0x03,
+        "expected closed|wal_name flags (0x03), got 0x{:02x}",
+        ext[0]
+    );
+    let inner = &raw[6 + ext_len..];
+    let (inner_wal, inner_closed) = manifest_slots(inner)?;
+    ensure!(
+        inner_wal.is_none() && !inner_closed,
+        "inner ManifestV2 inside 0xCF02 must not populate fork slots 40/42, got ({inner_wal:?}, {inner_closed})"
+    );
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }

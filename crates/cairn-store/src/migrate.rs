@@ -278,6 +278,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: SST_LZ4_NAME,
         run: Run::Gate,
     },
+    Migration {
+        to: MANIFEST_ENVELOPE,
+        name: MANIFEST_ENVELOPE_NAME,
+        run: Run::Gate,
+    },
 ];
 
 /// The gate step of quiet renewal: `knows ≥` this number ⇔ the binary knows `mode=solo`
@@ -524,6 +529,23 @@ pub const SST_LZ4: u32 = 18;
 /// The name of step [`SST_LZ4`] in the registry.
 pub const SST_LZ4_NAME: &str = "sst/lz4";
 
+/// The gate step of the **vendor-namespaced manifest envelope (`0xCF02`)**: `knows ≥` this
+/// number ⇔ the binary decodes `0xCF02` SlateDB manifests (carrying `closed` and `wal_name`
+/// in a length-prefixed header wrapping a vanilla upstream `ManifestV2` without fork vtable
+/// slots 40/42) and understands the `manifest_envelope=` line of `cluster-version`.
+///
+/// **Why a gate:** pre-19 binaries only accept manifest format versions `1` and `2` and reject
+/// `0xCF02` with `InvalidVersion`. While any pre-19 binary can still open a range or follow it,
+/// new binaries keep writing legacy `0x0002` manifests so rolling upgrades and rollbacks remain
+/// readable. Once all nodes know step 19, `cairn-ctl cluster enable-manifest-envelope --apply`
+/// raises `min_binary=19` and sets `manifest_envelope=on`; fresh buckets enable it from day one.
+///
+/// The gate is on ⇔ [`ClusterVersion::manifest_envelope_on`].
+pub const MANIFEST_ENVELOPE: u32 = 19;
+
+/// The name of step [`MANIFEST_ENVELOPE`] in the registry.
+pub const MANIFEST_ENVELOPE_NAME: &str = "manifest/envelope";
+
 /// Step 1: the rule book to `/2` — see [`crate::RuleStore::rewrite_as_v2`].
 /// Idempotent: no rule book, or already at `/2`, writes nothing.
 fn rules_v2(_: u32, ctx: ClusterCtx) -> BoxFuture<'static, Result<()>> {
@@ -687,6 +709,9 @@ pub struct ClusterVersion {
     pub running_index: bool,
     /// The `sst_lz4=on` line (step [`SST_LZ4`]). Read it through [`Self::sst_lz4_on`].
     pub sst_lz4: bool,
+    /// The `manifest_envelope=on` line (step [`MANIFEST_ENVELOPE`]). Read it through
+    /// [`Self::manifest_envelope_on`].
+    pub manifest_envelope: bool,
     /// Unknown lines (added by a newer binary) — written back verbatim, like
     /// `cluster.conf`.
     pub extra: Vec<String>,
@@ -745,6 +770,9 @@ impl ClusterVersion {
         }
         if self.sst_lz4 {
             out.push_str("sst_lz4=on\n");
+        }
+        if self.manifest_envelope {
+            out.push_str("manifest_envelope=on\n");
         }
         for l in &self.extra {
             out.push_str(l);
@@ -892,6 +920,13 @@ impl ClusterVersion {
                         _ => return Err(bad(format!("bad sst_lz4: {v:?}"))),
                     }
                 }
+                Some(("manifest_envelope", v)) => {
+                    out.manifest_envelope = match v {
+                        "on" => true,
+                        "off" => false,
+                        _ => return Err(bad(format!("bad manifest_envelope: {v:?}"))),
+                    }
+                }
                 _ => out.extra.push(line.to_string()),
             }
         }
@@ -1010,6 +1045,13 @@ impl ClusterVersion {
     /// feature and cannot decompress LZ4 SST blocks.
     pub fn sst_lz4_on(&self) -> bool {
         self.sst_lz4 && self.min_binary >= SST_LZ4
+    }
+
+    /// The `manifest/envelope` gate is on: the `manifest_envelope=on` line **and** `min_binary`
+    /// already blocks every binary that does not know step [`MANIFEST_ENVELOPE`] — such a binary
+    /// rejects `0xCF02` manifest envelopes with `InvalidVersion`.
+    pub fn manifest_envelope_on(&self) -> bool {
+        self.manifest_envelope && self.min_binary >= MANIFEST_ENVELOPE
     }
 }
 
@@ -1398,6 +1440,10 @@ pub async fn run_cluster_with(
                 locked.sst_lz4 = true;
                 locked.min_binary = locked.min_binary.max(SST_LZ4);
             }
+            if knows_gate(migrations, MANIFEST_ENVELOPE, MANIFEST_ENVELOPE_NAME) {
+                locked.manifest_envelope = true;
+                locked.min_binary = locked.min_binary.max(MANIFEST_ENVELOPE);
+            }
         }
         if write_cluster_version(store, prefix, &locked, tag)
             .await?
@@ -1740,6 +1786,7 @@ mod tests {
             outputs_bulk: true,
             running_index: true,
             sst_lz4: true,
+            manifest_envelope: true,
             extra: vec!["future=1".into()],
         };
         let text = String::from_utf8(cv.encode()).unwrap();
@@ -1756,6 +1803,7 @@ mod tests {
         assert!(text.contains("outputs_bulk=on\n"), "{text}");
         assert!(text.contains("running_index=on\n"), "{text}");
         assert!(text.contains("sst_lz4=on\n"), "{text}");
+        assert!(text.contains("manifest_envelope=on\n"), "{text}");
         assert!(text.contains("upgrading=3->5@host/1/42\n"), "{text}");
         assert!(text.contains("call_prefix=on\n"), "{text}");
         assert!(text.contains("call_placement=on\n"), "{text}");
@@ -1879,6 +1927,39 @@ mod tests {
             ..Default::default()
         };
         assert!(ClusterVersion::decode(&old.encode()).unwrap().sst_lz4_on());
+    }
+
+    /// The `manifest/envelope` gate needs both `manifest_envelope=on` and
+    /// `min_binary >= MANIFEST_ENVELOPE` (19): while any pre-19 binary can still start, the
+    /// gate stays off so newly written manifests remain legacy `0x0002`.
+    #[test]
+    fn manifest_envelope_needs_the_line_and_min_binary() {
+        let on = |raw: &str| {
+            ClusterVersion::decode(raw.as_bytes())
+                .unwrap()
+                .manifest_envelope_on()
+        };
+        assert!(on(
+            "cairnflow-cluster-version/1\nversion=2\nmin_binary=19\nmanifest_envelope=on\n"
+        ));
+        assert!(!on(
+            "cairnflow-cluster-version/1\nversion=2\nmin_binary=18\nmanifest_envelope=on\n"
+        ));
+        assert!(!on(
+            "cairnflow-cluster-version/1\nversion=2\nmin_binary=19\nmanifest_envelope=off\n"
+        ));
+        assert!(!on(
+            "cairnflow-cluster-version/1\nversion=2\nmin_binary=19\n"
+        ));
+        assert!(!ClusterVersion::default().manifest_envelope_on());
+        let old = ClusterVersion {
+            extra: vec!["manifest_envelope=on".into()],
+            min_binary: MANIFEST_ENVELOPE,
+            ..Default::default()
+        };
+        assert!(ClusterVersion::decode(&old.encode())
+            .unwrap()
+            .manifest_envelope_on());
     }
 
     #[test]

@@ -638,6 +638,11 @@ pub struct ClusterStatus {
     pub sst_lz4: bool,
     /// That gate's step — [`migrate::SST_LZ4`].
     pub sst_lz4_knows: u32,
+    /// The `0xCF02` vendor manifest envelope gate (`manifest_envelope=on` and a sufficient
+    /// `min_binary` — [`migrate::ClusterVersion::manifest_envelope_on`]).
+    pub manifest_envelope: bool,
+    /// That gate's step — [`migrate::MANIFEST_ENVELOPE`].
+    pub manifest_envelope_knows: u32,
     pub sessions: Vec<SessionView>,
 }
 
@@ -2074,6 +2079,8 @@ impl Ctl {
             running_index_knows: migrate::RUNNING_INDEX,
             sst_lz4: cv.sst_lz4_on(),
             sst_lz4_knows: migrate::SST_LZ4,
+            manifest_envelope: cv.manifest_envelope_on(),
+            manifest_envelope_knows: migrate::MANIFEST_ENVELOPE,
             sessions: self.sessions(now).await?,
         })
     }
@@ -2907,6 +2914,24 @@ impl Ctl {
         .await
     }
 
+    /// `cluster enable-manifest-envelope`: turns on the `manifest/envelope` gate (step 19).
+    /// Refused while there is a live session whose binary does not know step 19 (pre-19 binaries
+    /// reject `0xCF02` manifests with `InvalidVersion`); CAS `min_binary=19`, wait, check again,
+    /// CAS `manifest_envelope=on`.
+    pub async fn enable_manifest_envelope(&self, opts: &RepairOptions) -> CtlResult<RepairReport> {
+        self.enable_gate(
+            opts,
+            &OneWayGate {
+                k: migrate::MANIFEST_ENVELOPE,
+                what: "manifest envelope (0xCF02) gate",
+                failpoint: "ctl::enable_manifest_envelope::raised",
+                on: migrate::ClusterVersion::manifest_envelope_on,
+                set: |cv| cv.manifest_envelope = true,
+            },
+        )
+        .await
+    }
+
     /// `cluster enable-tenant-purge`: turns on the `tenants/purge` gate — refused while
     /// there is a session of a binary not knowing step 11 (that binary reads `deleting` as
     /// `suspended`: it does not block reads and does not delete rows), CAS
@@ -3328,7 +3353,9 @@ impl Ctl {
         // One-way gates: v6 outbox rows, callers carrying the `cairnflow-call-placement`
         // marker, `Streams` rows or schedules may already be in the Db, the key registry
         // may already be `/2` — a binary not knowing that step must not start again.
-        let floor = if cv.sst_lz4 {
+        let floor = if cv.manifest_envelope {
+            migrate::MANIFEST_ENVELOPE
+        } else if cv.sst_lz4 {
             migrate::SST_LZ4
         } else if cv.running_index {
             migrate::RUNNING_INDEX

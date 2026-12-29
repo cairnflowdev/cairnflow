@@ -344,6 +344,11 @@ impl RangeSpawner {
                 let outputs_bulk = cv.outputs_bulk_on();
                 let running_index = cv.running_index_on();
                 let sst_lz4 = cv.sst_lz4_on();
+                let manifest_envelope = cv.manifest_envelope_on();
+                let range_stores = me
+                    .stores
+                    .with_sst_lz4(sst_lz4)
+                    .with_manifest_envelope(manifest_envelope);
                 let data = keeper.data();
                 cairn_store::migrate::check_range_data(partition.0, data, knows)?;
                 // Missing range-Db-level steps: they touch the manifest and the owner record,
@@ -393,7 +398,7 @@ impl RangeSpawner {
                 // Reads the WAL-kind mark in the manifest, rewrites it only if it differs — a
                 // retry reads again before writing, so it is repeatable.
                 let replay_hint = open_io("WAL kind mark", Some(&keeper), || {
-                    me.stores.adopt_shared_wal(partition.0)
+                    range_stores.adopt_shared_wal(partition.0)
                 })
                 .await?;
                 // SM-13 tripwire: getting here with a quiescing source means the coordinator
@@ -413,7 +418,6 @@ impl RangeSpawner {
                     // The range's own window: the stream cuts at the smallest
                     // among the ranges with frames waiting.
                     wal.set_range_window(partition.0, me.windows.get(partition.0));
-                    let range_stores = me.stores.with_sst_lz4(sst_lz4);
                     Ok::<_, EngineError>(
                         acquire_shared_with_hint(
                             &range_stores,
