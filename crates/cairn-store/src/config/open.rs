@@ -160,9 +160,9 @@ impl ObjectStores {
                 .sst_lz4
                 .then_some(slatedb::config::CompressionCodec::Lz4),
             compactor_options: Some(compactor.clone()),
-            // The shared WAL builds its GC with a separate builder (below) — with two
-            // overlapping configs SlateDB warns on every open.
-            garbage_collector_options: shared.is_none().then(|| gc_options(&self.polls, range)),
+            // GC is always built via `GarbageCollectorBuilder` below so both shared and
+            // native WAL paths share the same node clock and optional `ClockSkewGcFilter`.
+            garbage_collector_options: None,
             ..Default::default()
         };
         if let Some(max_unflushed) = self.max_unflushed_bytes {
@@ -175,11 +175,17 @@ impl ObjectStores {
             let floor = crate::writer_clock::read_stored_floor(self, range).await?;
             let floor_clock =
                 (floor > 0).then(|| Arc::new(crate::writer_clock::FloorClock::for_node(floor)));
+            // Node's own clock (or deterministic sim clock) for GC and boundary_trust_window:
+            // kept separate from `FloorClock` so a +1h clock-ahead failover neither
+            // accelerates SlateDB GC nor freezes the 150s boundary trust window.
+            let node_clock: Arc<dyn slatedb_common::clock::SystemClock> =
+                crate::entropy::slatedb_clock()
+                    .unwrap_or_else(|| Arc::new(slatedb_common::clock::DefaultSystemClock::new()));
             let effective_clock: Option<Arc<dyn slatedb_common::clock::SystemClock>> =
                 if let Some(fc) = &floor_clock {
                     Some(Arc::clone(fc) as Arc<dyn slatedb_common::clock::SystemClock>)
                 } else {
-                    crate::entropy::slatedb_clock()
+                    Some(Arc::clone(&node_clock))
                 };
             // Always construct a `CompactorBuilder` so every range Db shares the node-wide
             // `compaction_semaphore` (and wraps the compactor store with the `io_delay`
@@ -227,6 +233,7 @@ impl ObjectStores {
             if let Some(clock) = effective_clock {
                 builder = builder.with_system_clock(clock);
             }
+            builder = builder.with_gc_clock(Arc::clone(&node_clock));
             if let Some(window) = boundary_trust_window(&self.polls) {
                 builder = builder.with_boundary_trust_window(window);
             }
@@ -239,20 +246,30 @@ impl ObjectStores {
             if let Some(wal) = &self.wal {
                 builder = builder.with_wal_object_store(Arc::clone(wal.store()));
             }
-            if let Some((init, wal_gc)) = shared {
+            let mut gc_opts = gc_options(&self.polls, range);
+            if shared.is_some() {
                 // The shared WAL has no WAL objects or fences under `<root>/wal/`: the Db's
                 // GC only cleans manifests and SSTs; the shared log's objects are the job of
                 // the node's merged GC.
-                let mut opts = gc_options(&self.polls, range);
-                opts.wal_fence_options = None;
-                builder = builder.with_wal_writer(init).with_gc_builder(
-                    slatedb::GarbageCollectorBuilder::new(
-                        self.range_path(range),
-                        Arc::clone(self.main.store()),
-                    )
-                    .with_options(opts)
-                    .with_wal_gc(wal_gc),
-                );
+                gc_opts.wal_fence_options = None;
+            }
+            let mut gc_builder = slatedb::GarbageCollectorBuilder::new(
+                self.range_path(range),
+                Arc::clone(self.main.store()),
+            )
+            .with_options(gc_opts);
+            if let Some(sc) = self.main.store_clock() {
+                let max_skew = self.polls.gc_min_age / 4;
+                if !max_skew.is_zero() {
+                    gc_builder = gc_builder.with_gc_filter(Arc::new(
+                        crate::store_clock::ClockSkewGcFilter::new(sc.clone(), max_skew),
+                    ));
+                }
+            }
+            if let Some((init, wal_gc)) = shared {
+                builder = builder
+                    .with_wal_writer(init)
+                    .with_gc_builder(gc_builder.with_wal_gc(wal_gc));
                 // `shared` is moved (not `Clone`): a shared-WAL open cannot loop inside `build_db`,
                 // so any clock-floor race on that path is retried at the caller (`acquire_shared`).
                 let stall = crate::failpoint::stall_if("store::open_db::stall", range);
@@ -275,6 +292,7 @@ impl ObjectStores {
                 }
                 return Ok(db);
             }
+            builder = builder.with_gc_builder(gc_builder);
             // SlateDB retries object store errors without bound: bound the whole open. Past
             // the bound ⇒ `Io`, the range claim fails, the keeper yields and the leadership
             // loop backs off — another node gets a chance. Dropping the future midway is safe:
