@@ -2535,10 +2535,10 @@ async fn main() {
 
 /// Builds the HTTP path for `cairn invoke` (with or without `--send` and `--scope`).
 fn invoke_path(scope: Option<&str>, service: &str, handler: &str, send: bool) -> String {
-    let verb = if send { "send" } else { "invoke" };
+    let suffix = if send { "/send" } else { "" };
     match scope {
-        Some(sc) => format!("/scope/{sc}/{verb}/{service}/{handler}"),
-        None => format!("/{verb}/{service}/{handler}"),
+        Some(sc) => format!("/scope/{sc}/invoke/{service}/{handler}{suffix}"),
+        None => format!("/invoke/{service}/{handler}{suffix}"),
     }
 }
 
@@ -2823,7 +2823,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "red until invoke --send uses trailing /send suffix"]
     fn invoke_path_uses_trailing_send_suffix() {
         assert_eq!(
             invoke_path(None, "Orders", "submit", false),
