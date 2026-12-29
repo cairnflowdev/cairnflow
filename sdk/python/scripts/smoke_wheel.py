@@ -6,7 +6,8 @@
    exactly the modules of ``src/cairnflow`` (``py.typed`` included) plus its metadata;
    the sdist holds ``src/``, ``README.md``, ``LICENSE`` and ``pyproject.toml``.
 2. Installs the wheel, with no extra, into a fresh virtual environment **outside the
-   repo**: ``cairnflow`` must be the only distribution installed (no runtime dependency).
+   repo**: only ``cairnflow`` and its pure-Python HTTP/2 stack (``h2``, ``hyperframe``,
+   ``hpack``) may be installed.
 3. Runs an app from a temporary directory with ``python -I``, so nothing of the checkout
    is importable: the package comes from the environment, ``__version__`` matches
    ``pyproject.toml``, ``py.typed`` is shipped. The app serves a virtual object, starts a
@@ -213,9 +214,11 @@ def main() -> None:
         py = venv / "bin" / "python"
         run("uv", "pip", "install", "--quiet", "--python", py, wheels[0])
         listed = run("uv", "pip", "list", "--python", py, "--format", "freeze").stdout.split()
-        if [x.split("==")[0] for x in listed] != ["cairnflow"]:
-            fail(f"installing the wheel pulled more than cairnflow: {listed}")
-        print("install ok: no runtime dependency")
+        installed = {x.split("==")[0].lower() for x in listed}
+        expected = {"cairnflow", "h2", "hyperframe", "hpack"}
+        if installed != expected:
+            fail(f"installing the wheel pulled unexpected packages: {sorted(installed)} (expected {sorted(expected)})")
+        print("install ok: pure-Python h2 stack only")
 
         # 3. The app, isolated from the checkout.
         work = tmp / "app"

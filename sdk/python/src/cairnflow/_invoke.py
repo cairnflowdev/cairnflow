@@ -44,7 +44,7 @@ from ._wire import (
 )
 from ._values import Segments, ValueOptions
 from ._wire import ValueLayoutError, decode_segment_urls
-from .context import LOG_ORDER, Context, ContinueAsNew, QueueMark
+from .context import LOG_ORDER, Context, ContinueAsNew, QueueMark, ScheduleMark
 from .errors import JournalMismatch, PauseError, SegmentedValueError, Suspend, TerminalError
 
 #: The wire version this SDK speaks at most.
@@ -59,14 +59,14 @@ QUEUE_SEQ_HEADER = "cairnflow-queue-seq"
 Handler = Callable[..., Any]
 
 
-def _parse_schedule(v: str | None) -> tuple[str, int] | None:
+def _parse_schedule(v: str | None) -> ScheduleMark | None:
     if v is None:
         return None
     i = v.rfind("@")
     if i <= 0:
         return None
     try:
-        return v[:i], int(v[i + 1 :])
+        return ScheduleMark(name=v[:i], at_ms=int(v[i + 1 :]))
     except ValueError:
         return None
 

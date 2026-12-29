@@ -69,6 +69,14 @@ from .errors import RunFailure, TerminalError
 
 
 @dataclass(frozen=True, slots=True)
+class ScheduleMark:
+    """Server-side schedule origin of a run (``cairnflow-schedule``)."""
+
+    name: str
+    at_ms: int
+
+
+@dataclass(frozen=True, slots=True)
 class QueueMark:
     """Durable queue origin of a run (``cairnflow-queue`` and ``cairnflow-queue-seq``)."""
 
@@ -112,21 +120,32 @@ def _ms(delay: timedelta | float) -> float:
 
 
 class _Random:
-    """xorshift64*, seeded from ``StartMessage.random_seed``: identical to the TS SDK."""
+    """xorshift64*, seeded from ``StartMessage.random_seed``: identical to the TS/Go/Rust SDKs."""
 
     _MASK = (1 << 64) - 1
 
     def __init__(self, seed: int) -> None:
         self._s = seed if seed else 0x9E3779B97F4A7C15
 
-    def __call__(self) -> float:
+    def next_u64(self) -> int:
         s = self._s
         s ^= (s >> 12) & self._MASK
         s = (s ^ ((s << 25) & self._MASK)) & self._MASK
         s ^= (s >> 27) & self._MASK
         self._s = s
-        v = (s * 0x2545F4914F6CDD1D) & self._MASK
-        return (v >> 11) / 2**53
+        return (s * 0x2545F4914F6CDD1D) & self._MASK
+
+    def __call__(self) -> float:
+        return (self.next_u64() >> 11) / 2**53
+
+    def uuid_v4(self) -> str:
+        hi = self.next_u64()
+        lo = self.next_u64()
+        buf = bytearray(hi.to_bytes(8, "big") + lo.to_bytes(8, "big"))
+        buf[6] = (buf[6] & 0x0F) | 0x40
+        buf[8] = (buf[8] & 0x3F) | 0x80
+        h = buf.hex()
+        return f"{h[0:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:]}"
 
 
 class DurableFuture(Generic[T]):
@@ -522,7 +541,8 @@ class Context:
         self._turn = turn
         self._start = start
         self._wire_version = wire_version
-        self.random: Callable[[], float] = _Random(start.random_seed)
+        self._rng = _Random(start.random_seed)
+        self.random: Callable[[], float] = self._rng
         # An empty map + partial=false cannot be told apart from a v1 runtime on the wire,
         # so the snapshot is only trusted when it is not empty.
         self._state: dict[str, bytes] | None
@@ -576,9 +596,13 @@ class Context:
         return self._start.retry_count
 
     @property
-    def schedule(self) -> tuple[str, int] | None:
-        """``(name, time ms)`` when the run was fired by a server-side schedule."""
+    def schedule(self) -> ScheduleMark | None:
+        """Schedule origin (``name``, ``at_ms``) when fired by a server-side schedule."""
         return self._turn.schedule
+
+    def uuid(self) -> str:
+        """Returns a deterministic RFC 4122 v4 UUID drawn from the invocation's PRNG."""
+        return self._rng.uuid_v4()
 
     @property
     def queue(self) -> QueueMark | None:

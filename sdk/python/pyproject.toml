@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "cairnflow"
 version = "0.1.0b2"
-description = "Python SDK for Cairnflow, a durable execution engine. No runtime dependencies."
+description = "Python SDK for Cairnflow, a durable execution engine."
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
@@ -18,11 +18,11 @@ classifiers = [
   "Programming Language :: Python :: 3 :: Only",
   "Typing :: Typed",
 ]
-dependencies = []
+dependencies = ["h2>=4.1,<5"]
 
 [project.optional-dependencies]
-# BIDI_STREAM: h2c (HTTP/2 cleartext, prior knowledge) on the same port as HTTP/1.1.
-bidi = ["h2>=4.1,<5"]
+# Kept as an empty extra for backwards compatibility (`h2` is now a default dependency).
+bidi = []
 # Faster Ed25519 verification of request identity (a pure-Python fallback is built in).
 crypto = ["cryptography>=42"]
 

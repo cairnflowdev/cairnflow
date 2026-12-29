@@ -573,5 +573,31 @@ class ArtifactGetTest(unittest.IsolatedAsyncioTestCase):
 TS_RANDOM_SEED_42 = [0.33908526400192196, 0.7822558479199243, 0.7901370452687786]
 
 
+class ScheduleAndUuidTest(unittest.IsolatedAsyncioTestCase):
+    async def test_schedule_mark_dataclass_and_uuid(self) -> None:
+        import re
+        from cairnflow import ScheduleMark
+
+        seen_schedule: list[ScheduleMark | None] = []
+        seen_uuids: list[tuple[str, str]] = []
+
+        async def h(ctx: Context, _x: Any) -> str:
+            seen_schedule.append(ctx.schedule)
+            seen_uuids.append((ctx.uuid(), ctx.uuid()))
+            return "ok"
+
+        inp = F.input_(None, {"cairnflow-schedule": "nightly@1700000000000"})
+        body = F.start(1, seed=42) + inp
+        await run_turn(h, body)
+        await run_turn(h, body)
+
+        self.assertEqual(seen_schedule[0], ScheduleMark(name="nightly", at_ms=1700000000000))
+        self.assertEqual(seen_uuids[0], seen_uuids[1], "ctx.uuid() must be deterministic across replays")
+        self.assertNotEqual(seen_uuids[0][0], seen_uuids[0][1])
+        v4 = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+        self.assertRegex(seen_uuids[0][0], v4)
+        self.assertRegex(seen_uuids[0][1], v4)
+
+
 if __name__ == "__main__":
     unittest.main()

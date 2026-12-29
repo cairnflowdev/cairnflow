@@ -18,9 +18,8 @@
 
     asyncio.run(serve([orders], port=9080))
 
-No runtime dependencies (``BIDI_STREAM`` needs the ``bidi`` extra: ``h2``). Implements
-``docs/protocol-v1.md`` on the side of whoever writes the code; the conformance traces in
-``conformance/`` check it byte by byte.
+Implements ``docs/protocol-v1.md`` on the side of whoever writes the code; the conformance
+traces in ``conformance/`` check it byte by byte.
 """
 
 from ._invoke import MAX_PROTOCOL_VERSION, MIN_PROTOCOL_VERSION, run_once, run_turn
@@ -71,6 +70,7 @@ from .context import (
     DurableFuture,
     DurablePromise,
     QueueMark,
+    ScheduleMark,
     ScopedContext,
     Span,
     Stream,
@@ -122,6 +122,7 @@ __all__ = [
     "QueueHandle",
     "QueueList",
     "QueueMark",
+    "ScheduleMark",
     "QueueMessage",
     "QueuesClient",
     "QueueTarget",

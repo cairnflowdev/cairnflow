@@ -492,19 +492,47 @@ class _Session:
         self.flush()
 
 
-async def _connection(endpoint: Endpoint, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-    from .serve import _connection as h1
+async def _connection(
+    endpoint: Endpoint,
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    *,
+    head_timeout: float | None = None,
+    body_timeout: float | None = None,
+    idle_timeout: float | None = None,
+    sessions: set[_Session] | None = None,
+    active: set[asyncio.Task[Any]] | None = None,
+) -> None:
+    from .serve import _HEAD_TIMEOUT, _connection as h1
 
+    ht = _HEAD_TIMEOUT if head_timeout is None else head_timeout
     seen = b""
     # One differing byte is enough to conclude h1: "PRI " and "POST" differ at byte 2.
+    # Bound the preface sniff so silent/trickling slowloris connections are dropped.
+    deadline = asyncio.get_running_loop().time() + ht
     while len(seen) < len(H2_PREFACE) and H2_PREFACE.startswith(seen):
-        chunk = await reader.read(65536)
+        left = deadline - asyncio.get_running_loop().time()
+        if left <= 0:
+            writer.close()
+            return
+        try:
+            chunk = await asyncio.wait_for(reader.read(65536), timeout=left)
+        except asyncio.TimeoutError:
+            writer.close()
+            return
         if not chunk:
             writer.close()
             return
         seen += chunk
     if seen.startswith(H2_PREFACE):
-        await _Session(endpoint, writer).run(reader, seen)
+        sess = _Session(endpoint, writer)
+        if sessions is not None:
+            sessions.add(sess)
+        try:
+            await sess.run(reader, seen)
+        finally:
+            if sessions is not None:
+                sessions.discard(sess)
         return
     # HTTP/1.1: hand over a reader that replays what was already read.
     replay = asyncio.StreamReader(limit=64 << 10)
@@ -521,10 +549,45 @@ async def _connection(endpoint: Endpoint, reader: asyncio.StreamReader, writer: 
 
     task = asyncio.get_running_loop().create_task(pump())
     try:
-        await h1(endpoint, replay, writer)
+        await h1(
+            endpoint,
+            replay,
+            writer,
+            head_timeout=head_timeout,
+            body_timeout=body_timeout,
+            idle_timeout=idle_timeout,
+            active=active,
+        )
     finally:
         task.cancel()
 
 
-async def start_bidi(endpoint: Endpoint, *, host: str, port: int) -> asyncio.Server:
-    return await asyncio.start_server(lambda r, w: _connection(endpoint, r, w), host, port, limit=64 << 10)
+async def start_bidi(
+    endpoint: Endpoint,
+    *,
+    host: str,
+    port: int,
+    head_timeout: float | None = None,
+    body_timeout: float | None = None,
+    idle_timeout: float | None = None,
+) -> asyncio.Server:
+    sessions: set[_Session] = set()
+    active: set[asyncio.Task[Any]] = set()
+    server = await asyncio.start_server(
+        lambda r, w: _connection(
+            endpoint,
+            r,
+            w,
+            head_timeout=head_timeout,
+            body_timeout=body_timeout,
+            idle_timeout=idle_timeout,
+            sessions=sessions,
+            active=active,
+        ),
+        host,
+        port,
+        limit=64 << 10,
+    )
+    server._cairn_sessions = sessions  # type: ignore[attr-defined]
+    server._cairn_active = active  # type: ignore[attr-defined]
+    return server

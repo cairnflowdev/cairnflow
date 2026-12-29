@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from .context import QueueMark
+    from .context import QueueMark, ScheduleMark
 
 from ._loop import DeterministicLoop
 from ._wire import (
@@ -162,7 +162,7 @@ class Turn:
         self.wire_version = 0
         self.attempt = 0
         self.min_log_level = "info"
-        self.schedule: tuple[str, int] | None = None
+        self.schedule: ScheduleMark | None = None
         self.queue: QueueMark | None = None
         self.headers: dict[str, str] = {}
         #: The SDK's wall clock (ms). Fixed by the conformance runner.
