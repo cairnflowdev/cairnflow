@@ -33,6 +33,7 @@ pub const MIN_DEV_POLL_MS: u64 = 100;
 
 const DISCOVER_POLL_TIMEOUT: Duration = Duration::from_secs(2);
 const REGISTER_TIMEOUT: Duration = Duration::from_secs(10);
+const WORKER_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Backing store choice for `cairn dev`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -330,6 +331,87 @@ impl SdkWatcher {
     }
 }
 
+/// Watches `GET /workers` on the local dev node and emits human-readable
+/// `[dev] worker connected` / `[dev] worker disconnected` lines on transitions.
+pub struct WorkerWatcher {
+    workers_url: String,
+    client: reqwest::Client,
+    /// `worker_id -> (pool, revision)`
+    online: BTreeMap<String, (String, Option<String>)>,
+}
+
+impl WorkerWatcher {
+    pub fn new(node_url: impl Into<String>) -> Self {
+        let base = node_url.into().trim_end_matches('/').to_string();
+        Self {
+            workers_url: format!("{base}/workers"),
+            client: reqwest::Client::new(),
+            online: BTreeMap::new(),
+        }
+    }
+
+    /// Computes `[dev] worker connected/disconnected` log lines for a fresh snapshot.
+    pub fn apply_snapshot(
+        &mut self,
+        next: BTreeMap<String, (String, Option<String>)>,
+    ) -> Vec<String> {
+        let mut lines = Vec::new();
+        for (id, (pool, rev)) in &next {
+            if !self.online.contains_key(id) {
+                let rev_suffix = rev
+                    .as_deref()
+                    .filter(|r| !r.is_empty())
+                    .map(|r| format!(" revision={r}"))
+                    .unwrap_or_default();
+                lines.push(format!(
+                    "[dev] worker connected: pool={pool} id={id}{rev_suffix}"
+                ));
+            }
+        }
+        for (id, (pool, _)) in &self.online {
+            if !next.contains_key(id) {
+                lines.push(format!("[dev] worker disconnected: pool={pool} id={id}"));
+            }
+        }
+        self.online = next;
+        lines
+    }
+
+    pub async fn poll_once(&mut self) -> Vec<String> {
+        let Ok(resp) = self
+            .client
+            .get(&self.workers_url)
+            .timeout(DISCOVER_POLL_TIMEOUT)
+            .send()
+            .await
+        else {
+            return Vec::new();
+        };
+        if !resp.status().is_success() {
+            return Vec::new();
+        }
+        let Ok(val) = resp.json::<Value>().await else {
+            return Vec::new();
+        };
+        let mut next = BTreeMap::new();
+        if let Some(arr) = val.get("workers").and_then(Value::as_array) {
+            for w in arr {
+                let Some(id) = w.get("workerId").and_then(Value::as_str) else {
+                    continue;
+                };
+                let pool = w
+                    .get("pool")
+                    .and_then(Value::as_str)
+                    .unwrap_or("default")
+                    .to_string();
+                let rev = w.get("revision").and_then(Value::as_str).map(String::from);
+                next.insert(id.to_string(), (pool, rev));
+            }
+        }
+        self.apply_snapshot(next)
+    }
+}
+
 /// Start the local development node, optionally run the SDK auto-discovery
 /// watcher, and shut down cleanly on Ctrl+C (or SIGTERM on Unix).
 pub async fn run_dev(opts: DevOptions) -> Result<(), String> {
@@ -353,6 +435,21 @@ pub async fn run_dev(opts: DevOptions) -> Result<(), String> {
     println!("Press Ctrl+C to stop.");
 
     let (stop_tx, mut stop_rx) = watch::channel(false);
+    let mut worker_stop_rx = stop_tx.subscribe();
+    let worker_handle = {
+        let mut ww = WorkerWatcher::new(base_url.clone());
+        tokio::spawn(async move {
+            loop {
+                for line in ww.poll_once().await {
+                    println!("{line}");
+                }
+                tokio::select! {
+                    _ = worker_stop_rx.changed() => break,
+                    _ = tokio::time::sleep(WORKER_POLL_INTERVAL) => {}
+                }
+            }
+        })
+    };
     let watcher_handle = if opts.sdk_urls.is_empty() {
         None
     } else {
@@ -374,6 +471,7 @@ pub async fn run_dev(opts: DevOptions) -> Result<(), String> {
     wait_for_shutdown_signal().await;
     println!("\n[dev] shutting down...");
     let _ = stop_tx.send(true);
+    let _ = worker_handle.await;
     if let Some(handle) = watcher_handle {
         let _ = handle.await;
     }
@@ -400,5 +498,28 @@ async fn wait_for_shutdown_signal() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_watcher_reports_connected_and_disconnected() {
+        let mut ww = WorkerWatcher::new("http://127.0.0.1:8080");
+        let mut snap1 = BTreeMap::new();
+        snap1.insert(
+            "w-1".to_string(),
+            ("orders".to_string(), Some("sha-abc".to_string())),
+        );
+        let ev1 = ww.apply_snapshot(snap1.clone());
+        assert_eq!(
+            ev1,
+            vec!["[dev] worker connected: pool=orders id=w-1 revision=sha-abc"]
+        );
+        assert!(ww.apply_snapshot(snap1).is_empty());
+        let ev2 = ww.apply_snapshot(BTreeMap::new());
+        assert_eq!(ev2, vec!["[dev] worker disconnected: pool=orders id=w-1"]);
     }
 }
