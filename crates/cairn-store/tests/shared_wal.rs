@@ -2717,6 +2717,45 @@ async fn gc_floor_advances_past_frames_of_retired_range_whose_db_remains() -> Re
     Ok(())
 }
 
+/// **X10:** a dirty retirement (`LeaseKeeper::retire` without sealing first) must still
+/// clear `wal_segments` on the owner tombstone so the dead WAL log is not pinned forever.
+#[tokio::test]
+#[ignore = "red until M1.4b"]
+async fn dirty_retire_clears_wal_segments_on_tombstone() -> Result<()> {
+    let b = bucket();
+    let a = node(&b, "a", fast()).await?;
+    let (mut w0, k0) = acquire(&b, &a, 0).await?;
+    put(&mut w0, 1, b"x").await?;
+    w0.wait_durable().await?;
+
+    // Retire without calling `writer_sealed()` (dirty retirement).
+    k0.retire().await?;
+    drop(w0);
+    a.wal.forget_db(0);
+
+    let prefix = b.stores.main().prefix().as_ref();
+    let owner_path = if prefix.is_empty() {
+        Path::from("owners/range-0")
+    } else {
+        Path::from(format!("{prefix}/owners/range-0"))
+    };
+    let raw = b
+        .stores
+        .main()
+        .store()
+        .get(&owner_path)
+        .await?
+        .bytes()
+        .await?;
+    let text = std::str::from_utf8(&raw)?;
+    assert!(text.contains("retired=1"), "expected tombstone:\n{text}");
+    assert!(
+        !text.contains("wal_segment="),
+        "dirty retirement tombstone must drop wal_segments (X10):\n{text}"
+    );
+    Ok(())
+}
+
 /// **A hung reference read must not hang the floor GC round** (every I/O await
 /// in a background loop has a cap). `stored_refs` reads the stored manifest
 /// through `Admin::referenced_wal_ranges`, and `Admin`'s store retries
