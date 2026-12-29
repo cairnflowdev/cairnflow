@@ -195,8 +195,9 @@ pub struct EgressPolicy {
     /// `getaddrinfo`. Only tests set it (a fake resolver for DNS rebinding,
     /// `tests/egress_policy.rs`).
     pub resolver: Option<Resolver>,
-    /// Optional extension hook consulted before sending tenant outbound HTTP requests.
-    pub hook: Option<Arc<dyn TenantEgressHook>>,
+    /// Optional extension hooks consulted in order before sending tenant outbound HTTP
+    /// requests; the first hook returning a non-[`EgressOverride::Default`] decision wins.
+    pub hooks: Vec<Arc<dyn TenantEgressHook>>,
     /// TLS roots **replacing** the system root store for the tenant client — so
     /// tests can build a fake `https://` edge (`tests/common/tls_edge.rs`).
     /// Empty = the system store (`rustls-platform-verifier`). Only `testkit`
@@ -220,7 +221,7 @@ impl std::fmt::Debug for EgressPolicy {
             .field("allow", &self.allow)
             .field("deny", &self.deny)
             .field("resolver", &self.resolver.as_ref().map(|_| "<custom>"))
-            .field("hook", &self.hook.as_ref().map(|_| "<custom>"))
+            .field("hooks", &self.hooks.len())
             .finish_non_exhaustive()
     }
 }
@@ -546,7 +547,7 @@ impl TenantHttp {
         tenant: Option<&cairn_store::TenantId>,
         req: reqwest::Request,
     ) -> Result<reqwest::Response, TenantError> {
-        if let Some(hook) = &self.policy.hook {
+        for hook in &self.policy.hooks {
             match hook.resolve(tenant, req.url(), self.h2c) {
                 EgressOverride::Deny(d) => return Err(TenantError::Denied(d)),
                 EgressOverride::Client(tc) => {

@@ -344,6 +344,7 @@ pub(super) async fn resolve_auth(
         key_rate: None,
         bearer_failures: crate::auth::bearer_failure_limiter(),
         extra_caps: None,
+        ingress_guards: Vec::new(),
     })
 }
 

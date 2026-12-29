@@ -89,7 +89,9 @@ pub async fn start(cfg: NodeConfig) -> Result<RunningNode, Error> {
         deploy_no_rr_compression,
         deploy_require_compression,
         values,
-        store_decorator,
+        saas_profile: _,
+        store_decorators,
+        ingress_guards,
         telemetry_sink,
         extensions,
     } = cfg;
@@ -124,10 +126,9 @@ pub async fn start(cfg: NodeConfig) -> Result<RunningNode, Error> {
     // Local directory (`--data-dir`): an exclusive lock, CAS emulated within the process —
     // before any operation on the store, gates included.
     let (stores, local_lock) = stores.exclusive_local()?;
-    let stores = match store_decorator {
-        Some(dec) => stores.map_stores(|tier, store| dec.decorate(tier, store)),
-        None => stores,
-    };
+    let stores = store_decorators.into_iter().fold(stores, |s, dec| {
+        s.map_stores(|tier, store| dec.decorate(tier, store))
+    });
     let stores = match flush_interval {
         Some(every) => stores.with_flush_interval(every),
         None => stores,
@@ -833,6 +834,11 @@ pub async fn start(cfg: NodeConfig) -> Result<RunningNode, Error> {
         .queue_ingress
         .set(crate::ingress::QueueIngress::new(state.clone()));
     let mut state = state;
+    if !ingress_guards.is_empty() {
+        let mut auth_with_guards = state.auth().clone();
+        auth_with_guards.ingress_guards = ingress_guards;
+        state = state.with_auth(auth_with_guards);
+    }
     let ext_ctx = if extensions.is_empty() {
         None
     } else {
@@ -847,7 +853,9 @@ pub async fn start(cfg: NodeConfig) -> Result<RunningNode, Error> {
                 cluster_secret.clone(),
                 crate::invoker::internal_http(),
             ),
+            registry_sync: registry_sync.clone(),
             shutdown: ext_shutdown_rx,
+            tunnels: tunnels.clone(),
         };
         let mut extra_ingress = Vec::new();
         let mut extra_internal = Vec::new();

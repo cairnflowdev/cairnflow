@@ -20,8 +20,8 @@ use {
         audit::Class,
         auth::{AuthConfig, Capability, Caps, Need},
         ext::{
-            BoxFuture, DeclaredRoute, ExtensionContext, ExtensionRoutes, NodeExtension,
-            StoreDecorator,
+            BoxFuture, DeclaredRoute, ExtensionContext, ExtensionRouterBuilder, ExtensionRoutes,
+            IngressGuard, NodeExtension, StoreDecorator,
         },
         ingress::{QueueEnqueueRequest, QueueIngress, QueueMessage},
         node::{self, NodeMode},
@@ -432,7 +432,7 @@ async fn store_decorator_wraps_opened_tiers() -> Result<()> {
         tiers: Mutex::new(Vec::new()),
     });
     let mut cfg = common::test_config(NodeMode::single(1));
-    cfg.store_decorator = Some(dec.clone());
+    cfg.store_decorators.push(dec.clone());
     let running = node::start(cfg).await.map_err(|e| anyhow!("{e}"))?;
     let tiers = dec.tiers.lock().unwrap().clone();
     ensure!(
@@ -620,5 +620,154 @@ async fn extension_cluster_peers_discovers_and_calls_signed_internal_route() -> 
 
     node_b.node.shutdown().await;
     node_a.node.shutdown().await;
+    Ok(())
+}
+
+/// M2.4 seams: `ExtensionRouterBuilder`, fail-closed audit preserving `Class::Exempt`,
+/// post-auth `IngressGuard`, `ExtensionContext::registry_sync` & `pull_workers()`, and
+/// composable `store_decorators` + `egress.hooks`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m2_4_extension_builder_exempt_audit_ingress_guard_and_registry_sync() -> Result<()> {
+    struct GuardedExt {
+        workers_checked: AtomicBool,
+        sync_ran: AtomicBool,
+    }
+    impl NodeExtension for GuardedExt {
+        fn name(&self) -> &'static str {
+            "m24-ext"
+        }
+        fn routes(&self, _ctx: &ExtensionContext) -> ExtensionRoutes {
+            let mut routes = ExtensionRouterBuilder::new()
+                .get(
+                    "/ext-m24/ping",
+                    || async { Json(serde_json::json!({"ok": true})) },
+                    Need::Open,
+                )
+                .post(
+                    "/ext-m24/webhook/{id}",
+                    || async { Json(serde_json::json!({"accepted": true})) },
+                    Need::Open,
+                    Class::Exempt("signed webhook receiver"),
+                )
+                .post(
+                    "/ext-m24/audited",
+                    || async { Json(serde_json::json!({"written": true})) },
+                    Need::Any(Caps::of(&[Capability::Cluster])),
+                    Class::Object("ext.m24.write"),
+                )
+                .build();
+            // Intentionally mount an undeclared mutation route to prove fail-closed
+            // `audit::object_layer` blocks it with 500 rather than letting it run.
+            routes.ingress = routes.ingress.map(|r| {
+                r.route(
+                    "/ext-m24/undeclared-write",
+                    post(|| async { Json(serde_json::json!({"oops": true})) }),
+                )
+            });
+            routes
+        }
+        fn start<'a>(&'a self, ctx: &'a ExtensionContext) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async move {
+                let workers = ctx.pull_workers(None);
+                assert!(workers.is_empty());
+                self.workers_checked.store(true, Ordering::SeqCst);
+                ctx.registry_sync
+                    .write(async { () }, |_| cairn_server::registry_sync::After::Quiet)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                self.sync_ran.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+        }
+    }
+
+    struct HeaderGuard;
+    impl IngressGuard for HeaderGuard {
+        fn check(
+            &self,
+            headers: &axum::http::HeaderMap,
+            _extensions: &axum::http::Extensions,
+            _identity: Option<&cairn_server::auth::Identity>,
+        ) -> Result<(), (axum::http::StatusCode, String)> {
+            if headers.get("x-edge-deny").is_some() {
+                return Err((
+                    axum::http::StatusCode::FORBIDDEN,
+                    "blocked by edge ingress guard".into(),
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    let ext = Arc::new(GuardedExt {
+        workers_checked: AtomicBool::new(false),
+        sync_ran: AtomicBool::new(false),
+    });
+    let mut cfg = common::test_config(NodeMode::single(1));
+    ensure!(!cfg.saas_profile, "default saas_profile must be false");
+    cfg.extensions.push(ext.clone());
+    cfg.ingress_guards.push(Arc::new(HeaderGuard));
+
+    let running = node::start(cfg).await.map_err(|e| anyhow!("{e}"))?;
+    ensure!(ext.workers_checked.load(Ordering::SeqCst));
+    ensure!(ext.sync_ran.load(Ordering::SeqCst));
+
+    let http = reqwest::Client::new();
+    let base = running.url();
+
+    // 1. Class::Exempt POST webhook succeeds (not blocked by fail-closed audit).
+    let r = http
+        .post(format!("{base}/ext-m24/webhook/wh_1"))
+        .send()
+        .await?;
+    ensure!(
+        r.status() == 200,
+        "exempt webhook expected 200, got {}",
+        r.status()
+    );
+
+    // 2. Class::Object POST succeeds.
+    let r = http.post(format!("{base}/ext-m24/audited")).send().await?;
+    ensure!(
+        r.status() == 200,
+        "audited route expected 200, got {}",
+        r.status()
+    );
+
+    // 3. Undeclared mounted POST fails closed with 500 in audit::object_layer.
+    let r = http
+        .post(format!("{base}/ext-m24/undeclared-write"))
+        .send()
+        .await?;
+    ensure!(
+        r.status() == 500,
+        "undeclared mutation must fail closed with 500, got {}",
+        r.status()
+    );
+
+    // 4. Unknown POST route still returns 404 (object_layer is a route_layer).
+    let r = http
+        .post(format!("{base}/ext-m24/does-not-exist"))
+        .send()
+        .await?;
+    ensure!(
+        r.status() == 404,
+        "unknown route must stay 404, got {}",
+        r.status()
+    );
+
+    // 5. Post-auth IngressGuard blocks requests with x-edge-deny.
+    let r = http
+        .get(format!("{base}/ext-m24/ping"))
+        .header("x-edge-deny", "1")
+        .send()
+        .await?;
+    ensure!(
+        r.status() == 403,
+        "IngressGuard expected 403, got {}",
+        r.status()
+    );
+
+    running.shutdown().await;
     Ok(())
 }

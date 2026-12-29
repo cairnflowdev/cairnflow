@@ -591,6 +591,8 @@ pub struct Auth {
     pub bearer_failures: Arc<crate::rate::KeyedLimiter<std::net::IpAddr>>,
     /// Optional capability resolver for routes registered by node extensions.
     pub extra_caps: Option<ExtraCaps>,
+    /// Post-auth ingress guards registered by embedding binaries.
+    pub ingress_guards: Vec<Arc<dyn crate::ext::IngressGuard>>,
 }
 
 /// The burst of wrong Bearer tokens per IP before a wrong attempt gets `429`. Only wrong
@@ -776,6 +778,7 @@ impl Auth {
             key_rate: None,
             bearer_failures: bearer_failure_limiter(),
             extra_caps: None,
+            ingress_guards: Vec::new(),
         }
     }
 
@@ -993,6 +996,13 @@ pub async fn authenticate(State(auth): State<Auth>, mut req: Request, next: Next
     if let (true, Some(i), Some(states)) = (need != Need::Open, &who, &auth.tenant_states) {
         if !i.may_pick_tenant() && states.snapshot().of(&i.tenant).state.refuses_access() {
             return tenant_deleting(&i.tenant);
+        }
+    }
+    // Post-auth ingress guards (for example, edge-signed tenant assertions on shared
+    // cells): run after authentication, capability checks, and tenant-state checks.
+    for guard in &auth.ingress_guards {
+        if let Err((status, msg)) = guard.check(req.headers(), req.extensions(), who.as_ref()) {
+            return deny(status, msg);
         }
     }
     if let Some(i) = who {
