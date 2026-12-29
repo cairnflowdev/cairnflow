@@ -410,7 +410,7 @@ class ArtifactRef:
 
     @classmethod
     def _cairn_from_json(cls, data: dict[str, Any]) -> ArtifactRef:
-        ct = data.get("contentType") if "contentType" in data else data["content_type"]
+        ct = data["contentType"] if "contentType" in data else data["content_type"]
         return cls(sha256=data["sha256"], size=data["size"], content_type=ct)
 
 
