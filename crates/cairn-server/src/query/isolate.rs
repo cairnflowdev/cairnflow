@@ -1328,4 +1328,192 @@ mod tests {
         assert!(failed(&r).contains("ran over"), "{}", failed(&r));
         assert!(t0.elapsed() < Duration::from_millis(100) + KILL_GRACE + Duration::from_secs(1));
     }
+
+    /// M3a.3 barrier test: 4 remote targets each wait on a 4-party barrier before
+    /// answering — proves `pump!` genuinely executes `Serve::Far` scans in parallel
+    /// (sequential execution deadlocks / times out).
+    #[tokio::test]
+    #[ignore = "red until M3a.3"]
+    async fn parallel_far_scans_truly_overlap_barrier() {
+        struct BarrierRemote {
+            name: String,
+            barrier: Arc<tokio::sync::Barrier>,
+        }
+        #[async_trait::async_trait]
+        impl RemoteScan for BarrierRemote {
+            fn node(&self) -> &str {
+                &self.name
+            }
+            fn ranges(&self) -> &[u32] {
+                &[]
+            }
+            async fn scan(&self, _req: ScanRequest) -> Result<ScanResponse, QueryError> {
+                tokio::time::timeout(Duration::from_secs(2), self.barrier.wait())
+                    .await
+                    .map_err(|_| {
+                        QueryError::Internal("barrier timed out — scans ran serially".into())
+                    })?;
+                Ok(ScanResponse {
+                    v: WIRE_VERSION,
+                    read: 5,
+                    ..Default::default()
+                })
+            }
+        }
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(4));
+        let targets: Vec<_> = (0..4)
+            .map(|i| {
+                let r: Arc<dyn RemoteScan> = Arc::new(BarrierRemote {
+                    name: format!("n{i}"),
+                    barrier: Arc::clone(&barrier),
+                });
+                (
+                    Target {
+                        node: format!("n{i}"),
+                        ranges: vec![i as u32],
+                        spans: Vec::new(),
+                    },
+                    Serve::Far(r),
+                )
+            })
+            .collect();
+        let j = Relay {
+            tenant: TenantScope::One("acme".into()),
+            class_counts: None,
+            targets,
+            views: None,
+            sql: "SELECT 1".into(),
+            params: Vec::new(),
+            limits: cairn_query::Limits {
+                read_budget: 100,
+                deadline: Duration::from_secs(5),
+                ..Default::default()
+            },
+        };
+        let (stdin, stdout, mut c) = pipes();
+        let child = tokio::spawn(async move {
+            c.read().await;
+            for i in 0..4u32 {
+                let FromWorker::Scan { req, .. } = scan(0, Pred::default()) else {
+                    unreachable!()
+                };
+                c.send(&FromWorker::Scan {
+                    id: u64::from(i),
+                    target: i,
+                    req,
+                })
+                .await;
+            }
+            for _ in 0..4 {
+                match c.read().await {
+                    ToWorker::Scan { reply: Ok(_), .. } => {}
+                    other => panic!("expected Ok scan reply, got {other:?}"),
+                }
+            }
+            c.send(&done()).await;
+        });
+        let spent = AtomicU64::new(0);
+        let warn = QueryCtx::new(j.tenant.clone(), Vec::new());
+        let res = converse(stdin, stdout, &j, &spent, &warn).await;
+        child.await.unwrap();
+        assert!(
+            res.is_ok(),
+            "barrier parallel query failed: {:?}",
+            res.err().map(|_| "err")
+        );
+        assert_eq!(spent.load(Ordering::Relaxed), 20);
+    }
+
+    /// M3a.3 skewed-partition test: 8 remote ranges share a budget of 100 units. Range 0
+    /// is hot and needs 60 units (> 100/8 = 12), while ranges 1..7 use 0 units. Must NOT
+    /// return a false 422 `query_budget` error.
+    #[tokio::test]
+    #[ignore = "red until M3a.3"]
+    async fn skewed_eight_ranges_hot_target_does_not_false_422() {
+        struct SkewedRemote {
+            name: String,
+            cost: u64,
+        }
+        #[async_trait::async_trait]
+        impl RemoteScan for SkewedRemote {
+            fn node(&self) -> &str {
+                &self.name
+            }
+            fn ranges(&self) -> &[u32] {
+                &[]
+            }
+            async fn scan(&self, req: ScanRequest) -> Result<ScanResponse, QueryError> {
+                if self.cost > req.read_budget {
+                    return Err(QueryError::Budget(format!(
+                        "slice budget {} < needed {}",
+                        req.read_budget, self.cost
+                    )));
+                }
+                Ok(ScanResponse {
+                    v: WIRE_VERSION,
+                    read: self.cost,
+                    ..Default::default()
+                })
+            }
+        }
+
+        let targets: Vec<_> = (0..8)
+            .map(|i| {
+                let r: Arc<dyn RemoteScan> = Arc::new(SkewedRemote {
+                    name: format!("n{i}"),
+                    cost: if i == 0 { 60 } else { 0 },
+                });
+                (
+                    Target {
+                        node: format!("n{i}"),
+                        ranges: vec![i as u32],
+                        spans: Vec::new(),
+                    },
+                    Serve::Far(r),
+                )
+            })
+            .collect();
+        let j = Relay {
+            tenant: TenantScope::One("acme".into()),
+            class_counts: None,
+            targets,
+            views: None,
+            sql: "SELECT 1".into(),
+            params: Vec::new(),
+            limits: cairn_query::Limits {
+                read_budget: 100,
+                deadline: Duration::from_secs(5),
+                ..Default::default()
+            },
+        };
+        let (stdin, stdout, mut c) = pipes();
+        let child = tokio::spawn(async move {
+            c.read().await;
+            for i in 0..8u32 {
+                let FromWorker::Scan { req, .. } = scan(0, Pred::default()) else {
+                    unreachable!()
+                };
+                c.send(&FromWorker::Scan {
+                    id: u64::from(i),
+                    target: i,
+                    req,
+                })
+                .await;
+            }
+            for _ in 0..8 {
+                match c.read().await {
+                    ToWorker::Scan { reply: Ok(_), .. } => {}
+                    other => panic!("skewed hot range falsely failed: {other:?}"),
+                }
+            }
+            c.send(&done()).await;
+        });
+        let spent = AtomicU64::new(0);
+        let warn = QueryCtx::new(j.tenant.clone(), Vec::new());
+        let res = converse(stdin, stdout, &j, &spent, &warn).await;
+        child.await.unwrap();
+        assert!(res.is_ok(), "skewed query must succeed without false 422");
+        assert_eq!(spent.load(Ordering::Relaxed), 60);
+    }
 }
