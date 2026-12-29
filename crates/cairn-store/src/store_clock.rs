@@ -417,6 +417,10 @@ impl ClockSkewGcFilter {
     }
 }
 
+#[allow(
+    clippy::disallowed_types,
+    reason = "slatedb::GcFilter trait signature requires std::collections::HashSet"
+)]
 #[async_trait::async_trait]
 impl slatedb::GcFilter for ClockSkewGcFilter {
     async fn filter(
@@ -605,6 +609,10 @@ mod tests {
         assert_eq!(c.rate(), None, "sample is stale");
     }
 
+    #[allow(
+        clippy::disallowed_types,
+        reason = "slatedb::GcFilter::filter takes std::collections::HashSet"
+    )]
     #[tokio::test(start_paused = true)]
     async fn wall_offset_abs_and_gc_filter_pause_on_skew() {
         use {

@@ -549,7 +549,7 @@ mod tests {
         let v1 = cluster.table().version();
         cluster
             .update(v1, |t| {
-                let mut r = t.ranges()[0].clone();
+                let mut r = t.ranges()[0];
                 r.intent = Some(cairn_store::RangeIntent::Splitting {
                     at: 1u64 << 63,
                     left: PartitionId(1),

@@ -419,9 +419,7 @@ async fn merge_into(
                     let want_sha = r.sha256;
                     engine
                         .released(async |_: &Released| {
-                            let Some(b) = st.get(&seg).await.ok().flatten() else {
-                                return None;
-                            };
+                            let b = st.get(&seg).await.ok().flatten()?;
                             if b.len() as u64 != want_len {
                                 return None;
                             }
