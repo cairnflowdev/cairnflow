@@ -315,6 +315,32 @@ func TestEndpointRequestIdentity(t *testing.T) {
 	}
 }
 
+func TestAuthBeforeRouteAndWireVersion(t *testing.T) {
+	t.Skip("red until M4a.1")
+	key := newSigner(t)
+	svc := NewService("Echo", Handler("hello", NoInput(func(Context) (string, error) {
+		return "hi", nil
+	})))
+	s := newTestServer(t, HTTPHandler(svc, IdentityKeys(key.kid)))
+	res, b := s.do(t, http.MethodPost, "/invoke/DoesNotExist/nope", nil, invokeHeaders(99))
+	if res.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated unknown route + v99: got %d (%s), want 401", res.StatusCode, b)
+	}
+}
+
+func TestArtifactRefJSONParity(t *testing.T) {
+	sha := strings.Repeat("a", 64)
+	ref := ArtifactRef{SHA256: sha, Size: 42, ContentType: "text/plain"}
+	b, err := json.Marshal(ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `{"sha256":"` + sha + `","size":42,"contentType":"text/plain"}`
+	if string(b) != want {
+		t.Fatalf("got %s, want %s", b, want)
+	}
+}
+
 func TestEndpointConfiguration(t *testing.T) {
 	for name, opts := range map[string][]ServeOption{
 		"no service":      nil,

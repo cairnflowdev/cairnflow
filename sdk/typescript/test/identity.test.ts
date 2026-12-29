@@ -548,6 +548,46 @@ test("host claim present while the request has no host ⇒ rejected", async () =
   assert.equal(ok.ok, true);
 });
 
+test(
+  "unauthenticated POST /invoke/{unknown}/{unknown} with future wire version returns 401 before 404/415 (RR and BIDI)",
+  { skip: "red until M4a.1" },
+  async () => {
+    const rt = await signer();
+    for (const mode of ["REQUEST_RESPONSE", "BIDI_STREAM"] as const) {
+      const ep = await up(mode, [rt.kid]);
+      try {
+        if (mode === "REQUEST_RESPONSE") {
+          const res = await fetch(`${ep.url}/invoke/DoesNotExist/nope`, {
+            method: "POST",
+            headers: { "content-type": "application/vnd.cairnflow.invocation.v99" },
+            body: new Uint8Array(),
+          });
+          assert.equal(res.status, 401, `RR expected 401, got ${res.status}`);
+        } else {
+          const client = http2.connect(ep.url);
+          try {
+            const status = await new Promise<number>((resolve, reject) => {
+              const req = client.request({
+                ":method": "POST",
+                ":path": "/invoke/DoesNotExist/nope",
+                "content-type": "application/vnd.cairnflow.invocation.v99",
+              });
+              req.on("response", (h) => resolve(Number(h[":status"])));
+              req.on("error", reject);
+              req.end();
+            });
+            assert.equal(status, 401, `BIDI expected 401, got ${status}`);
+          } finally {
+            client.close();
+          }
+        }
+      } finally {
+        await ep.close();
+      }
+    }
+  },
+);
+
 // ─────────────────────────────────────────── against the real binary
 
 const here = fileURLToPath(new URL(".", import.meta.url));
