@@ -1596,3 +1596,123 @@ async fn pull_worker_revision_safe_rolling_deploy_rollback_and_get_workers() -> 
     )
     .await
 }
+
+/// M3b.1:
+/// 1. Worker connections use dedicated `--max-workers-per-tenant` (returning `429
+///    too_many_workers`) independent of SSE `streams.tenant_max`.
+/// 2. Reconnecting replicas to an existing deployment revision do NOT burn the tenant's
+///    `deploy-rate=` quota (only minting a brand-new revision charges `deploy-rate=`).
+#[tokio::test]
+async fn pull_worker_cap_and_reconnect_deploy_rate_isolation() -> Result<()> {
+    within(
+        Duration::from_secs(30),
+        "M3b.1 worker cap + deploy-rate isolation",
+        async {
+            let bucket = common::bucket();
+            let stores = cairn_store::ObjectStores::single(cairn_store::StoreLocation::from_store(
+                (*bucket).clone(),
+                "",
+                "memory://",
+            ));
+            let mut cfg = cairn_server::node::NodeConfig::new(
+                stores,
+                cairn_server::node::NodeMode::single(1),
+            );
+            cfg.auth = AuthConfig {
+                required: true,
+                admin_key: Some(BOOT_KEY.into()),
+                cluster_secret: Some(CLUSTER_SECRET.into()),
+                ..Default::default()
+            };
+            cfg.max_workers_per_tenant = 2;
+            cfg.streams.tenant_max = 10;
+            let node = common::start_led(cfg).await?;
+            let http = Client::new();
+
+            // Set tight deploy-rate=1/60 on default tenant.
+            let put = http
+                .put(format!("{}/admin/tenants/default", node.url()))
+                .bearer_auth(BOOT_KEY)
+                .json(&json!({ "deployRate": "1/60" }))
+                .send()
+                .await?;
+            ensure!(
+                put.status().is_success(),
+                "set deployRate: {}",
+                put.status()
+            );
+
+            // First worker mints revision 1 (consumes the 1/60 deploy-rate token).
+            let w1 = connect_test_worker(&node.url(), BOOT_KEY, "iso-pool", true, "IsoSvc", "v1")
+                .await?;
+            wait_deployment_count(&http, &node.url(), BOOT_KEY, "pull://iso-pool", None).await?;
+
+            // Second replica connecting to the SAME revision must succeed without hitting 429
+            // deploy_rate_limited (proving reconnects do not burn deploy-rate=).
+            let w2 = connect_test_worker(&node.url(), BOOT_KEY, "iso-pool", true, "IsoSvc", "v1")
+                .await?;
+
+            // Wait until both workers are registered so worker_open == 2.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let wk: Value = http
+                    .get(format!("{}/workers", node.url()))
+                    .bearer_auth(BOOT_KEY)
+                    .send()
+                    .await?
+                    .json()
+                    .await?;
+                if wk["workers"].as_array().is_some_and(|a| a.len() == 2) {
+                    break;
+                }
+                ensure!(
+                    tokio::time::Instant::now() < deadline,
+                    "expected 2 workers: {wk}"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+
+            // Third worker must be rejected with 429 too_many_workers (max_workers_per_tenant=2).
+            let ws_url = format!(
+                "{}/workers/connect?pool=iso-pool",
+                node.url().replacen("http://", "ws://", 1)
+            );
+            let mut req =
+                tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(
+                    ws_url.as_str(),
+                )?;
+            req.headers_mut().insert(
+                axum::http::header::AUTHORIZATION,
+                format!("Bearer {BOOT_KEY}").parse()?,
+            );
+            req.headers_mut().insert(
+                axum::http::header::SEC_WEBSOCKET_PROTOCOL,
+                "cairnflow.pull.v1".parse()?,
+            );
+            match tokio_tungstenite::connect_async(req).await {
+                Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+                    ensure!(
+                        resp.status().as_u16() == 429,
+                        "expected 429 too_many_workers, got {}",
+                        resp.status()
+                    );
+                    let body = resp
+                        .into_body()
+                        .map(|b| String::from_utf8_lossy(&b).into_owned())
+                        .unwrap_or_default();
+                    ensure!(
+                        body.contains("too_many_workers"),
+                        "expected code too_many_workers, got {body}"
+                    );
+                }
+                other => anyhow::bail!("expected 429 HTTP rejection, got {other:?}"),
+            }
+
+            w2.stop().await;
+            w1.stop().await;
+            node.shutdown().await;
+            Ok(())
+        },
+    )
+    .await
+}

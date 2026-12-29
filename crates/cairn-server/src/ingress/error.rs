@@ -90,6 +90,8 @@ pub(super) enum Code {
     SseLimit,
     /// `429`: the tenant is out of long-lived connection slots on the node.
     TooManyOpenStreams,
+    /// `429`: the tenant is out of pull-worker connection slots or exceeded connect rate.
+    TooManyWorkers,
     /// `409`: the `schedules/table` gate is not enabled (CG-13).
     SchedulesDisabled,
     /// `409`: the `queues/table` gate is not enabled (RFC 0001).
@@ -169,6 +171,7 @@ impl Code {
             Code::StreamExpired => STREAM_EXPIRED,
             Code::SseLimit => "sse_limit",
             Code::TooManyOpenStreams => "too_many_open_streams",
+            Code::TooManyWorkers => "too_many_workers",
             Code::SchedulesDisabled => crate::schedules::SCHEDULES_DISABLED,
             Code::QueuesDisabled => crate::queues::QUEUES_DISABLED,
             Code::QueuesDlqDisabled => crate::queues::QUEUES_DLQ_DISABLED,

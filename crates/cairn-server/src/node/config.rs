@@ -246,6 +246,9 @@ pub struct NodeConfig {
     /// Streams and SSE: the node's RAM cap, SSE connection cap, keepalive,
     /// maximum lifetime.
     pub streams: crate::streams::StreamConfig,
+    /// Per-tenant cap on concurrent pull-mode worker connections (`--max-workers-per-tenant`,
+    /// `0` = no cap), kept separate from SSE/attach `streams.tenant_max`.
+    pub max_workers_per_tenant: usize,
     /// HTTP header read limit of both ports (`--http-header-timeout-ms`).
     /// hyper's HTTP/1 has no separate idle timeout: the same timer also runs
     /// while a keep-alive connection waits for the next request, so this number
@@ -394,6 +397,7 @@ impl NodeConfig {
             quarantine: crate::quarantine::QuarantineConfig::default(),
             quiet_lease: cairn_store::quiet_lease::Bootstrap::default(),
             streams: crate::streams::StreamConfig::default(),
+            max_workers_per_tenant: DEFAULT_MAX_WORKERS_PER_TENANT,
             http_header_timeout: DEFAULT_HTTP_HEADER_TIMEOUT,
             query_limits: cairn_query::Limits::default(),
             query_tenant_budget: Default::default(),
@@ -455,6 +459,9 @@ pub const DEFAULT_HTTP_HEADER_TIMEOUT: Duration = Duration::from_secs(75);
 /// Default cap of `?wait_ms=` on attach: 60 s — the idle limit of AWS ALB and
 /// nginx. Clients default to 25 s, under the 30 s limit of the GCP LB.
 pub const DEFAULT_ATTACH_MAX_WAIT: Duration = Duration::from_secs(60);
+
+/// Default per-tenant cap on concurrent pull-mode worker tunnels on one node.
+pub const DEFAULT_MAX_WORKERS_PER_TENANT: usize = 256;
 
 /// Default floor of `everyMs`: 10 s.
 pub const DEFAULT_SCHEDULE_MIN_PERIOD: Duration = Duration::from_secs(10);

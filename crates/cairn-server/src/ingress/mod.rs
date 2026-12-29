@@ -175,6 +175,10 @@ pub struct AppStateInner {
     /// The long-lived connections (SSE, waiting attaches) open per tenant on the node —
     /// capped by `StreamConfig::tenant_max`.
     tenant_open: Arc<streams::TenantOpen>,
+    /// Pull-mode workers connected per tenant on the node — capped by
+    /// `max_workers_per_tenant` (`--max-workers-per-tenant`), separate from SSE streams.
+    worker_open: Arc<streams::TenantOpen>,
+    max_workers_per_tenant: usize,
     /// In-flight segment reads through `GET /values/v1/{token}` per tenant — capped by
     /// [`values::VALUE_PROXY_PER_TENANT`].
     value_open: Arc<streams::TenantOpen>,
@@ -338,6 +342,8 @@ impl AppState {
             streams: crate::streams::StreamConfig::default(),
             sse_open: Arc::default(),
             tenant_open: Arc::default(),
+            worker_open: Arc::default(),
+            max_workers_per_tenant: crate::node::DEFAULT_MAX_WORKERS_PER_TENANT,
             value_open: Arc::default(),
             assemble_open: Arc::default(),
             pinned_cache: Arc::default(),
@@ -367,6 +373,12 @@ impl AppState {
             extensions: Vec::new(),
             tunnels: crate::tunnel::TunnelPool::new(),
         }))
+    }
+
+    /// Sets the per-tenant pull worker connection cap (`0` = no cap).
+    pub fn with_max_workers_per_tenant(mut self, max: usize) -> Self {
+        self.inner_mut().max_workers_per_tenant = max;
+        self
     }
 
     /// Attaches the node-wide pull-mode worker [`crate::tunnel::TunnelPool`].
