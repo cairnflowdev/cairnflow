@@ -1526,7 +1526,7 @@ async fn trash_round_purges_only_what_nobody_needs() -> Result<()> {
         fabricate_retired_range(&stores, 102, Some(wall_ms() - LONG_RETIRED_MS)).await?;
         ensure!(gc_once(&stores, &node).await? == 1, "D-d left range 102");
 
-        let scratch = Path::from("scratch/mistaken-delete");
+        let scratch = Path::from("ranges/0/scratch-mistaken-delete");
         stores
             .main()
             .store()
@@ -1585,7 +1585,7 @@ async fn trash_age_is_bounded_by_the_store_clock() -> Result<()> {
         "entry age by the store clock",
         async {
             fabricate_retired_range(&stores, 103, Some(wall_ms() - LONG_RETIRED_MS)).await?;
-            let scratch = Path::from("scratch/slow-mover");
+            let scratch = Path::from("ranges/103/scratch-slow-mover");
             stores
                 .main()
                 .store()
@@ -1987,7 +1987,7 @@ async fn gc_rounds_delete_nothing_when_the_node_clock_runs_ahead_of_the_store() 
     let r = common::within(Duration::from_secs(40), "clock skew gate", async {
         fabricate_retired_range(&stores, 100, Some(wall_ms())).await?;
         fabricate_retired_range(&stores, 101, None).await?;
-        let scratch = Path::from("scratch/just-dropped");
+        let scratch = Path::from("ranges/100/scratch-just-dropped");
         stores
             .main()
             .store()
@@ -2148,7 +2148,7 @@ async fn first_scrub_and_trash_rounds_run_right_after_start() -> Result<()> {
         "",
         "memory://",
     ));
-    let scratch = Path::from("scratch/retired");
+    let scratch = Path::from("ranges/102/scratch-retired");
     stores
         .main()
         .store()

@@ -297,11 +297,14 @@ impl LogStore {
         let mut keep: Vec<Path> = seals.iter().map(|s| self.object(*s)).collect();
         keep.push(mark);
         let dir = Path::from(self.dir.as_str());
+        let dir_slash = format!("{}/", self.dir.trim_end_matches('/'));
         let listed: Vec<Path> = self
             .store
             .list(Some(&dir))
             .map_ok(|m| m.location)
-            .try_filter(|p| std::future::ready(!keep.contains(p)))
+            .try_filter(|p| {
+                std::future::ready(p.as_ref().starts_with(dir_slash.as_str()) && !keep.contains(p))
+            })
             .try_collect()
             .await
             .map_err(io)?;
@@ -384,9 +387,11 @@ impl LogStore {
     /// Deletes the floor objects below `f` — only the largest floor is needed.
     pub async fn delete_floors_below(&self, f: u64) -> Result<()> {
         let dir = self.floor_dir();
+        let dir_slash = format!("{}/", dir.as_ref().trim_end_matches('/'));
         let listed: Vec<_> = self
             .store
             .list(Some(&dir))
+            .try_filter(|m| std::future::ready(m.location.as_ref().starts_with(dir_slash.as_str())))
             .try_collect()
             .await
             .map_err(io)?;

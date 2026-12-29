@@ -128,6 +128,49 @@ impl Subject {
                 | Subject::QueueChunk(_)
         )
     }
+
+    /// Defense-in-depth OS5 check: whether relative path `rel` (under the trash root)
+    /// belongs to this subject. Stops a broken object store whose `list(prefix)` matches
+    /// bare string prefixes (`ranges/1` matching `ranges/10/...`) from moving a sibling's
+    /// objects into the trash.
+    pub fn allows_rel(&self, rel: &str) -> bool {
+        match self {
+            Subject::RangeDb(r) => rel.starts_with(&format!("ranges/{r}/")),
+            Subject::Owner(r) => rel == format!("owners/range-{r}"),
+            Subject::WalLog(l) => rel.starts_with(&format!(
+                "nodewal/{}/{}/{}/",
+                l.session.node, l.session.inc, l.stripe
+            )),
+            Subject::Op(k) => rel == format!("ops/{k}"),
+            Subject::TableHistory(v) => rel == format!("cluster-history/{v}"),
+            Subject::Artifacts(o) => rel.starts_with(&format!(
+                "artifacts/{}/{}/{:016x}/",
+                o.tenant,
+                crate::ids::id_hex(&o.id),
+                o.epoch
+            )),
+            Subject::TenantPrefix { tenant, kind } => {
+                let base = kind.path(&Path::default(), tenant);
+                if kind.is_dir() {
+                    rel.starts_with(&format!("{}/", base.as_ref()))
+                } else {
+                    rel == base.as_ref()
+                }
+            }
+            Subject::Value(s) => rel.starts_with(&format!(
+                "values/{}/{:016x}/{}/",
+                s.tenant,
+                s.pk.0,
+                s.owner.hex()
+            )),
+            Subject::QueueChunk(c) => rel.starts_with(&format!(
+                "queues/{}/{:016x}/{}/",
+                c.tenant,
+                c.pk.0,
+                crate::ids::id_hex(&c.queue_id)
+            )),
+        }
+    }
 }
 
 impl fmt::Display for Subject {
@@ -510,9 +553,15 @@ impl Trash {
         let rels = objects
             .iter()
             .map(|p| {
-                self.rel_of(p).ok_or_else(|| {
+                let rel = self.rel_of(p).ok_or_else(|| {
                     StoreError::Io(format!("{p} lies outside the trash root {:?}", self.root))
-                })
+                })?;
+                if !subject.allows_rel(&rel) {
+                    return Err(StoreError::Io(format!(
+                        "{p} (rel={rel:?}) does not belong to trash subject {subject}"
+                    )));
+                }
+                Ok(rel)
             })
             .collect::<Result<Vec<_>>>()?;
         // The entry first, objects after: an object seen in `obj/` always has its reason.
@@ -1574,7 +1623,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "red until M1.3"]
     async fn move_into_rejects_objects_outside_subject_prefix() {
         let (store, t) = bin("p");
         put(&store, "p/ranges/10/manifest/1", "sibling-range").await;
