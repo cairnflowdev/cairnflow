@@ -24,7 +24,7 @@
     {
       "type": "stat",
       "title": "Nodes scraped",
-      "description": "Number of instances answering /metrics (one target per node).",
+      "description": "Number of instances answering /metrics via cairnflow_node_info (node/version/data_format/knows metadata).",
       "id": 2,
       "datasource": {
         "type": "prometheus",
@@ -36,7 +36,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "count(cairnflow_partitions{instance=~\"$instance\"})",
+          "expr": "count(cairnflow_node_info{instance=~\"$instance\"})",
           "legendFormat": "",
           "refId": "A"
         }
@@ -248,7 +248,7 @@
     {
       "type": "stat",
       "title": "Nodes draining",
-      "description": "sum(cairnflow_draining) — slow nodes yielding their leadership.",
+      "description": "sum(cairnflow_draining) — slow nodes yielding their leadership (total yields: cairnflow_slow_shed_total).",
       "id": 6,
       "datasource": {
         "type": "prometheus",
@@ -744,7 +744,7 @@
     {
       "type": "timeseries",
       "title": "One invocation run (p50/p99)",
-      "description": "cairnflow_drive_seconds — from getting a slot until it stops, including every SDK turn of that run.",
+      "description": "cairnflow_drive_seconds (engine run) and cairnflow_invoke_seconds (end-to-end ingress latency by outcome).",
       "id": 15,
       "datasource": {
         "type": "prometheus",
@@ -757,7 +757,7 @@
             "uid": "${datasource}"
           },
           "expr": "histogram_quantile(0.99, sum by (le) (rate(cairnflow_drive_seconds_bucket{instance=~\"$instance\"}[$__rate_interval])))",
-          "legendFormat": "p99",
+          "legendFormat": "drive p99",
           "refId": "A"
         },
         {
@@ -766,8 +766,17 @@
             "uid": "${datasource}"
           },
           "expr": "histogram_quantile(0.5, sum by (le) (rate(cairnflow_drive_seconds_bucket{instance=~\"$instance\"}[$__rate_interval])))",
-          "legendFormat": "p50",
+          "legendFormat": "drive p50",
           "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.99, sum by (le, outcome) (rate(cairnflow_invoke_seconds_bucket{instance=~\"$instance\"}[$__rate_interval])))",
+          "legendFormat": "invoke p99 ({{outcome}})",
+          "refId": "C"
         }
       ],
       "fieldConfig": {
@@ -1324,7 +1333,7 @@
     {
       "type": "timeseries",
       "title": "Ingress 429s by reason / s",
-      "description": "throttled = cairnflow_invoke_throttled_total (slot wait limit exceeded: concurrency or rate — not split yet, see docs/runbooks/README.md 'Missing metrics'); range_overloaded = cairnflow_range_l0_shed_total{kind=\"ingress\"} (L0 throttle, no invocation created).",
+      "description": "cairnflow_invoke_throttled_by_reason_total split by reason (concurrency vs rate); range_overloaded = cairnflow_range_l0_shed_total{kind=\"ingress\"} (L0 throttle, no invocation created).",
       "id": 25,
       "datasource": {
         "type": "prometheus",
@@ -1336,8 +1345,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(rate(cairnflow_invoke_throttled_total{instance=~\"$instance\"}[$__rate_interval]))",
-          "legendFormat": "throttled",
+          "expr": "sum by (reason) (rate(cairnflow_invoke_throttled_by_reason_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "throttled ({{reason}})",
           "refId": "A"
         },
         {

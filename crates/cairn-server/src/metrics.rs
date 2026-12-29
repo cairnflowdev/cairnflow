@@ -2086,8 +2086,76 @@ fn gauge_per_partition(out: &mut String, name: &str, help: &str, rows: &[Partiti
     }
 }
 
+/// Per-reason ingress 429 throttle counters (`concurrency` vs `rate`) so
+/// dashboards can distinguish concurrency caps from rate/budget caps without
+/// double-counting `cairnflow_invoke_throttled_total`.
+static INVOKE_THROTTLED_CONCURRENCY: AtomicU64 = AtomicU64::new(0);
+static INVOKE_THROTTLED_RATE: AtomicU64 = AtomicU64::new(0);
+
+/// Records one throttled `/invoke` split by `reason` (`"concurrency"` or `"rate"`).
+pub fn invoke_throttled_by_reason(reason: &'static str) {
+    match reason {
+        "rate" => {
+            INVOKE_THROTTLED_RATE.fetch_add(1, Ordering::Relaxed);
+        }
+        _ => {
+            INVOKE_THROTTLED_CONCURRENCY.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// End-to-end `/invoke` latency histogram by outcome (`completed`, `waiting`,
+/// `failed`, `paused`, `throttled`, `already_invoked`).
+const INVOKE_OUTCOMES: [&str; 6] = [
+    "completed",
+    "waiting",
+    "failed",
+    "paused",
+    "throttled",
+    "already_invoked",
+];
+static INVOKE_SECONDS: [latency::Histogram; 6] = [
+    latency::Histogram::new(),
+    latency::Histogram::new(),
+    latency::Histogram::new(),
+    latency::Histogram::new(),
+    latency::Histogram::new(),
+    latency::Histogram::new(),
+];
+
+/// Observes end-to-end `/invoke` latency for `outcome`.
+pub fn observe_invoke_seconds(outcome: &'static str, d: std::time::Duration) {
+    if let Some(i) = INVOKE_OUTCOMES.iter().position(|&o| o == outcome) {
+        INVOKE_SECONDS[i].observe(d);
+    }
+}
+
+/// Escapes a Prometheus label value (`\`, `"`, `\n`).
+fn escape_label(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Total times this node entered slow-node leadership shedding.
+static SLOW_SHED_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// Records one slow-node leadership self-yield event.
+pub fn bump_slow_shed() {
+    SLOW_SHED_TOTAL.fetch_add(1, Ordering::Relaxed);
+}
+
 /// A gauge snapshot at scrape time — ingress fills it in, this only prints.
 pub struct Gauges {
+    /// Node identity (`--node-id`), if running as a named node.
+    pub node_id: Option<String>,
     pub partition_count: u64,
     /// Version of the current range table — changes on every split/merge.
     pub table_version: u64,
@@ -2113,7 +2181,7 @@ pub struct Gauges {
     pub disk_cache: Option<cairn_store::disk_cache::DiskCacheSnapshot>,
     /// The node's shared in-memory `DbCache` hit/miss counters; `None` when no store handle is attached.
     pub db_cache: Option<cairn_store::DbCacheSnapshot>,
-    /// `cairnflow_query_index_state` — xem [`query_index`].
+    /// `cairnflow_query_index_state` — see [`query_index`].
     pub query_index: Vec<(&'static str, &'static str, u64)>,
     /// `1` when the `tenants` registry on the bucket is corrupt and the node keeps the old one.
     pub tenants_book_rejected: u64,
@@ -2122,8 +2190,28 @@ pub struct Gauges {
 }
 
 pub fn render(m: &Metrics, g: &Gauges) -> String {
+    use std::fmt::Write as _;
     let mut out = String::with_capacity(2048);
     let c = |a: &AtomicU64| a.load(Ordering::Relaxed);
+    {
+        let node = g.node_id.as_deref().unwrap_or("");
+        let version = env!("CARGO_PKG_VERSION");
+        let data_format = cairn_store::DATA_FORMAT;
+        let knows = cairn_store::migrate::MIGRATIONS.len();
+        let _ = writeln!(
+            out,
+            "# HELP cairnflow_node_info Static node identity and binary metadata (always 1)"
+        );
+        let _ = writeln!(out, "# TYPE cairnflow_node_info gauge");
+        let _ = writeln!(
+            out,
+            "cairnflow_node_info{{node=\"{}\",version=\"{}\",data_format=\"{}\",knows=\"{}\"}} 1",
+            escape_label(node),
+            escape_label(version),
+            data_format,
+            knows
+        );
+    }
     counter(
         &mut out,
         "cairnflow_invoke_requests_total",
@@ -2160,6 +2248,35 @@ pub fn render(m: &Metrics, g: &Gauges) -> String {
         "Calls answered 429 because the slot wait limit ran out (durable, retry scheduled)",
         c(&m.invoke_throttled),
     );
+    {
+        let name = "cairnflow_invoke_throttled_by_reason_total";
+        let _ = writeln!(
+            out,
+            "# HELP {name} Calls answered 429 because the slot wait limit ran out, by reason (concurrency or rate)"
+        );
+        let _ = writeln!(out, "# TYPE {name} counter");
+        let _ = writeln!(
+            out,
+            "{name}{{reason=\"concurrency\"}} {}",
+            c(&INVOKE_THROTTLED_CONCURRENCY)
+        );
+        let _ = writeln!(
+            out,
+            "{name}{{reason=\"rate\"}} {}",
+            c(&INVOKE_THROTTLED_RATE)
+        );
+    }
+    {
+        let name = "cairnflow_invoke_seconds";
+        let _ = writeln!(
+            out,
+            "# HELP {name} End-to-end ingress latency of /invoke requests, by outcome"
+        );
+        let _ = writeln!(out, "# TYPE {name} histogram");
+        for (i, outcome) in INVOKE_OUTCOMES.iter().enumerate() {
+            INVOKE_SECONDS[i].render_samples(&mut out, name, &format!("outcome=\"{outcome}\""));
+        }
+    }
     counter(
         &mut out,
         "cairnflow_cancelled_total",
@@ -2960,6 +3077,18 @@ pub fn render(m: &Metrics, g: &Gauges) -> String {
         "SlateDB data-corruption errors observed on this node",
         cairn_store::corrupt_reads_total(),
     );
+    counter(
+        &mut out,
+        "cairnflow_trash_still_needed_total",
+        "Expired trash entries kept because re-checking found they were still referenced (tripwire)",
+        cairn_store::trash::still_needed_total(),
+    );
+    counter(
+        &mut out,
+        "cairnflow_slow_shed_total",
+        "Times this node yielded leadership because its slowness score exceeded peers",
+        c(&SLOW_SHED_TOTAL),
+    );
     nodewal_floors(&mut out, &g.nodewal);
     if let Some(m) = &g.slow {
         slow_meter(&mut out, m);
@@ -3235,6 +3364,7 @@ mod tests {
     fn renders_nodewal_floor_gauges() {
         let log = |s: &str| LogId::parse(s).expect("log id");
         let g = Gauges {
+            node_id: Some("a".into()),
             partition_count: 1,
             table_version: 1,
             partitions_with_leader: 1,
@@ -3298,6 +3428,7 @@ mod tests {
         m.wal_attempt(Duration::from_millis(1200), false);
         m.publish(42.0, Some(1500));
         let g = Gauges {
+            node_id: Some("a".into()),
             partition_count: 1,
             table_version: 1,
             partitions_with_leader: 1,

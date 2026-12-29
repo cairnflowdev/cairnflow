@@ -481,6 +481,11 @@ async fn throttled(
     let retry_after_ms = park_for_retry(engine, ctx, id, turn, throttle_ms(ctx, slot)).await?;
     duty.ack();
     crate::metrics::flow::bump(&crate::metrics::flow::THROTTLED);
+    let reason = match ctx.scheduler.blocked_on(&slot.name) {
+        Some(crate::flow::ResourceKind::Rate(_) | crate::flow::ResourceKind::Tenant(_)) => "rate",
+        _ => "concurrency",
+    };
+    crate::metrics::invoke_throttled_by_reason(reason);
     Ok(InvokeOutcome::Throttled { retry_after_ms })
 }
 
@@ -540,14 +545,20 @@ pub(super) async fn drive_client_untraced<'c>(
                 Ok::<_, ActorError>(engine.sync().await?)
             }
             .await?;
-            let budget = ctx
-                .scheduler
-                .blocked_on(&slot.name)
-                .is_some_and(|r| r.is_budget());
+            let blocked = ctx.scheduler.blocked_on(&slot.name);
+            let budget = blocked.as_ref().is_some_and(|r| r.is_budget());
             on_queued(
                 match lc::drain::decide_early_reply(budget) {
                     lc::drain::EarlyReply::Throttled => {
                         crate::metrics::flow::bump(&crate::metrics::flow::THROTTLED);
+                        let reason = match blocked {
+                            Some(
+                                crate::flow::ResourceKind::Rate(_)
+                                | crate::flow::ResourceKind::Tenant(_),
+                            ) => "rate",
+                            _ => "concurrency",
+                        };
+                        crate::metrics::invoke_throttled_by_reason(reason);
                         InvokeOutcome::Throttled {
                             retry_after_ms: throttle_ms(ctx, &slot),
                         }

@@ -164,6 +164,7 @@ pub(super) async fn drive_one(
             // whole commit ending the turn — suspended until the reschedule
             // tick, VO lock kept, attempt count unchanged. The SDK is not called.
             lc::Then::Reply(lc::Reply::Throttled) => {
+                crate::metrics::invoke_throttled_by_reason("rate");
                 let retry_after_ms = asker
                     .view
                     .tenant_refused_ms
