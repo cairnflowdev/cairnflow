@@ -10,7 +10,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { CairnHttpError, connect } from "../src/client.ts";
-import { type Handler, runTurn } from "../src/index.ts";
+import { type Handler } from "../src/index.ts";
+import { runTurn } from "../src/handler.ts";
 import { Writer } from "../src/protobuf.ts";
 import { decodeFrames, decodeInput, encodeFrame, MT } from "../src/wire.ts";
 

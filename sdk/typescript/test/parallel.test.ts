@@ -18,7 +18,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Context, Handler } from "../src/index.ts";
-import { runTurn } from "../src/index.ts";
+import { runTurn } from "../src/handler.ts";
 import { decodeFrames, MT } from "../src/wire.ts";
 import {
   checkSeed,

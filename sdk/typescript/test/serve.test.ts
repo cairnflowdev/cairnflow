@@ -15,20 +15,9 @@ import * as http from "node:http";
 import * as http2 from "node:http2";
 import * as net from "node:net";
 import { after, test } from "node:test";
-import {
-  chatObject,
-  type Context,
-  type Endpoint,
-  type Frame,
-  FrameSplitter,
-  manifest,
-  MAX_PROTOCOL_VERSION,
-  MT,
-  serve,
-  service,
-  workflow,
-  type ServiceContext,
-} from "../src/index.ts";
+import { chatObject, type Context, type Endpoint, serve, service, workflow, type ServiceContext } from "../src/index.ts";
+import { type Frame, FrameSplitter, MT } from "../src/wire.ts";
+import { manifest, MAX_PROTOCOL_VERSION } from "../src/endpoint.ts";
 import { encodeFrame } from "../src/wire.ts";
 import { Writer } from "../src/protobuf.ts";
 
@@ -304,7 +293,7 @@ test("a plain service has no state or promises at the type level", () => {
       // @ts-expect-error
       ctx.clearAll();
       // @ts-expect-error
-      await ctx.getKeys();
+      await ctx.stateKeys();
       // @ts-expect-error — promises belong to objects
       ctx.promise("p");
       // The rest of `Context` is all there.
@@ -634,4 +623,42 @@ test("the warning without identityKeys says the handler runs on forged data, and
   assert.match(r.stderr, /segmentOrigins/);
   assert.match(r.stderr, /replay cache stays off/);
   assert.match(r.stderr, /identityKeys/, "points at the fix");
+});
+
+test("slowloris preface sniffer drops a silent socket after headersTimeoutMs", async () => {
+  const ep = await serve({ services: [svc], port: 0, protocolMode: "BIDI_STREAM", headersTimeoutMs: 120 });
+  const sock = net.connect(ep.port, "127.0.0.1");
+  try {
+    await new Promise<void>((res, rej) => {
+      sock.once("connect", () => res());
+      sock.once("error", rej);
+    });
+    // Send 3 bytes of the h2 preface and stall.
+    sock.write("PRI");
+    await Promise.race([
+      new Promise<void>((res) => sock.once("close", () => res())),
+      new Promise<void>((_, rej) => setTimeout(() => rej(new Error("silent socket was not dropped")), 2_000)),
+    ]);
+  } finally {
+    sock.destroy();
+    await ep.close();
+  }
+});
+
+test("close() sends GOAWAY to an idle h2c session and resolves without waiting for client.close()", async () => {
+  const ep = await serve({ services: [svc], port: 0, protocolMode: "BIDI_STREAM" });
+  const client = http2.connect(ep.url);
+  const goaway = new Promise<void>((res) => client.once("goaway", () => res()));
+  try {
+    await new Promise<void>((res, rej) => {
+      client.once("remoteSettings", () => res());
+      client.once("error", rej);
+    });
+    await Promise.race([
+      Promise.all([ep.close(), goaway]),
+      new Promise<void>((_, rej) => setTimeout(() => rej(new Error("close() hung or did not send GOAWAY")), 2_000)),
+    ]);
+  } finally {
+    client.destroy();
+  }
 });

@@ -8,7 +8,8 @@
  */
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { type Context, type Handler, runBidi, runTurn } from "../src/index.ts";
+import { type Context, type Handler } from "../src/index.ts";
+import { runBidi, runTurn } from "../src/handler.ts";
 import { eachField, Writer } from "../src/protobuf.ts";
 import {
   decodeFrames,

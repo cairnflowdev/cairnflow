@@ -18,13 +18,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import {
-  type Context,
-  type Endpoint,
-  type ProtocolMode,
-  serve,
-  service,
-} from "../src/index.ts";
+import { type Context, type Endpoint, type ProtocolMode, serve, service } from "../src/index.ts";
 
 /// The SDK mode declared in the manifest for this run — see `e2e.test.ts`.
 const sdkMode: ProtocolMode =

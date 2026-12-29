@@ -179,7 +179,7 @@ New turns go with the new name. Do not put things that change with configuration
 prompt version) in the name; put them in span attributes.
 
 State and promises only exist on virtual objects and workflows. A plain service (no declared
-`type`) gets a `ServiceContext` — no `ctx.get`/`set`/`clear`/`getKeys`/`promise`, blocked right at
+`type`) gets a `ServiceContext` — no `ctx.get`/`set`/`clear`/`stateKeys`/`promise`, blocked right at
 `tsc`; the runtime also rejects them (terminal error 574): without a key and a scope, state belongs
 to no object.
 

@@ -20,18 +20,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import {
-  type Context,
-  type Endpoint,
-  MAX_PROTOCOL_VERSION,
-  type ProtocolMode,
-  serve,
-  service,
-  PauseError,
-  TerminalError,
-  workflow,
-  type ServiceContext,
-} from "../src/index.ts";
+import { type Context, type Endpoint, type ProtocolMode, serve, service, PauseError, TerminalError, workflow, type ServiceContext } from "../src/index.ts";
+import { MAX_PROTOCOL_VERSION } from "../src/endpoint.ts";
 import { ApiSchema, checkResponse } from "./api-schema.ts";
 import { RangeChurner, rangesOf, tableProblem } from "./ranges.ts";
 
@@ -457,10 +447,10 @@ const phase4 = service(
     async stateOps(ctx: Context) {
       ctx.set("a", 1);
       ctx.set("b", 2);
-      const keys = await ctx.getKeys();
+      const keys = await ctx.stateKeys();
       const a = await ctx.get<number>("a");
       ctx.clearAll();
-      const after = await ctx.getKeys();
+      const after = await ctx.stateKeys();
       const gone = await ctx.get<number>("a");
       return { keys, a, after, gone };
     },
@@ -470,17 +460,17 @@ const phase4 = service(
     },
     /** Reads state written by an EARLIER invocation — through the StartMessage's state_map. */
     async readBack(ctx: Context) {
-      return { a: await ctx.get<number>("a"), keys: await ctx.getKeys() };
+      return { a: await ctx.get<number>("a"), keys: await ctx.stateKeys() };
     },
     /**
      * Eager getKeys, a new key, then a suspension: the turn after the sleep gets a snapshot
      * that already holds `b`, and replays the journaled `getKeys` (`[a]`) without a 570.
      */
     async keysAcrossSleep(ctx: Context) {
-      const keys = await ctx.getKeys();
+      const keys = await ctx.stateKeys();
       ctx.set("b", 2);
       await ctx.sleep(10);
-      return { keys, after: await ctx.getKeys() };
+      return { keys, after: await ctx.stateKeys() };
     },
     /** race: a fast call vs a one-hour sleep — the call must win. */
     async raceCallVsSleep(ctx: Context, input: { amount: number }) {

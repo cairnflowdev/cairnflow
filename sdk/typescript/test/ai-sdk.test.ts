@@ -41,16 +41,7 @@ import {
 import { MockLanguageModelV4 } from "ai/test";
 import { APICallError } from "@ai-sdk/provider";
 import { z } from "zod";
-import {
-  type Endpoint,
-  type ProtocolMode,
-  STALE_HISTORY,
-  STALE_HISTORY_CODE,
-  serve,
-  service,
-  type ServiceDefinition,
-  TerminalError,
-} from "../src/index.ts";
+import { type Endpoint, type ProtocolMode, STALE_HISTORY, STALE_HISTORY_CODE, serve, service, type ServiceDefinition, TerminalError } from "../src/index.ts";
 
 // The chat adapter API through a type cast: the test compiles against code that does not have it yet.
 type Sdk = typeof import("../src/index.ts");

@@ -21,21 +21,9 @@ import * as http2 from "node:http2";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import {
-  base58Decode,
-  type Endpoint,
-  type Frame,
-  FrameSplitter,
-  IdentityError,
-  IdentityVerifier,
-  JWT_HEADER,
-  MT,
-  type ProtocolMode,
-  SCHEME_HEADER,
-  serve,
-  service,
-  type ServiceContext,
-} from "../src/index.ts";
+import { type Endpoint, IdentityError, IdentityVerifier, type ProtocolMode, serve, service, type ServiceContext } from "../src/index.ts";
+import { base58Decode, JWT_HEADER, SCHEME_HEADER } from "../src/identity.ts";
+import { type Frame, FrameSplitter, MT } from "../src/wire.ts";
 import { checkIdentity } from "../src/endpoint.ts";
 import { bodyHash } from "../src/identity.ts";
 import { Writer } from "../src/protobuf.ts";

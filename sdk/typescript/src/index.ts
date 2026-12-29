@@ -30,45 +30,39 @@
  */
 
 export {
-  type AnyHandler,
+  ARTIFACT_MAX_BYTES,
+  type ArtifactRef,
+  type Artifacts,
+  type Attrs,
   type CallOptions,
+  configureArtifacts,
   Context,
   DurableFuture,
   type DurablePromise,
-  type FrameStream,
   type Handler,
   JournalMismatch,
+  type Log,
+  type LogLevel,
   PauseError,
+  type QueueMark,
   RunFailure,
   type RunOptions,
-  runBidi,
-  runTurn,
-  type QueueMark,
   type ScheduleMark,
   ScopedContext,
   type ServiceContext,
-  type Stream,
-  type Attrs,
-  type Log,
-  type LogLevel,
-  type Span,
-  type Trace,
   type ServiceHandler,
   type SharedContext,
   type SharedHandler,
-  Suspend,
+  type Span,
+  type Stream,
   TerminalError,
+  type Trace,
   TurnFailed,
 } from "./handler.ts";
 
 export {
-  DISCOVERY_V1,
   type Endpoint,
   type HandlerOptions,
-  INVOCATION_V1,
-  manifest,
-  MAX_PROTOCOL_VERSION,
-  MIN_PROTOCOL_VERSION,
   type OnMaxAttempts,
   type ProtocolMode,
   type RetryPolicy,
@@ -80,37 +74,16 @@ export {
   workflow,
 } from "./serve.ts";
 export {
-  buildWorkerWsUrl,
   connectWorker,
-  PULL_SUBPROTOCOL,
   type PullWorker,
   PullWorkerError,
   type PullWorkerErrorCode,
   type PullWorkerOptions,
 } from "./pull.ts";
 
-export { ReplayCache, type ReplayCacheOptions } from "./replay.ts";
-export {
-  DEFAULT_VALUE_CACHE_BYTES,
-  SegmentCache,
-  SegmentedValueError,
-  WIRE_SEGMENTED,
-} from "./values.ts";
+export type { ReplayCacheOptions } from "./replay.ts";
+export { SegmentedValueError } from "./values.ts";
 
-export {
-  type CallPlacement,
-  decodeFrames,
-  encodeFrame,
-  FLAG_REQUESTED_ACK,
-  type Frame,
-  FrameError,
-  FrameSplitter,
-  HEADER_LEN,
-  JOURNAL_MISMATCH,
-  MAX_FRAME_LEN,
-  MT,
-  PROTOCOL_VIOLATION,
-} from "./wire.ts";
 export {
   AlreadyInvoked,
   AttachTimeout,
@@ -158,18 +131,10 @@ export {
   type WorkflowClient,
 } from "./client.ts";
 export {
-  base58Decode,
-  DISCOVER_JTI,
-  expectedJti,
   type IdentityClaims,
   IdentityError,
   IdentityVerifier,
-  JWT_HEADER,
-  KID_PREFIX,
-  SCHEME_HEADER,
-  SCHEME_V1,
 } from "./identity.ts";
-export { Transport, type TransportOptions, type TransportSeed } from "./transport.ts";
 export {
   type FetchHandler,
   fetchHandler,
@@ -200,9 +165,3 @@ export {
   uiChunks,
   type UIMessageStreamSource,
 } from "./vercel.ts";
-export {
-  ARTIFACT_MAX_BYTES,
-  type ArtifactRef,
-  type Artifacts,
-  configureArtifacts,
-} from "./handler.ts";
