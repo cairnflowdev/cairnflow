@@ -77,6 +77,9 @@
  * prints the hit rates of the RAM block cache and of the disk cache (summed per
  * process, a lower bound); without this flag only the RAM line.
  *
+ * `CHAOS_MEMORY_BUDGET=<size|auto|off>`: passes `--memory-budget <value>` to every
+ * node (e.g. `128MiB` to stress tight block-cache / memtable eviction under chaos).
+ *
  * `CHAOS_SAGA=1`: each `work` adds a saga — 3 `ChaosEcho` virtual objects with
  * different keys called in sequence, each step taking the previous step's result.
  * `CHAOS_FANOUT=N`: each `work` adds a fan-out of N **keyed** children
@@ -973,6 +976,8 @@ const LOG_DIR = env.CHAOS_LOG_DIR;
 const DISK_CACHE = env.CHAOS_DISK_CACHE;
 /// The disk cache cap per node (`--disk-cache-bytes`); absent ⇒ the binary's default (16 GiB).
 const DISK_CACHE_BYTES = env.CHAOS_DISK_CACHE_BYTES;
+/// Per-node memory budget (`--memory-budget`, e.g. `128MiB`, `auto`, `off`); absent ⇒ binary default.
+const MEMORY_BUDGET = env.CHAOS_MEMORY_BUDGET;
 /// The history checker: every this many ms it rereads `CHAOS_HISTORY_PROBE_IDS` ids
 /// already seen `completed` (`0` = prober off; the final verdict still records history).
 const HISTORY_PROBE_MS = Number(env.CHAOS_HISTORY_PROBE_MS ?? 2_000);
@@ -2107,6 +2112,7 @@ async function spawnNode(i: number): Promise<Node> {
       ["--node-id", `chaos-${i}-${Date.now()}`],
       DISK_CACHE ? ["--disk-cache-dir", join(DISK_CACHE, `node-${i}`)] : [],
       DISK_CACHE && DISK_CACHE_BYTES ? ["--disk-cache-bytes", DISK_CACHE_BYTES] : [],
+      MEMORY_BUDGET ? ["--memory-budget", MEMORY_BUDGET] : [],
     ),
   );
   const node: Node = { proc, url, alive: true, name: `node ${i}` };
