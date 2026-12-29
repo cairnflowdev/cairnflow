@@ -63,6 +63,7 @@ const TTL: Duration = Duration::from_secs(2);
 struct TestPullWorker {
     stop: Option<oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<()>,
+    close_code: Arc<std::sync::atomic::AtomicU16>,
 }
 
 impl TestPullWorker {
@@ -80,6 +81,12 @@ impl TestPullWorker {
             .map_err(|e| anyhow!("pull worker task panicked: {e}"))?;
         Ok(())
     }
+
+    async fn wait_closed_code(self, limit: Duration) -> Result<u16> {
+        let code = Arc::clone(&self.close_code);
+        self.wait_closed(limit).await?;
+        Ok(code.load(std::sync::atomic::Ordering::Acquire))
+    }
 }
 
 #[derive(Clone, Default)]
@@ -90,6 +97,10 @@ struct WorkerHooks {
     verify_identity_kid: Option<String>,
     /// Optional query parameter `&tenant=<t>`.
     tenant: Option<String>,
+    /// Optional query parameter `&revision=<rev>`.
+    revision: Option<String>,
+    /// Optional query parameter `&activate=<true|false|force>`.
+    activate: Option<String>,
     /// Optional number of initial `/invoke/` calls to reject with HTTP 401 before succeeding
     /// (verifies 1-hop BIDI/RR proxy propagates worker HTTP status errors).
     fail_first_invokes: Option<Arc<std::sync::atomic::AtomicUsize>>,
@@ -99,6 +110,7 @@ struct ClientWsIo {
     ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
     buf: Bytes,
     eof: bool,
+    close_code: Arc<std::sync::atomic::AtomicU16>,
 }
 
 impl AsyncRead for ClientWsIo {
@@ -118,7 +130,16 @@ impl AsyncRead for ClientWsIo {
         loop {
             match Pin::new(&mut self.ws).poll_next(cx) {
                 Poll::Pending => return Poll::Pending,
-                Poll::Ready(None) | Poll::Ready(Some(Ok(WsMessage::Close(_)))) => {
+                Poll::Ready(None) => {
+                    self.eof = true;
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Ready(Some(Ok(WsMessage::Close(frame)))) => {
+                    if let Some(cf) = frame {
+                        let code: u16 = cf.code.into();
+                        self.close_code
+                            .store(code, std::sync::atomic::Ordering::Release);
+                    }
                     self.eof = true;
                     return Poll::Ready(Ok(()));
                 }
@@ -220,6 +241,12 @@ async fn connect_test_worker_with(
     if let Some(ref t) = hooks.tenant {
         ws_url.push_str(&format!("&tenant={t}"));
     }
+    if let Some(ref rev) = hooks.revision {
+        ws_url.push_str(&format!("&revision={rev}"));
+    }
+    if let Some(ref act) = hooks.activate {
+        ws_url.push_str(&format!("&activate={act}"));
+    }
     let mut req = ws_url.into_client_request()?;
     req.headers_mut()
         .insert(header::AUTHORIZATION, format!("Bearer {api_key}").parse()?);
@@ -249,6 +276,8 @@ async fn connect_test_worker_with(
     let prefix = Arc::new(reply_prefix.to_string());
     let hooks = Arc::new(hooks);
     let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let close_code = Arc::new(std::sync::atomic::AtomicU16::new(0));
+    let close_code_io = Arc::clone(&close_code);
 
     let task = tokio::spawn(async move {
         let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
@@ -412,6 +441,7 @@ async fn connect_test_worker_with(
             ws,
             buf: Bytes::new(),
             eof: false,
+            close_code: close_code_io,
         });
         let mut h2 = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
         h2.timer(TokioTimer::new());
@@ -429,6 +459,7 @@ async fn connect_test_worker_with(
     Ok(TestPullWorker {
         stop: Some(stop_tx),
         task,
+        close_code,
     })
 }
 
@@ -1133,6 +1164,400 @@ async fn pull_concurrent_replicas_audit_isolation_subprotocol_and_replay() -> Re
             }
             w_acme.stop().await;
             w_zeta.stop().await;
+            node.shutdown().await;
+            Ok(())
+        },
+    )
+    .await
+}
+
+/// M3a.1: revoking an API key, suspending a tenant, or deleting a deployment synchronously
+/// closes connected pull workers with explicit WS close codes `4401`, `4403`, and `4410`
+/// (including cross-node via `POST /internal/registry/apply`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "red until M3a.1"]
+async fn pull_worker_revocation_closes_with_4401_4403_4410_and_cross_node_sync() -> Result<()> {
+    within(TEST_DEADLINE, "pull worker revocation close codes", async {
+        let bucket = common::bucket();
+        let node_a = start_cluster_node_tweaked(&bucket, "rev-a", 1, TTL, |c| {
+            c.auth = AuthConfig {
+                required: true,
+                admin_key: Some(BOOT_KEY.into()),
+                cluster_secret: Some(CLUSTER_SECRET.into()),
+                ..Default::default()
+            };
+        })
+        .await?;
+        let node_b = start_cluster_node_tweaked(&bucket, "rev-b", 1, TTL, |c| {
+            c.auth = AuthConfig {
+                required: true,
+                admin_key: Some(BOOT_KEY.into()),
+                cluster_secret: Some(CLUSTER_SECRET.into()),
+                ..Default::default()
+            };
+        })
+        .await?;
+        let http = Client::new();
+
+        // Create tenant `acme` admin key on node_a.
+        let k1: Value = http
+            .post(format!("{}/admin/keys", node_a.node.url()))
+            .bearer_auth(BOOT_KEY)
+            .json(&json!({ "tenant": "acme", "role": "admin" }))
+            .send()
+            .await?
+            .json()
+            .await?;
+        let k1_id = k1["id"].as_str().unwrap().to_string();
+        let k1_secret = k1["key"].as_str().unwrap().to_string();
+
+        // Connect worker to node_b using k1.
+        let w1 = connect_test_worker(
+            &node_b.node.url(),
+            &k1_secret,
+            "rev-pool",
+            true,
+            "RevSvc",
+            "v1",
+        )
+        .await?;
+        wait_deployment_count(
+            &http,
+            &node_a.node.url(),
+            &k1_secret,
+            "pull://rev-pool",
+            Some("BIDI_STREAM"),
+        )
+        .await?;
+
+        // Revoke k1 on node_a -> node_b must synchronously close w1 with 4401!
+        let del = http
+            .delete(format!("{}/admin/keys/{k1_id}", node_a.node.url()))
+            .bearer_auth(BOOT_KEY)
+            .send()
+            .await?;
+        ensure!(del.status().is_success(), "delete key: {}", del.status());
+        let code_4401 = w1.wait_closed_code(Duration::from_secs(5)).await?;
+        ensure!(
+            code_4401 == 4401,
+            "expected close code 4401, got {code_4401}"
+        );
+
+        // Create second key for acme, connect worker, then suspend acme -> 4403!
+        let k2: Value = http
+            .post(format!("{}/admin/keys", node_a.node.url()))
+            .bearer_auth(BOOT_KEY)
+            .json(&json!({ "tenant": "acme", "role": "admin" }))
+            .send()
+            .await?
+            .json()
+            .await?;
+        let k2_secret = k2["key"].as_str().unwrap().to_string();
+        let w2 = connect_test_worker(
+            &node_b.node.url(),
+            &k2_secret,
+            "rev-pool",
+            true,
+            "RevSvc",
+            "v1",
+        )
+        .await?;
+
+        let susp = http
+            .put(format!("{}/admin/tenants/acme/state", node_a.node.url()))
+            .bearer_auth(BOOT_KEY)
+            .json(&json!({ "state": "suspended" }))
+            .send()
+            .await?;
+        ensure!(susp.status().is_success(), "suspend: {}", susp.status());
+        let code_4403 = w2.wait_closed_code(Duration::from_secs(5)).await?;
+        ensure!(
+            code_4403 == 4403,
+            "expected close code 4403, got {code_4403}"
+        );
+
+        // Reactivate acme, attach worker to a non-current deployment, delete it -> 4410!
+        let act = http
+            .put(format!("{}/admin/tenants/acme/state", node_a.node.url()))
+            .bearer_auth(BOOT_KEY)
+            .json(&json!({ "state": "active" }))
+            .send()
+            .await?;
+        ensure!(act.status().is_success());
+
+        let w_old = connect_test_worker_with(
+            &node_a.node.url(),
+            &k2_secret,
+            "del-pool",
+            true,
+            "DelSvc",
+            "v1",
+            WorkerHooks {
+                revision: Some("rev-1".into()),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let dps1 = wait_deployment_count(
+            &http,
+            &node_a.node.url(),
+            &k2_secret,
+            "pull://del-pool",
+            Some("BIDI_STREAM"),
+        )
+        .await?;
+        let dp_old_id = dps1[0]["id"].as_str().unwrap().to_string();
+
+        let w_new = connect_test_worker_with(
+            &node_a.node.url(),
+            &k2_secret,
+            "del-pool",
+            true,
+            "DelSvc",
+            "v2",
+            WorkerHooks {
+                revision: Some("rev-2".into()),
+                ..Default::default()
+            },
+        )
+        .await?;
+        // Wait until rev-2 becomes current so dp_old_id is deletable.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let svcs: Value = http
+                .get(format!("{}/services", node_a.node.url()))
+                .bearer_auth(&k2_secret)
+                .send()
+                .await?
+                .json()
+                .await?;
+            let cur = svcs
+                .as_array()
+                .and_then(|a| a.iter().find(|s| s["name"] == "DelSvc"))
+                .and_then(|s| s["deployment"].as_str());
+            if cur.is_some() && cur != Some(dp_old_id.as_str()) {
+                break;
+            }
+            ensure!(
+                tokio::time::Instant::now() < deadline,
+                "rev-2 did not become current"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let del_dp = http
+            .delete(format!("{}/deployments/{dp_old_id}", node_a.node.url()))
+            .bearer_auth(&k2_secret)
+            .send()
+            .await?;
+        ensure!(
+            del_dp.status().is_success(),
+            "delete dp: {}",
+            del_dp.status()
+        );
+        let code_4410 = w_old.wait_closed_code(Duration::from_secs(5)).await?;
+        ensure!(
+            code_4410 == 4410,
+            "expected close code 4410, got {code_4410}"
+        );
+
+        w_new.stop().await;
+        node_b.node.shutdown().await;
+        node_a.node.shutdown().await;
+        Ok(())
+    })
+    .await
+}
+
+/// M3a.1: first-class `revision` isolates code-only deploys, prevents silent rollback when a
+/// draining v1 pod reconnects while v2 is healthy, supports intentional rollback (`activate=force`
+/// and `PUT /services/{s}/revision`), and `GET /workers` reports `attachedToNonCurrent`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "red until M3a.1"]
+async fn pull_worker_revision_safe_rolling_deploy_rollback_and_get_workers() -> Result<()> {
+    within(
+        TEST_DEADLINE,
+        "pull worker revision, rollback, and GET /workers",
+        async {
+            let mut cfg = test_config(cairn_server::node::NodeMode::single(1));
+            cfg.auth = AuthConfig {
+                required: true,
+                admin_key: Some(BOOT_KEY.into()),
+                ..Default::default()
+            };
+            let node = start_led(cfg).await?;
+            let http = Client::new();
+
+            // (a) Code-only rolling deploy: identical manifest, distinct revision => two deployments!
+            let w_v1 = connect_test_worker_with(
+                &node.url(),
+                BOOT_KEY,
+                "roll-pool",
+                true,
+                "RollSvc",
+                "v1",
+                WorkerHooks {
+                    revision: Some("git-aaa111".into()),
+                    ..Default::default()
+                },
+            )
+            .await?;
+            let dps = wait_deployment_count(&http, &node.url(), BOOT_KEY, "pull://roll-pool", None)
+                .await?;
+            ensure!(dps.len() == 1);
+            let dp_v1 = dps[0]["id"].as_str().unwrap().to_string();
+
+            let w_v2 = connect_test_worker_with(
+                &node.url(),
+                BOOT_KEY,
+                "roll-pool",
+                true,
+                "RollSvc",
+                "v2",
+                WorkerHooks {
+                    revision: Some("git-bbb222".into()),
+                    ..Default::default()
+                },
+            )
+            .await?;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let dp_v2 = loop {
+                let list: Vec<Value> = http
+                    .get(format!("{}/deployments", node.url()))
+                    .bearer_auth(BOOT_KEY)
+                    .send()
+                    .await?
+                    .json()
+                    .await?;
+                let pull_dps: Vec<_> = list
+                    .into_iter()
+                    .filter(|d| d["endpoint"] == "pull://roll-pool")
+                    .collect();
+                if pull_dps.len() == 2 {
+                    let id = pull_dps
+                        .iter()
+                        .find(|d| d["id"].as_str() != Some(dp_v1.as_str()))
+                        .unwrap()["id"]
+                        .as_str()
+                        .unwrap()
+                        .to_string();
+                    break id;
+                }
+                ensure!(
+                    tokio::time::Instant::now() < deadline,
+                    "v2 revision did not mint a new deployment"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            };
+
+            let current_dp = || async {
+                let svcs: Vec<Value> = http
+                    .get(format!("{}/services", node.url()))
+                    .bearer_auth(BOOT_KEY)
+                    .send()
+                    .await?
+                    .json()
+                    .await?;
+                Ok::<Option<String>, anyhow::Error>(
+                    svcs.into_iter()
+                        .find(|s| s["name"] == "RollSvc")
+                        .and_then(|s| s["deployment"].as_str().map(str::to_string)),
+                )
+            };
+            ensure!(current_dp().await?.as_deref() == Some(dp_v2.as_str()));
+
+            // (b) Draining v1 pod reconnects while v2 is healthy online -> must NOT silently flip
+            //     current pointer back to dp_v1!
+            let w_v1_reconn = connect_test_worker_with(
+                &node.url(),
+                BOOT_KEY,
+                "roll-pool",
+                true,
+                "RollSvc",
+                "v1",
+                WorkerHooks {
+                    revision: Some("git-aaa111".into()),
+                    activate: Some("true".into()),
+                    ..Default::default()
+                },
+            )
+            .await?;
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            ensure!(
+                current_dp().await?.as_deref() == Some(dp_v2.as_str()),
+                "draining v1 reconnect silently rolled back current deployment!"
+            );
+
+            // GET /workers shows all 3 workers, none flagged attachedToNonCurrent while v2 is live.
+            let wk: Value = http
+                .get(format!("{}/workers", node.url()))
+                .bearer_auth(BOOT_KEY)
+                .send()
+                .await?
+                .json()
+                .await?;
+            let arr = wk["workers"]
+                .as_array()
+                .ok_or_else(|| anyhow!("missing workers: {wk}"))?;
+            ensure!(arr.len() == 3, "expected 3 workers: {wk}");
+            ensure!(
+                arr.iter().all(|w| w["attachedToNonCurrent"] == false),
+                "{wk}"
+            );
+
+            // Stop v2 -> now current (dp_v2) has 0 online workers while v1 has 2 -> GET /workers
+            // must flag attachedToNonCurrent: true!
+            w_v2.stop().await;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let wk: Value = http
+                    .get(format!("{}/workers", node.url()))
+                    .bearer_auth(BOOT_KEY)
+                    .send()
+                    .await?
+                    .json()
+                    .await?;
+                let arr = wk["workers"].as_array().unwrap();
+                if arr.len() == 2 && arr.iter().all(|w| w["attachedToNonCurrent"] == true) {
+                    break;
+                }
+                ensure!(
+                    tokio::time::Instant::now() < deadline,
+                    "expected attachedToNonCurrent: true when current has 0 workers: {wk}"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+
+            // (c) Intentional rollback via ?activate=force promotes dp_v1 back to current!
+            let w_v1_force = connect_test_worker_with(
+                &node.url(),
+                BOOT_KEY,
+                "roll-pool",
+                true,
+                "RollSvc",
+                "v1",
+                WorkerHooks {
+                    revision: Some("git-aaa111".into()),
+                    activate: Some("force".into()),
+                    ..Default::default()
+                },
+            )
+            .await?;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                if current_dp().await?.as_deref() == Some(dp_v1.as_str()) {
+                    break;
+                }
+                ensure!(
+                    tokio::time::Instant::now() < deadline,
+                    "activate=force did not promote dp_v1 back to current"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+
+            w_v1_force.stop().await;
+            w_v1_reconn.stop().await;
+            w_v1.stop().await;
             node.shutdown().await;
             Ok(())
         },
