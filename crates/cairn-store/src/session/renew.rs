@@ -1199,12 +1199,11 @@ pub(super) async fn write_release(inner: &Inner, p: u32, r: &PendingRelease) -> 
             if o.record.session == r.session && o.record.term == r.term && !o.record.released =>
         {
             let mut record = record;
-            if r.wal_clean {
+            if r.wal_clean || r.retired {
                 // Every WAL frame up to `wal_floor_id` was durably flushed to L0 before
-                // sealing, and `seal_and_release` intentionally did not rotate this node's
-                // live shared WAL log. Keep `wal_segments = []` so a CAS retry never
-                // publishes an unrotated live log segment (which would cause the next taker
-                // to seal our active shared log and fail-stop this healthy node).
+                // sealing, or the range is being retired (tombstoned — X10: children/forks
+                // never replay a retired range's WAL). Keep `wal_segments = []` so a CAS
+                // retry never publishes an unrotated live log segment or pins a dead log.
                 record.wal_segments.clear();
             } else {
                 // A segment of **this very incarnation** that the keeper does not know can only be

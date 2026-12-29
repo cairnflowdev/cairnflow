@@ -286,6 +286,9 @@ impl ObjectStores {
                     fc.raise_floor(crate::writer_clock::manifest_clock_floor(
                         &db.subscribe().borrow().current_manifest,
                     ));
+                    if let Ok(mut clocks) = self.floor_clocks.lock() {
+                        clocks.insert(range, Arc::clone(fc));
+                    }
                 }
                 if let Ok(mut m) = self.db_stats.lock() {
                     m.insert(range, stats);
@@ -315,6 +318,9 @@ impl ObjectStores {
                         fc.raise_floor(crate::writer_clock::manifest_clock_floor(
                             &db.subscribe().borrow().current_manifest,
                         ));
+                        if let Ok(mut clocks) = self.floor_clocks.lock() {
+                            clocks.insert(range, Arc::clone(fc));
+                        }
                     }
                     if let Ok(mut m) = self.db_stats.lock() {
                         m.insert(range, stats);
@@ -357,6 +363,14 @@ impl ObjectStores {
     /// ([`crate::PartitionWriter::with_db_stats`]). `None` if already taken.
     pub fn take_db_stats(&self, range: u32) -> Option<Arc<crate::dbstats::DbStats>> {
         self.db_stats.lock().ok()?.remove(&range)
+    }
+
+    /// The writer [`crate::writer_clock::FloorClock`] of the Db of range `range` most
+    /// recently opened through this instance (or a clone) — taken away, to be attached to
+    /// the writer ([`crate::PartitionWriter::with_floor_clock`]) so `seal`/`abandon` can
+    /// freeze it on step-down. `None` if no floor was needed or already taken.
+    pub fn take_floor_clock(&self, range: u32) -> Option<Arc<crate::writer_clock::FloorClock>> {
+        self.floor_clocks.lock().ok()?.remove(&range)
     }
 
     /// Open the **read** side of a partition — follower read.

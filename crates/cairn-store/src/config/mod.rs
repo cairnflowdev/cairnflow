@@ -119,6 +119,11 @@ pub struct ObjectStores {
     /// SlateDB metrics recorder of the Db just opened, by range id — waiting for the writer
     /// opener to take it ([`Self::take_db_stats`]). Shared between clones.
     db_stats: Arc<std::sync::Mutex<std::collections::BTreeMap<u32, Arc<crate::dbstats::DbStats>>>>,
+    /// Writer `FloorClock` of the Db just opened, by range id — waiting for the writer
+    /// opener to take it ([`Self::take_floor_clock`]) so `seal`/`abandon` can call `freeze()`.
+    floor_clocks: Arc<
+        std::sync::Mutex<std::collections::BTreeMap<u32, Arc<crate::writer_clock::FloorClock>>>,
+    >,
     /// Bound on the Db open path — see [`DEFAULT_OPEN_DB_BOUND`].
     open_bound: std::time::Duration,
     /// The node's SST disk cache — `None` = off (default).
@@ -165,6 +170,7 @@ impl ObjectStores {
             background: None,
             compactor_checkpoint_lifetime: None,
             db_stats: Default::default(),
+            floor_clocks: Default::default(),
             open_bound: DEFAULT_OPEN_DB_BOUND,
             disk_cache: None,
             data_dir: None,
@@ -421,6 +427,7 @@ impl ObjectStores {
             background: None,
             compactor_checkpoint_lifetime: None,
             db_stats: Default::default(),
+            floor_clocks: Default::default(),
             open_bound: DEFAULT_OPEN_DB_BOUND,
             disk_cache: None,
             data_dir: None,
