@@ -214,9 +214,13 @@ jobs:
         with:
           tool: cargo-audit,cargo-deny
       - name: cargo audit
-        run: cargo audit
+        run: |
+          cargo audit
+          (cd sdk/rust && cargo audit)
       - name: cargo deny (licenses, bans, sources)
-        run: cargo deny check licenses bans sources
+        run: |
+          cargo deny check licenses bans sources
+          (cd sdk/rust && cargo deny --config ../../deny.toml check licenses bans sources)
       - name: npm audit (ui, sdk, harness)
         run: |
           (cd ui && npm audit --audit-level=high)
@@ -303,3 +307,6 @@ jobs:
       - name: cargo test
         working-directory: sdk/rust
         run: cargo test --workspace
+      - name: cargo package dry-run
+        working-directory: sdk/rust
+        run: cargo package --workspace --exclude orderservice --no-verify

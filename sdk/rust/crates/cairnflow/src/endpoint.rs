@@ -50,7 +50,7 @@ use crate::manifest::{
 };
 use crate::service::{BindableService, HandlerDef, HandlerKind, ServiceDef, ServiceKind};
 
-const MAX_REQUEST_BODY: usize = 64 << 20;
+const MAX_REQUEST_BODY: usize = 256 << 20;
 const GZIP_MIN_BYTES: usize = 8 * 1024;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const RR_BODY_READ_TIMEOUT: Duration = Duration::from_secs(60);
@@ -74,6 +74,8 @@ struct ReqwestSegmentTransport {
 #[cfg(feature = "client")]
 impl ReqwestSegmentTransport {
     fn new() -> Self {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .no_gzip()
