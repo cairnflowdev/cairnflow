@@ -14,7 +14,7 @@ cairn-engine = { path = "../cairn-engine" }
 cairn-query = { path = "../cairn-query" }
 async-trait = "0.1"
 # Machine RAM and disk for `/metrics` — already in the tree through SlateDB.
-sysinfo = "0.35.2"
+sysinfo = "0.40.3"
 # Server-side schedule arithmetic: checks the spec at the API, the next fire time when firing.
 cairn-schedule = { path = "../cairn-schedule" }
 # The lifecycle core: the shell `turn/life.rs` calls `step`.
