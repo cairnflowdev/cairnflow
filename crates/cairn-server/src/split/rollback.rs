@@ -282,7 +282,9 @@ pub async fn reopen_sources(
         Ok(None) => false,
         Err(e) => {
             tracing::warn!(error = %e, "cannot read cluster-version before reopening sources — keeping closed marks so the next Db open heals them");
-            failed.push(format!("cannot read cluster-version before reopening sources: {e}"));
+            failed.push(format!(
+                "cannot read cluster-version before reopening sources: {e}"
+            ));
             return failed;
         }
     };
@@ -388,17 +390,17 @@ pub async fn discard_child_now(
             c.0
         ))
     };
-    let env_on = cairn_store::migrate::read_cluster_version(
-        stores.main().store(),
-        stores.main().prefix(),
-    )
-    .await?
-    .is_some_and(|(cv, _)| cv.manifest_envelope_on());
+    let env_on =
+        cairn_store::migrate::read_cluster_version(stores.main().store(), stores.main().prefix())
+            .await?
+            .is_some_and(|(cv, _)| cv.manifest_envelope_on());
     let mstores = stores.with_manifest_envelope(env_on);
     let proof = DeleteProof::abandoned_child_db(&mstores, cluster, c, crate::gc::wall_ms())
         .await?
         .map_err(unproven)?;
-    let discarded = mstores.discard_range_db(proof, sources, Some(cluster)).await;
+    let discarded = mstores
+        .discard_range_db(proof, sources, Some(cluster))
+        .await;
     match cairn_split::step(
         &View::default(),
         &Event::Discarded {

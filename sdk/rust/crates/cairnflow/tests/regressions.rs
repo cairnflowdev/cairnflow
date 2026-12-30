@@ -1697,6 +1697,12 @@ async fn span_guard_records_error_on_panic_unwind() {
         }
     }
     let end = inner_end.expect("inner_panic span end must be emitted");
-    assert_eq!(end["status"], "error", "panicking drop must record error: {end}");
-    assert_eq!(end["error"], "panic", "panicking drop must record panic message: {end}");
+    assert_eq!(
+        end["status"], "error",
+        "panicking drop must record error: {end}"
+    );
+    assert_eq!(
+        end["error"], "panic",
+        "panicking drop must record panic message: {end}"
+    );
 }

@@ -323,9 +323,7 @@ impl RangeOps {
         .await?
         .is_some_and(|(cv, _)| cv.manifest_envelope_on());
         let mstores = self.stores.with_manifest_envelope(env_on);
-        mstores
-            .close_range_db_at(parent.id, quiesced_epoch)
-            .await?;
+        mstores.close_range_db_at(parent.id, quiesced_epoch).await?;
         // Table just read at the closed-mark step: the op is still pending.
         let cloned = core::stage(Stage::CloneFirst, cairn_split::Standing::Pending, parent.id)?;
         self.advance_ledger(&mut ledger, cloned, |_| {}).await?;

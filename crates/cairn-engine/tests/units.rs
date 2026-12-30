@@ -303,7 +303,11 @@ async fn same_partition_one_way_send_does_not_double_bill_input_surplus() {
     .await
     .unwrap();
     bucket.flush();
-    assert_eq!(units(t_sched), 2, "cross-range schedule must bill surplus once");
+    assert_eq!(
+        units(t_sched),
+        2,
+        "cross-range schedule must bill surplus once"
+    );
 
     // Same-range queue fire (`queue_fire: Some`, `drop_inbound: None`) already billed
     // payload surplus at enqueue and MUST NOT double-bill on child create (only 1 base).
@@ -328,5 +332,9 @@ async fn same_partition_one_way_send_does_not_double_bill_input_surplus() {
     .await
     .unwrap();
     bucket.flush();
-    assert_eq!(units(t_queue), 1, "same-range queue fire must not double-bill surplus");
+    assert_eq!(
+        units(t_queue),
+        1,
+        "same-range queue fire must not double-bill surplus"
+    );
 }

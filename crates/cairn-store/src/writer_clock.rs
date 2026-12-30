@@ -128,7 +128,10 @@ impl FloorClock {
 
     /// Raises the floor if `floor_ms` is higher than the current floor.
     pub fn raise_floor(&self, floor_ms: i64) {
-        let eff = self.floor_ms.fetch_max(floor_ms, Ordering::AcqRel).max(floor_ms);
+        let eff = self
+            .floor_ms
+            .fetch_max(floor_ms, Ordering::AcqRel)
+            .max(floor_ms);
         let now_ms = self.inner.now().timestamp_millis();
         let behind = (eff - now_ms).max(0);
         self.behind_ms.store(behind, Ordering::Relaxed);
