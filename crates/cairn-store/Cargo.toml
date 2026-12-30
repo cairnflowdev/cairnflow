@@ -45,7 +45,7 @@ ulid = "1.2.1"
 tokio = { workspace = true }
 tracing = { workspace = true }
 # Archive compression. Already in the dependency tree through SlateDB.
-zstd = "0.13"
+zstd = "0.14"
 # Only for `testkit::profile` (reads store profile files).
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
