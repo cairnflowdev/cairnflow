@@ -429,7 +429,9 @@ fn jwt(
     if let Some(nonce) = bound.nonce {
         claims["nonce"] = b64(&nonce).into();
     }
-    if let Some(key) = bound.key.filter(|k| !k.is_empty()) {
+    // Bound the emitted `key` claim to 4 KiB so unusually large object keys never
+    // push `x-cairn-jwt-v1` past standard 8–16 KiB HTTP proxy header limits.
+    if let Some(key) = bound.key.filter(|k| !k.is_empty() && k.len() <= 4096) {
         claims["key"] = key.into();
     }
     let signing_input = format!(
@@ -680,6 +682,21 @@ mod tests {
             )
             .unwrap();
         assert!(verify(&empty_key, &kid).unwrap().get("key").is_none());
+
+        let huge = "k".repeat(4097);
+        let huge_key = id
+            .sign(
+                "acme",
+                "/invoke/S/h",
+                "ab:0",
+                1_700_000_000_123,
+                Bound {
+                    key: Some(&huge),
+                    ..Bound::default()
+                },
+            )
+            .unwrap();
+        assert!(verify(&huge_key, &kid).unwrap().get("key").is_none());
     }
 
     const GOLDEN_HOST: &str = "sdk.example:8080";

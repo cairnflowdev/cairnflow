@@ -167,6 +167,10 @@ the Ed25519 key **of the tenant** that owns the deployment, in HTTP headers — 
   does not need to read it; a `BIDI_STREAM` SDK lets one JWT open one stream, keyed by the
   JWT's signature, and the `nonce` guarantees the runtime never needs a second stream with the
   same one. Older runtimes do not send it.
+- `key` (optional): on `/invoke` turns of a keyed Virtual Object or Workflow, the invocation's
+  non-empty object/workflow key (`Start.key`, up to 4 KiB). Omitted on unkeyed services, `/discover`,
+  and keys larger than 4 KiB. Allows an authenticating proxy in front of an endpoint to bind
+  per-turn authorization to the signed key without buffering the request body.
 - An SDK MUST ignore claims it does not know (the runtime adds claims without a new scheme).
 
 An SDK with verification on (a list of trusted `kid`s) MUST return `401` for a request with a
