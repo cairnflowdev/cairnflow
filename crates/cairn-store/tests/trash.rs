@@ -1531,7 +1531,7 @@ async fn purge_objects_in_place_rejects_foreign_subject_path() -> Result<()> {
 
     // Path outside trash root must also be rejected.
     let err2 = t
-        .purge_objects_in_place(&id, DeleteProof::assume(subject), &[outside.clone()])
+        .purge_objects_in_place(&id, DeleteProof::assume(subject), std::slice::from_ref(&outside))
         .await;
     ensure!(
         err2.is_err(),
@@ -1545,7 +1545,7 @@ async fn purge_objects_in_place_rejects_foreign_subject_path() -> Result<()> {
     let val_subj = Subject::Value(cairn_store::value::Segment {
         tenant: "acme".into(),
         pk: cairn_store::PartitionKey(0x1234),
-        owner: inv_owner.clone(),
+        owner: inv_owner,
         sha: [0x11; 32],
         gen: 1,
     });
