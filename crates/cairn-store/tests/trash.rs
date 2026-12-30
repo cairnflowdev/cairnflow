@@ -1485,3 +1485,169 @@ async fn held_entries_checked_stops_at_its_budget_and_resumes() -> Result<()> {
     }
     anyhow::bail!("none of 20 calls was complete: {seen:?}")
 }
+
+/// `Trash::purge_objects_in_place` must validate every path against `subject.allows_rel`
+/// before deleting a single object — a bug or prefix collision must not delete another
+/// tenant's or range's objects under a held-in-place proof.
+#[tokio::test]
+#[ignore = "red until Round 1A fixes"]
+async fn purge_objects_in_place_rejects_foreign_subject_path() -> Result<()> {
+    use cairn_store::{proof::DeleteProof, tenant_purge::PrefixKind, trash::EntryId, TenantId};
+
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let t = Trash::new(Arc::clone(&store), &Path::from("p"));
+    let own = Path::from("p/artifacts/acme/00/obj");
+    let foreign = Path::from("p/artifacts/acme-2/00/obj");
+    let outside = Path::from("other/artifacts/acme/00/obj");
+    for obj in [&own, &foreign, &outside] {
+        store.put(obj, bytes::Bytes::from_static(b"keep").into()).await?;
+    }
+    let subject = Subject::TenantPrefix {
+        tenant: TenantId::new("acme")?,
+        kind: PrefixKind::Artifacts,
+    };
+    let id = EntryId::new(1_794_139_200_000);
+    t.hold_in_place(&id, &DeleteProof::assume(subject.clone()), "test")
+        .await?;
+
+    // Mixing a valid path with a foreign-tenant path must fail before deleting anything.
+    let err = t
+        .purge_objects_in_place(
+            &id,
+            DeleteProof::assume(subject.clone()),
+            &[own.clone(), foreign.clone()],
+        )
+        .await;
+    ensure!(
+        err.is_err(),
+        "purge_objects_in_place must reject foreign tenant path, got {err:?}"
+    );
+    ensure!(
+        store.head(&own).await.is_ok() && store.head(&foreign).await.is_ok(),
+        "validation must run before any delete so neither own nor foreign object is deleted"
+    );
+
+    // Path outside trash root must also be rejected.
+    let err2 = t
+        .purge_objects_in_place(&id, DeleteProof::assume(subject), &[outside.clone()])
+        .await;
+    ensure!(
+        err2.is_err(),
+        "purge_objects_in_place must reject path outside root, got {err2:?}"
+    );
+    ensure!(store.head(&outside).await.is_ok());
+    Ok(())
+}
+
+/// `tenant_purge::objects` must filter directory listings to whole path segments so a
+/// backend that matches byte prefixes (`artifacts/acme` matching `artifacts/acme-2/…`)
+/// cannot expose a sibling tenant's objects.
+#[tokio::test]
+#[ignore = "red until Round 1A fixes"]
+async fn tenant_purge_objects_filters_whole_segment_prefix() -> Result<()> {
+    use {
+        cairn_store::{
+            tenant_purge::{self, PrefixKind},
+            TenantId,
+        },
+        futures::stream::BoxStream,
+        slatedb::object_store::{
+            CopyOptions, GetOptions, GetResult, ListResult, ObjectMeta, PutMultipartOptions,
+            PutOptions, PutPayload, PutResult,
+        },
+    };
+
+    /// Wraps `InMemory` so `list(Some(prefix))` matches by raw string prefix (like S3
+    /// without a trailing `/`) rather than path-segment prefix.
+    #[derive(Debug)]
+    struct RawPrefixStore(Arc<InMemory>);
+
+    impl std::fmt::Display for RawPrefixStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "RawPrefixStore")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for RawPrefixStore {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> slatedb::object_store::Result<PutResult> {
+            self.0.put_opts(location, payload, opts).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: PutMultipartOptions,
+        ) -> slatedb::object_store::Result<Box<dyn slatedb::object_store::MultipartUpload>> {
+            self.0.put_multipart_opts(location, opts).await
+        }
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: GetOptions,
+        ) -> slatedb::object_store::Result<GetResult> {
+            self.0.get_opts(location, options).await
+        }
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, slatedb::object_store::Result<Path>>,
+        ) -> BoxStream<'static, slatedb::object_store::Result<Path>> {
+            self.0.delete_stream(locations)
+        }
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> BoxStream<'static, slatedb::object_store::Result<ObjectMeta>> {
+            use futures::StreamExt;
+            let raw = prefix.map(|p| p.as_ref().to_string());
+            let inner = self.0.list(None);
+            inner
+                .filter(move |item| {
+                    let keep = match (item, &raw) {
+                        (Ok(meta), Some(p)) => meta.location.as_ref().starts_with(p.as_str()),
+                        _ => true,
+                    };
+                    futures::future::ready(keep)
+                })
+                .boxed()
+        }
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> slatedb::object_store::Result<ListResult> {
+            self.0.list_with_delimiter(prefix).await
+        }
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: CopyOptions,
+        ) -> slatedb::object_store::Result<()> {
+            self.0.copy_opts(from, to, options).await
+        }
+    }
+
+    let inner = Arc::new(InMemory::new());
+    let own = Path::from("p/artifacts/acme/00/obj");
+    let sibling = Path::from("p/artifacts/acme-2/00/obj");
+    inner.put(&own, bytes::Bytes::from_static(b"1").into()).await?;
+    inner.put(&sibling, bytes::Bytes::from_static(b"2").into()).await?;
+    let store: Arc<dyn ObjectStore> = Arc::new(RawPrefixStore(inner));
+    let listed = tenant_purge::objects(
+        &store,
+        &Path::from("p"),
+        &TenantId::new("acme")?,
+        PrefixKind::Artifacts,
+        10,
+    )
+    .await?;
+    ensure!(
+        listed == vec![own],
+        "tenant_purge::objects leaked sibling tenant objects: {listed:?}"
+    );
+    Ok(())
+}

@@ -242,3 +242,39 @@ async fn gcs_atomic_put_verified_on_googleapis_and_refused_on_custom_endpoint() 
     }
     Ok(())
 }
+
+/// S3 Express One Zone directory buckets (`*--x-s3`) must be refused by default even when
+/// `AWS_ENDPOINT` is unset (`endpoint = None`) because S3 Express is a separate backend
+/// not yet verified for S3-2.
+#[tokio::test]
+#[ignore = "red until Round 1A fixes"]
+async fn s3_express_directory_bucket_uri_is_rejected_without_custom_endpoint() -> Result<()> {
+    match start_on_uri(
+        &common::bucket(),
+        "s3x-bad",
+        "s3://mybucket--use1-az4--x-s3/cairn",
+        None,
+        None,
+    )
+    .await
+    {
+        Ok(n) => {
+            n.shutdown().await;
+            return Err(anyhow!(
+                "S3 Express directory bucket started with default endpoint without --wal-atomic-put"
+            ));
+        }
+        Err(msg) => points_to_docs(&msg)?,
+    }
+    let n = start_on_uri(
+        &common::bucket(),
+        "s3x-decl",
+        "s3://mybucket--use1-az4--x-s3/cairn",
+        None,
+        Some(false),
+    )
+    .await
+    .map_err(|e| anyhow!("{e}"))?;
+    n.shutdown().await;
+    Ok(())
+}
