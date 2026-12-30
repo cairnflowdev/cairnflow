@@ -308,7 +308,10 @@ async fn hold_in_place_keeps_objects_until_purged_with_proof() {
         id: [1; 24],
         epoch: 9,
     };
-    let obj = Path::from("p/artifacts/t/x/0000000000000009/aa");
+    let obj = Path::from(format!(
+        "p/artifacts/t/{}/0000000000000009/aa",
+        "01".repeat(24)
+    ));
     store
         .put(&obj, Bytes::from_static(b"x").into())
         .await
@@ -1490,7 +1493,6 @@ async fn held_entries_checked_stops_at_its_budget_and_resumes() -> Result<()> {
 /// before deleting a single object — a bug or prefix collision must not delete another
 /// tenant's or range's objects under a held-in-place proof.
 #[tokio::test]
-#[ignore = "red until Round 1A fixes"]
 async fn purge_objects_in_place_rejects_foreign_subject_path() -> Result<()> {
     use cairn_store::{proof::DeleteProof, tenant_purge::PrefixKind, trash::EntryId, TenantId};
 
@@ -1543,7 +1545,6 @@ async fn purge_objects_in_place_rejects_foreign_subject_path() -> Result<()> {
 /// backend that matches byte prefixes (`artifacts/acme` matching `artifacts/acme-2/…`)
 /// cannot expose a sibling tenant's objects.
 #[tokio::test]
-#[ignore = "red until Round 1A fixes"]
 async fn tenant_purge_objects_filters_whole_segment_prefix() -> Result<()> {
     use {
         cairn_store::{

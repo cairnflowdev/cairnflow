@@ -316,7 +316,16 @@ impl RangeOps {
         // every writer of the source, whatever the opener's in-RAM table says.
         // Commit ⇒ the flag stays forever; roll-back ⇒ removed after the intent-removal CAS.
         cairn_store::failpoint!("split::before_close");
-        self.stores
+        let env_on = cairn_store::migrate::read_cluster_version(
+            self.stores.main().store(),
+            self.stores.main().prefix(),
+        )
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|(cv, _)| cv.manifest_envelope_on());
+        let mstores = self.stores.with_manifest_envelope(env_on);
+        mstores
             .close_range_db_at(parent.id, quiesced_epoch)
             .await?;
         // Table just read at the closed-mark step: the op is still pending.
@@ -327,8 +336,7 @@ impl RangeOps {
             CLONE_BOUND,
             "clone of the left child",
             async {
-                Ok(self
-                    .stores
+                Ok(mstores
                     .clone_range_with_wal(parent.id, left, left_span, wal_name)
                     .await?)
             },
@@ -342,8 +350,7 @@ impl RangeOps {
             CLONE_BOUND,
             "clone of the right child",
             async {
-                Ok(self
-                    .stores
+                Ok(mstores
                     .clone_range_with_wal(parent.id, right, right_span, wal_name)
                     .await?)
             },

@@ -408,22 +408,27 @@ async fn forget_unlisted(
                         store.forgotten_seals(&listing.seqs).await
                     } else {
                         // X9 tripwire (under `failpoints`): confirm a foreign session is still
-                        // dead immediately before sealing its log.
+                        // dead immediately before sealing its log. Transient S3 errors return
+                        // `Err` cleanly instead of falsely firing the tripwire.
                         #[cfg(feature = "failpoints")]
                         if log.session != inner.session {
-                            let still_dead = crate::session::read_session(
+                            let read = match crate::session::read_session(
                                 inner.stores.main().store(),
                                 inner.stores.main().prefix(),
                                 &log.session,
                             )
                             .await
-                            .ok()
-                            .and_then(|read| {
-                                crate::proof::SessionDeath::observed(
-                                    &log.session,
-                                    read.as_ref().map(|(r, _)| r.as_ref().map_err(|_| ())),
-                                )
-                            })
+                            {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    let seen = crate::proof::SealSeen::observed(&log);
+                                    return (log, store, Err(e), death, seen);
+                                }
+                            };
+                            let still_dead = crate::proof::SessionDeath::observed(
+                                &log.session,
+                                read.as_ref().map(|(r, _)| r.as_ref().map_err(|_| ())),
+                            )
                             .is_some();
                             if !still_dead {
                                 crate::failpoint!("nodewal::sweep::seal_live_session");

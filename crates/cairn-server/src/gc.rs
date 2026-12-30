@@ -871,9 +871,17 @@ pub async fn run_once(
         let proof = match proven {
             Ok(p) => p,
             Err(why) => {
-                // X1 tripwire: D-d planned to delete this retired DB, and the fresh proof
-                // caught that it is still referenced or blocked.
-                cairn_store::failpoint!("gc::dd::delete_referenced_db");
+                // X1 tripwire: fire ONLY when D-d planned to delete a retired DB that is
+                // still actually referenced by a live range or final checkpoint — not on
+                // benign concurrent GC barriers (backup/fork) or table-version/tombstone
+                // races.
+                let still_referenced = why.contains("external_dbs")
+                    || why.contains("final checkpoints")
+                    || why.contains("Referenced")
+                    || why.contains("ProofsDisagree");
+                if still_referenced {
+                    cairn_store::failpoint!("gc::dd::delete_referenced_db");
+                }
                 tracing::info!(range = e.range, reason = %why, "D-d: no longer provable after the check — keeping the Db");
                 unproven += 1;
                 continue;

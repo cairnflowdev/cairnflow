@@ -266,13 +266,28 @@ pub async fn reopen_sources(
     reopen: Reopen,
 ) -> Vec<String> {
     let mut failed = Vec::new();
+    let has_closed = marks
+        .iter()
+        .any(|(_, mark)| mark.as_ref().is_some_and(|m| m.closed));
+    if !has_closed {
+        return failed;
+    }
+    let env_on = cairn_store::migrate::read_cluster_version(
+        stores.main().store(),
+        stores.main().prefix(),
+    )
+    .await
+    .ok()
+    .flatten()
+    .is_some_and(|(cv, _)| cv.manifest_envelope_on());
+    let mstores = stores.with_manifest_envelope(env_on);
     for (s, mark) in marks {
         let Some(mark) = mark.filter(|m| m.closed) else {
             continue;
         };
         let done = match reopen {
-            Reopen::AtMark => stores.reopen_range_db_at(*s, mark.writer_epoch).await,
-            Reopen::Any => stores.reopen_range_db(*s).await,
+            Reopen::AtMark => mstores.reopen_range_db_at(*s, mark.writer_epoch).await,
+            Reopen::Any => mstores.reopen_range_db(*s).await,
         };
         match done {
             Ok(()) => {}

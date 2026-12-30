@@ -128,9 +128,9 @@ impl FloorClock {
 
     /// Raises the floor if `floor_ms` is higher than the current floor.
     pub fn raise_floor(&self, floor_ms: i64) {
-        self.floor_ms.fetch_max(floor_ms, Ordering::AcqRel);
+        let eff = self.floor_ms.fetch_max(floor_ms, Ordering::AcqRel).max(floor_ms);
         let now_ms = self.inner.now().timestamp_millis();
-        let behind = (floor_ms - now_ms).max(0);
+        let behind = (eff - now_ms).max(0);
         self.behind_ms.store(behind, Ordering::Relaxed);
         record_behind_ms(behind);
     }
@@ -238,7 +238,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "red until Round 1A fixes"]
     fn raise_floor_reports_effective_behind_ms_on_stale_lower_value() {
         let local = Arc::new(FixedClock(AtomicI64::new(1_000_000)));
         let floor = 1_000_000 + 10_000;

@@ -128,6 +128,9 @@ pub async fn acquire_shared_with_hint(
     let (db, first) = open_db(stores, wal, takeover).await?;
     tracing::debug!(range, first, "acquire range: Db opened");
     let lost = |db: Db, e: StoreError| async move {
+        if let Some(fc) = stores.take_floor_clock(range) {
+            fc.freeze();
+        }
         wal.forget_db(range);
         // Bounded close: if acquiring the range failed because the store hangs, closing
         // hangs too. Past the bound ⇒ drop the Db; the next open bumps `writer_epoch` and

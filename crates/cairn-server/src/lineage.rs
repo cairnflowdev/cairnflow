@@ -457,7 +457,20 @@ impl Lineage {
                     continue;
                 }
             }
-            if let Err(e) = self.stores.detach_now(range).await {
+            let env_on = cairn_store::migrate::read_cluster_version(
+                self.stores.main().store(),
+                self.stores.main().prefix(),
+            )
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|(cv, _)| cv.manifest_envelope_on());
+            if let Err(e) = self
+                .stores
+                .with_manifest_envelope(env_on)
+                .detach_now(range)
+                .await
+            {
                 tracing::debug!(range, error = %e, "lineage: detach right after compaction failed — retrying next tick");
                 continue;
             }

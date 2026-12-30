@@ -247,7 +247,6 @@ async fn gcs_atomic_put_verified_on_googleapis_and_refused_on_custom_endpoint() 
 /// `AWS_ENDPOINT` is unset (`endpoint = None`) because S3 Express is a separate backend
 /// not yet verified for S3-2.
 #[tokio::test]
-#[ignore = "red until Round 1A fixes"]
 async fn s3_express_directory_bucket_uri_is_rejected_without_custom_endpoint() -> Result<()> {
     match start_on_uri(
         &common::bucket(),

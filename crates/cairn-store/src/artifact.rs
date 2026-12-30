@@ -182,7 +182,13 @@ impl ArtifactStore {
     /// Every object in directory `o`.
     pub async fn objects(&self, o: &Owner) -> Result<Vec<ObjectMeta>> {
         let dir = self.dir(o);
-        self.store.list(Some(&dir)).try_collect().await.map_err(io)
+        let dir_prefix = format!("{}/", dir.as_ref());
+        self.store
+            .list(Some(&dir))
+            .try_filter(move |m| futures::future::ready(m.location.as_ref().starts_with(&dir_prefix)))
+            .try_collect()
+            .await
+            .map_err(io)
     }
 
     /// One page of artifact directories: lists at most `max_objects` objects after path `after`

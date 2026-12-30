@@ -221,10 +221,23 @@ pub async fn drop_temporary_checkpoints(
     db: &Path,
     temporary: &[Checkpoint],
 ) -> Result<Option<Path>> {
+    drop_temporary_checkpoints_with(dst, db, temporary, false).await
+}
+
+/// Like [`drop_temporary_checkpoints`], with explicit control over whether newly written
+/// manifests use the `0xCF02` envelope (`manifest_envelope`).
+pub async fn drop_temporary_checkpoints_with(
+    dst: &Arc<dyn ObjectStore>,
+    db: &Path,
+    temporary: &[Checkpoint],
+    manifest_envelope: bool,
+) -> Result<Option<Path>> {
     if temporary.is_empty() {
         return Ok(None);
     }
-    let admin = crate::config::admin_builder(db.clone(), Arc::clone(dst)).build();
+    let admin = crate::config::admin_builder(db.clone(), Arc::clone(dst))
+        .with_manifest_envelope(manifest_envelope)
+        .build();
     for cp in temporary {
         admin_io(admin.delete_checkpoint(cp.id)).await?;
     }

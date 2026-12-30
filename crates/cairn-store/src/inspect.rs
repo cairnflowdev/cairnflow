@@ -647,7 +647,8 @@ impl ObjectStores {
         )
         .await?;
         let mut builder =
-            crate::config::admin_builder(dst.range_path(range.0), Arc::clone(dst.main().store()));
+            crate::config::admin_builder(dst.range_path(range.0), Arc::clone(dst.main().store()))
+                .with_manifest_envelope(dst.manifest_envelope());
         if dst.is_split() {
             builder = builder.with_wal_object_store(Arc::clone(dst.wal().store()));
         }
