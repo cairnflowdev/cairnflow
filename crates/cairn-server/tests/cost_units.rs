@@ -144,6 +144,7 @@ fn identity_signing_cost() -> Result<()> {
         host: Some("127.0.0.1:9080"),
         body: Some(&body),
         nonce: Some([9; identity::NONCE_LEN]),
+        key: None,
     };
     // Warm up: derive `acme`'s key.
     let token =
