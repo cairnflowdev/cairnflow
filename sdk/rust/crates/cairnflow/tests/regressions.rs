@@ -1675,9 +1675,11 @@ async fn span_guard_records_error_on_panic_unwind() {
         })
         .build();
     let body = svc.find_handler("boom").unwrap().body.clone();
-    let mut cfg = TurnConfig::default();
-    cfg.wire_version = 4;
-    cfg.now = Some(Arc::new(|| 1_700_000_000_000));
+    let cfg = TurnConfig {
+        wire_version: 4,
+        now: Some(Arc::new(|| 1_700_000_000_000)),
+        ..Default::default()
+    };
     let req = encode_frames(&[make_start(1, false), make_input(b"null")]);
     let resp = request_response(body, req, cfg).await;
     let frames = decode_frames(resp).unwrap();

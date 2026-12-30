@@ -185,12 +185,16 @@ async def fetch(
         _check_header(k, v)
         out[k.lower()] = v
     out["host"] = parts.netloc.rpartition("@")[2]
+    _check_header("host", out["host"])
     out["connection"] = "close"
     out.pop("transfer-encoding", None)
     if body is not None or method.upper() in ("POST", "PUT", "PATCH"):
         out["content-length"] = str(len(body or b""))
     head = f"{method.upper()} {target} HTTP/1.1\r\n" + "".join(f"{k}: {v}\r\n" for k, v in out.items())
-    request = head.encode("latin-1") + b"\r\n" + (body or b"")
+    try:
+        request = head.encode("latin-1") + b"\r\n" + (body or b"")
+    except UnicodeEncodeError as e:
+        raise ValueError(f"non-latin-1 HTTP request head for {url!r}") from e
 
     tls: ssl.SSLContext | None = None
     if parts.scheme == "https":
@@ -317,10 +321,6 @@ def normalize_url(node: str) -> str:
     return n if re.match(r"https?://", n) else f"http://{n}"
 
 
-def _scheme(url: str) -> str:
-    return url[: url.find(":")]
-
-
 def backoff_ms(n: int) -> float:
     """Exponential backoff for attempt ``n`` (from 1): 100 ms, 200 ms, ... capped at 2 s."""
     return min(2000.0, 100.0 * 2 ** max(0, n - 1))
@@ -355,7 +355,7 @@ class Sent:
 def safe_leader_url(origin: str, candidate: str) -> str | None:
     """Validates a ``leader`` URL from a 503 or SSE moved event before forwarding
     credentials. Requires ``http``/``https`` matching ``origin``'s scheme, a non-empty
-    host, no userinfo, no query/fragment, and no non-empty path prefix."""
+    printable ASCII host, no userinfo, no query/fragment, and no non-empty path prefix."""
     try:
         orig = urlsplit(origin.strip())
         if orig.scheme not in ("http", "https"):
@@ -363,16 +363,20 @@ def safe_leader_url(origin: str, candidate: str) -> str | None:
         raw = candidate.strip()
         if not raw:
             return None
+        # Reject whitespace, ASCII control chars, non-ASCII, and backslashes BEFORE
+        # `urlsplit` (Python's `urlsplit` silently strips `\r`, `\n`, `\t`).
+        if any(ord(ch) <= 0x20 or ord(ch) >= 0x7F or ch == "\\" for ch in raw):
+            return None
         if "://" not in raw:
             if orig.scheme != "http" or any(ch in raw for ch in "/?#@"):
                 return None
             raw = f"http://{raw}"
         cand = urlsplit(raw)
-        # Validate port parsing (raises ValueError on non-numeric port like javascript:alert(1)).
+        # Validate port parsing (raises ValueError on non-numeric or out-of-range port).
         _ = cand.port
     except ValueError:
         return None
-    if cand.scheme != orig.scheme or not cand.hostname:
+    if cand.scheme != orig.scheme or not cand.hostname or cand.netloc.endswith(":"):
         return None
     if cand.username is not None or cand.password is not None:
         return None

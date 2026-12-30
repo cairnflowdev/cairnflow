@@ -128,16 +128,40 @@ struct Cli {
 }
 
 /// Validates a `leader` URL returned in a `503` response before forwarding the bearer token.
-/// Blocks scheme downgrade (`https` -> `http`), non-HTTP(S) schemes, userinfo, non-empty
-/// paths, and query/fragment.
+/// Requires exact `http`/`https` scheme equality with `origin`, printable ASCII host,
+/// no userinfo, no path prefix (only `""` or `"/"`), and no query/fragment. Bare `host:port`
+/// (with explicit port) is accepted only on `http://` origins.
 fn safe_leader_url(origin: &str, candidate: &str) -> Option<String> {
-    let orig = reqwest::Url::parse(origin).ok()?;
-    let cand = reqwest::Url::parse(candidate.trim()).ok()?;
-    let scheme = cand.scheme();
-    if scheme != "http" && scheme != "https" {
+    let orig = reqwest::Url::parse(origin.trim()).ok()?;
+    if !matches!(orig.scheme(), "http" | "https") {
         return None;
     }
-    if orig.scheme() == "https" && scheme != "https" {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b <= 0x20 || b >= 0x7f || b == b'\\')
+    {
+        return None;
+    }
+    let bare = !trimmed.contains("://");
+    let raw = if bare {
+        if orig.scheme() != "http"
+            || trimmed.contains(['/', '?', '#', '@'])
+            || trimmed.ends_with(':')
+        {
+            return None;
+        }
+        format!("http://{trimmed}")
+    } else {
+        trimmed.to_string()
+    };
+    let cand = reqwest::Url::parse(&raw).ok()?;
+    let scheme = cand.scheme();
+    if scheme != orig.scheme() {
+        return None;
+    }
+    if bare && cand.port().is_none() {
         return None;
     }
     if !cand.username().is_empty() || cand.password().is_some() {
@@ -146,8 +170,7 @@ fn safe_leader_url(origin: &str, candidate: &str) -> Option<String> {
     if cand.query().is_some() || cand.fragment().is_some() {
         return None;
     }
-    let path = cand.path().trim_end_matches('/');
-    if !path.is_empty() {
+    if !matches!(cand.path(), "" | "/") {
         return None;
     }
     let host = cand.host_str()?;

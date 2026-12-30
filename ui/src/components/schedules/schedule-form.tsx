@@ -125,7 +125,8 @@ export function ScheduleForm({ initial, onClose }: { initial?: Schedule; onClose
               ...(initial?.paused ? { paused: true } : {}),
               ...(initial?.jitterMs ? { jitterMs: initial.jitterMs } : {}),
               ...(initial?.limitKey ? { limitKey: initial.limitKey } : {}),
-              ...(initial?.overlap && (!keyed || initial.overlap === "skip")
+              ...(initial?.overlap &&
+              (!(keyed || scope.trim() !== "") || initial.overlap === "allow")
                 ? { overlap: initial.overlap }
                 : {}),
             };

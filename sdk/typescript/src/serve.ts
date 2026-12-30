@@ -737,7 +737,10 @@ export function serve(opts: ServeOptions): Promise<Endpoint> {
           openStreams = Math.max(0, openStreams - 1);
         });
       });
-      session.setTimeout(h1.keepAliveTimeout, () => {
+      // Use persistent `on("timeout")` — `setTimeout(ms, cb)` uses `once("timeout")`,
+      // which would disarm idle eviction permanently after one long-running stream.
+      session.setTimeout(h1.keepAliveTimeout);
+      session.on("timeout", () => {
         if (openStreams === 0 && !session.destroyed && !session.closed) {
           session.close();
         }

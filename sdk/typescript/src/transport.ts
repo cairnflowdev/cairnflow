@@ -112,11 +112,6 @@ export function sleepAbortable(ms: number, signal?: AbortSignal | null): Promise
   });
 }
 
-const scheme = (url: string): string => {
-  const i = url.indexOf(":");
-  return i < 0 ? "" : url.slice(0, i);
-};
-
 /**
  * Validates a `leader` URL returned by a `503` or SSE `moved` event before forwarding
  * credentials. Requires `http:`/`https:` matching `origin`'s scheme, a non-empty host,
