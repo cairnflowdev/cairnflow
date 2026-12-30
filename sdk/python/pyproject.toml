@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "cairnflow"
-version = "0.1.0b2"
+version = "1.0.0rc1"
 description = "Python SDK for Cairnflow, a durable execution engine."
 readme = "README.md"
 license = "Apache-2.0"

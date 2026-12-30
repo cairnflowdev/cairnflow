@@ -20,7 +20,7 @@ go get github.com/cairnflowdev/cairnflow/sdk/go
 ```
 
 Releases are tagged `sdk/go/vX.Y.Z` (a Go module in a subdirectory is tagged by its path). To pin
-a specific version explicitly, name it — `go get github.com/cairnflowdev/cairnflow/sdk/go@v0.1.0-beta.2`. To
+a specific version explicitly, name it — `go get github.com/cairnflowdev/cairnflow/sdk/go@v1.0.0-rc.1`. To
 work against a checkout (unreleased changes), point your module at it:
 
 ```sh

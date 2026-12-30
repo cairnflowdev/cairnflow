@@ -98,7 +98,7 @@ from .pull import (
 from .serve import serve, start
 from .service import HandlerOptions, RetryPolicy, Service, VirtualObject, Workflow
 
-__version__ = "0.1.0b2"
+__version__ = "1.0.0rc1"
 
 __all__ = [
     "AlreadyInvoked",
