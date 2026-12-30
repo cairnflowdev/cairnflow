@@ -725,6 +725,18 @@ impl Trash {
                 proof.subject()
             )));
         }
+        // OS5 guard: validate every path against `subject.allows_rel` before deleting a single
+        // object so a prefix collision or caller bug can never delete outside the proven subject.
+        for p in objects {
+            let rel = self.rel_of(p).ok_or_else(|| {
+                StoreError::Io(format!("{p} lies outside the trash root {:?}", self.root))
+            })?;
+            if !subject.allows_rel(&rel) {
+                return Err(StoreError::Io(format!(
+                    "{p} (rel={rel:?}) does not belong to trash subject {subject}"
+                )));
+            }
+        }
         let mut n = 0;
         for p in objects {
             match self.store.delete(p).await {

@@ -154,8 +154,17 @@ pub async fn objects(
             Err(e) => Err(StoreError::Io(e.to_string())),
         };
     }
+    let dir_prefix = if path.as_ref().is_empty() {
+        String::new()
+    } else {
+        format!("{}/", path.as_ref())
+    };
     store
         .list(Some(&path))
+        .try_filter(move |m| {
+            let ok = dir_prefix.is_empty() || m.location.as_ref().starts_with(&dir_prefix);
+            futures::future::ready(ok)
+        })
         .take(max.saturating_add(1))
         .map_ok(|m| m.location)
         .try_collect()

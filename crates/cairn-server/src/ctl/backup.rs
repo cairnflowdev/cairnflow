@@ -32,7 +32,7 @@
 use {
     super::{now_ms, Ctl, CtlError, CtlResult},
     cairn_store::{
-        backup::{copy_hashed, drop_temporary_checkpoints, read_checked, Copied},
+        backup::{copy_hashed, drop_temporary_checkpoints_with, read_checked, Copied},
         gc_barrier::{self, GcBarrier, Protects},
         inspect::{self, AuditEntry},
         retry::{self, Policy},
@@ -727,8 +727,14 @@ impl Ctl {
             }
         }
         // Step 4, even on failure: remove what we set. On failure, let it expire.
+        let env_on = cairn_store::migrate::read_cluster_version(main.store(), main.prefix())
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|(cv, _)| cv.manifest_envelope_on());
+        let drop_stores = self.stores.with_manifest_envelope(env_on);
         for (range, cp) in &checkpoints {
-            if let Err(e) = self.stores.backup_drop_checkpoint(*range, cp).await {
+            if let Err(e) = drop_stores.backup_drop_checkpoint(*range, cp).await {
                 warnings.push(format!(
                     "range {range}: cannot remove checkpoint {} ({e}) — it expires on its own \
                      after {:?}",
@@ -813,9 +819,14 @@ impl Ctl {
         // (the restored cluster can only roll it back: forward needs the child Db). The clone
         // checkpoints of such a child leave the copy.
         let never_committed = |c: cairn_store::PartitionId| !table.contains(c);
+        let env_on = cairn_store::migrate::read_cluster_version(main.store(), main.prefix())
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|(cv, _)| cv.manifest_envelope_on());
+        let backup_stores = self.stores.with_manifest_envelope(env_on);
         for r in table.partitions() {
-            match self
-                .stores
+            match backup_stores
                 .backup_range_db(r.0, BACKUP_CHECKPOINT_LIFETIME, never_committed)
                 .await?
             {
@@ -882,7 +893,8 @@ impl Ctl {
         // checkpoints, list the manifest that removal wrote.
         for (range, cps) in &temporary {
             let rel = format!("ranges/{range}");
-            let Some(written) = drop_temporary_checkpoints(dst, &join(&data, &rel), cps).await?
+            let Some(written) =
+                drop_temporary_checkpoints_with(dst, &join(&data, &rel), cps, env_on).await?
             else {
                 continue;
             };

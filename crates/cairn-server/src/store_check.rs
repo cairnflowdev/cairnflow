@@ -69,6 +69,12 @@ pub(crate) async fn vet_wal_atomic_put(wal: &StoreLocation) -> Result<String, St
             wal.uri()
         ));
     }
+    if cairn_store::is_s3_express_directory_bucket_uri(wal.uri()) {
+        return Err(format!(
+            "WAL store {} uses an AWS S3 Express One Zone directory bucket (`--x-s3`), which is not on the list of stores verified for atomic PUT (AWS S3 Standard, Google Cloud Storage, Tigris, SeaweedFS). Set --wal-atomic-put false explicitly (safe on every store, only less live when a log PUT is ambiguous) or --wal-atomic-put true (only after running s3_store_contract S3-2 on this very store) — see docs/self-hosting.md (store table).",
+            wal.uri()
+        ));
+    }
     if let Some(kind) = cairn_store::verified_s3_endpoint(wal.endpoint()) {
         return Ok(format!(
             "{kind} by endpoint {} — S3-2 verified store",

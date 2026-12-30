@@ -423,6 +423,23 @@ impl ClockSkewGcFilter {
 )]
 #[async_trait::async_trait]
 impl slatedb::GcFilter for ClockSkewGcFilter {
+    fn should_pause(&self) -> bool {
+        if self.max_skew.is_zero() {
+            return false;
+        }
+        if let Some(skew) = self.clock.wall_offset_abs() {
+            if skew > self.max_skew {
+                tracing::warn!(
+                    skew_ms = skew.as_millis() as u64,
+                    max_skew_ms = self.max_skew.as_millis() as u64,
+                    "pausing SlateDB GC cycle: node wall clock skew against store Date exceeds gc_min_age / 4"
+                );
+                return true;
+            }
+        }
+        false
+    }
+
     async fn filter(
         &self,
         candidates: std::collections::HashSet<slatedb_common::ObjectMetadata>,
@@ -641,6 +658,7 @@ mod tests {
 
         // No samples yet ⇒ GC allowed.
         assert_eq!(clock.wall_offset_abs(), None);
+        assert!(!filter.should_pause());
         assert_eq!(filter.filter(candidates.clone()).await.len(), 1);
 
         // Local wall within store [S, S + 1s + rtt] ⇒ 0 skew, GC allowed.
@@ -654,9 +672,10 @@ mod tests {
             Duration::from_secs(1_000_000) + Duration::from_millis(500),
         );
         assert_eq!(clock.wall_offset_abs(), Some(Duration::ZERO));
+        assert!(!filter.should_pause());
         assert_eq!(filter.filter(candidates.clone()).await.len(), 1);
 
-        // Local wall skewed +120s ahead (> 75s limit) ⇒ GC paused (empty set).
+        // Local wall skewed +120s ahead (> 75s limit) ⇒ GC paused (empty set + should_pause).
         manual.advance(Duration::from_secs(2));
         let sent2 = clock.now();
         let recv2 = sent2 + Duration::from_millis(20);
@@ -669,6 +688,7 @@ mod tests {
         );
         let skew = clock.wall_offset_abs().expect("recent sample");
         assert!(skew > Duration::from_secs(115), "skew={skew:?}");
+        assert!(filter.should_pause());
         assert!(filter.filter(candidates.clone()).await.is_empty());
 
         // Local wall skewed -120s behind (> 75s limit) ⇒ GC also paused.
@@ -687,11 +707,13 @@ mod tests {
             skew_behind > Duration::from_secs(115),
             "skew={skew_behind:?}"
         );
+        assert!(filter.should_pause());
         assert!(filter.filter(candidates.clone()).await.is_empty());
 
         // Sample becomes stale (> window) ⇒ returns None (GC not wedged forever).
         manual.advance(cfg.window * 2);
         assert_eq!(clock.wall_offset_abs(), None);
+        assert!(!filter.should_pause());
         assert_eq!(filter.filter(candidates).await.len(), 1);
     }
 }

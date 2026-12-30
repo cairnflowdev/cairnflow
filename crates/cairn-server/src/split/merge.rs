@@ -184,11 +184,18 @@ impl RangeOps {
         .await?;
         // Closed mark on the very Db of both sources (SM-17) in parallel.
         cairn_store::failpoint!("merge::before_close");
+        let env_on = cairn_store::migrate::read_cluster_version(
+            self.stores.main().store(),
+            self.stores.main().prefix(),
+        )
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|(cv, _)| cv.manifest_envelope_on());
+        let mstores = self.stores.with_manifest_envelope(env_on);
         tokio::try_join!(
-            self.stores
-                .close_range_db_at(quiesced_epochs[0].0, quiesced_epochs[0].1),
-            self.stores
-                .close_range_db_at(quiesced_epochs[1].0, quiesced_epochs[1].1),
+            mstores.close_range_db_at(quiesced_epochs[0].0, quiesced_epochs[0].1),
+            mstores.close_range_db_at(quiesced_epochs[1].0, quiesced_epochs[1].1),
         )?;
         let cloned = core::stage(Stage::CloneFirst, cairn_split::Standing::Pending, lo.id)?;
         self.advance_ledger(&mut ledger, cloned, |_| {}).await?;
@@ -197,8 +204,7 @@ impl RangeOps {
             CLONE_BOUND,
             "union",
             async {
-                Ok(self
-                    .stores
+                Ok(mstores
                     .union_ranges_with_wal(
                         &[
                             (lo.id, (PartitionKey(lo.start), PartitionKey(lo.end))),

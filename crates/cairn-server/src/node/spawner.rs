@@ -433,7 +433,7 @@ impl RangeSpawner {
                 let db = match db {
                     Ok(db) => db,
                     Err(e) => {
-                        heal_stale_close(&me.stores, &me.cluster, partition).await;
+                        heal_stale_close(&range_stores, &me.cluster, partition).await;
                         return Err(e);
                     }
                 };

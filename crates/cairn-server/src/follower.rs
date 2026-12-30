@@ -424,6 +424,17 @@ impl FollowerReads {
 
     /// Puts the reader just opened into the map and runs its sampling task.
     fn install(&self, p: PartitionId, reason: Reason, reader: PartitionReader) {
+        // Subscribe to table updates BEFORE checking retirement so a split/merge that
+        // retires `p` between the check and spawning `follower.sample` cannot be missed.
+        let mut table_rx = self.cluster.as_ref().map(|c| c.subscribe());
+        if self.cluster.as_ref().is_some_and(|c| !c.contains(p)) {
+            self.slots.lock().expect("slots lock").remove(&p.0);
+            tracing::debug!(
+                partition = p.0,
+                "follower reader finished opening after range retired — dropping without installing"
+            );
+            return;
+        }
         let status = Arc::new(RwLock::new(ReaderStatus {
             freshness: reader.freshness(),
             healthy: true,
@@ -447,7 +458,6 @@ impl FollowerReads {
         let all_slots = Arc::clone(&self.slots);
         let leads = self.leads.clone();
         let cluster = self.cluster.clone();
-        let mut table_rx = cluster.as_ref().map(|c| c.subscribe());
         tokio::spawn(cairn_store::io_source::tagged(
             "follower.sample",
             async move {

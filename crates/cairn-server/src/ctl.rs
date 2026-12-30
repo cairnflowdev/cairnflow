@@ -3575,15 +3575,22 @@ impl Ctl {
             warnings: Vec::new(),
             audit: None,
         };
+        let env_on = migrate::read_cluster_version(main.store(), main.prefix())
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|(cv, _)| cv.manifest_envelope_on());
+        let src_stores = self.stores.with_manifest_envelope(env_on);
+        let dst = dst.with_manifest_envelope(env_on);
         for r in t.partitions() {
-            if !self.stores.range_db_exists(r).await? {
+            if !src_stores.range_db_exists(r).await? {
                 rep.warnings.push(format!(
                     "range {}: no Db yet — the copy opens it as a new range",
                     r.0
                 ));
                 continue;
             }
-            self.stores
+            src_stores
                 .fork_range(r, &dst, FORK_CHECKPOINT_LIFETIME)
                 .await?;
             rep.ranges.push(r.0);

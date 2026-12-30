@@ -42,7 +42,8 @@ impl ObjectStores {
             self.range_path(range),
             Arc::clone(self.main.store()),
         )
-        .with_options(options);
+        .with_options(options)
+        .with_manifest_envelope(self.manifest_envelope);
         if let Some(seed) = crate::entropy::slatedb_seed() {
             builder = builder.with_seed(seed);
         }
@@ -173,8 +174,7 @@ impl ObjectStores {
         let mut attempt = 0usize;
         loop {
             let floor = crate::writer_clock::read_stored_floor(self, range).await?;
-            let floor_clock =
-                (floor > 0).then(|| Arc::new(crate::writer_clock::FloorClock::for_node(floor)));
+            let floor_clock = Arc::new(crate::writer_clock::FloorClock::for_node(floor));
             // Node's own clock (or deterministic sim clock) for GC and boundary_trust_window:
             // kept separate from `FloorClock` so a +1h clock-ahead failover neither
             // accelerates SlateDB GC nor freezes the 150s boundary trust window.
@@ -182,11 +182,7 @@ impl ObjectStores {
                 crate::entropy::slatedb_clock()
                     .unwrap_or_else(|| Arc::new(slatedb_common::clock::DefaultSystemClock::new()));
             let effective_clock: Option<Arc<dyn slatedb_common::clock::SystemClock>> =
-                if let Some(fc) = &floor_clock {
-                    Some(Arc::clone(fc) as Arc<dyn slatedb_common::clock::SystemClock>)
-                } else {
-                    Some(Arc::clone(&node_clock))
-                };
+                Some(Arc::clone(&floor_clock) as Arc<dyn slatedb_common::clock::SystemClock>);
             // Always construct a `CompactorBuilder` so every range Db shares the node-wide
             // `compaction_semaphore` (and wraps the compactor store with the `io_delay`
             // failpoint when compiled with `failpoints`).
@@ -257,7 +253,8 @@ impl ObjectStores {
                 self.range_path(range),
                 Arc::clone(self.main.store()),
             )
-            .with_options(gc_opts);
+            .with_options(gc_opts)
+            .with_manifest_envelope(self.manifest_envelope);
             if let Some(sc) = self.main.store_clock() {
                 let max_skew = self.polls.gc_min_age / 4;
                 if !max_skew.is_zero() {
@@ -282,13 +279,11 @@ impl ObjectStores {
                     })),
                 )
                 .await?;
-                if let Some(fc) = &floor_clock {
-                    fc.raise_floor(crate::writer_clock::manifest_clock_floor(
-                        &db.subscribe().borrow().current_manifest,
-                    ));
-                    if let Ok(mut clocks) = self.floor_clocks.lock() {
-                        clocks.insert(range, Arc::clone(fc));
-                    }
+                floor_clock.raise_floor(crate::writer_clock::manifest_clock_floor(
+                    &db.subscribe().borrow().current_manifest,
+                ));
+                if let Ok(mut clocks) = self.floor_clocks.lock() {
+                    clocks.insert(range, Arc::clone(&floor_clock));
                 }
                 if let Ok(mut m) = self.db_stats.lock() {
                     m.insert(range, stats);
@@ -314,13 +309,11 @@ impl ObjectStores {
             .await
             {
                 Ok(db) => {
-                    if let Some(fc) = &floor_clock {
-                        fc.raise_floor(crate::writer_clock::manifest_clock_floor(
-                            &db.subscribe().borrow().current_manifest,
-                        ));
-                        if let Ok(mut clocks) = self.floor_clocks.lock() {
-                            clocks.insert(range, Arc::clone(fc));
-                        }
+                    floor_clock.raise_floor(crate::writer_clock::manifest_clock_floor(
+                        &db.subscribe().borrow().current_manifest,
+                    ));
+                    if let Ok(mut clocks) = self.floor_clocks.lock() {
+                        clocks.insert(range, Arc::clone(&floor_clock));
                     }
                     if let Ok(mut m) = self.db_stats.lock() {
                         m.insert(range, stats);

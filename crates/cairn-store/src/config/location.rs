@@ -77,6 +77,37 @@ fn endpoint_host(endpoint: &str) -> String {
     .to_ascii_lowercase()
 }
 
+fn is_s3_express_host(host: &str) -> bool {
+    let labels: Vec<&str> = host.split('.').collect();
+    // S3 Express One Zone endpoints have the form:
+    //   [bucket.]s3express-<az-id>.<region>.amazonaws.com[.cn]
+    // Check the service label (immediately before `<region>.amazonaws.com[.cn]`) rather than
+    // matching `s3express-` anywhere in the host, so a standard S3 bucket named
+    // `s3express-backups.s3.<region>.amazonaws.com` is not falsely flagged.
+    let service_label = if labels.ends_with(&["amazonaws", "com"]) && labels.len() >= 4 {
+        Some(labels[labels.len() - 4])
+    } else if labels.ends_with(&["amazonaws", "com", "cn"]) && labels.len() >= 5 {
+        Some(labels[labels.len() - 5])
+    } else {
+        None
+    };
+    service_label.is_some_and(|l| l.starts_with("s3express-"))
+}
+
+/// Returns `true` when `uri` names an AWS S3 Express One Zone directory bucket
+/// (`s3://<name>--<az-id>--x-s3[/...]`). Directory buckets use a distinct storage backend
+/// from S3 Standard and have not been verified for S3-2 yet.
+pub fn is_s3_express_directory_bucket_uri(uri: &str) -> bool {
+    let rest = uri
+        .strip_prefix("s3://")
+        .or_else(|| uri.strip_prefix("s3a://"));
+    let Some(rest) = rest else {
+        return false;
+    };
+    let bucket = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    bucket.to_ascii_lowercase().ends_with("--x-s3")
+}
+
 /// An S3 store verified for S3-2, recognised by the client's **endpoint**: `None` (the client's
 /// default endpoint) or a host `*.amazonaws.com` ⇒ AWS S3 (documented S3 behaviour: never adds
 /// a partial object); host `t3.storage.dev` / `fly.storage.tigris.dev` (and their subdomains —
@@ -90,7 +121,7 @@ pub fn verified_s3_endpoint(endpoint: Option<&str>) -> Option<&'static str> {
     let under = |zone: &str| host == zone || host.ends_with(&format!(".{zone}"));
     // S3 Express One Zone directory buckets (`*.s3express-*.amazonaws.com`) have a
     // distinct storage backend from S3 Standard and have not been verified for S3-2 yet.
-    if host.contains("s3express-") {
+    if is_s3_express_host(&host) {
         return None;
     }
     if under("amazonaws.com") || under("amazonaws.com.cn") {
@@ -852,12 +883,17 @@ mod atomic_put_tests {
     }
 
     #[test]
-    #[ignore = "red until Round 1A fixes"]
     fn s3_express_check_allows_standard_bucket_named_s3express() {
         assert_eq!(
             verified_s3_endpoint(Some("https://s3express-backups.s3.us-east-1.amazonaws.com")),
             Some("AWS S3")
         );
+        assert!(is_s3_express_directory_bucket_uri(
+            "s3://mybucket--use1-az4--x-s3/prefix"
+        ));
+        assert!(!is_s3_express_directory_bucket_uri(
+            "s3://s3express-backups/prefix"
+        ));
     }
 }
 

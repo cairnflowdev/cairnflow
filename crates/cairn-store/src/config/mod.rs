@@ -278,6 +278,10 @@ impl ObjectStores {
         out
     }
 
+    pub fn manifest_envelope(&self) -> bool {
+        self.manifest_envelope
+    }
+
     /// The main store **for a range's Db, reader and compactor**: through the disk cache if on.
     /// `Admin`, GC and all of cairn's own I/O use [`StoreLocation::store`] directly — the cache
     /// would skip them anyway (untagged reads), but not wrapping them is clearer.
