@@ -2,7 +2,7 @@
 
 Two minutes from zero to a durable workflow that runs, dies, and comes back to life.
 
-**You need:** Node.js ≥ 22.6 (or Python ≥ 3.11, or Go ≥ 1.25, to write the service in those languages) and a Cairnflow runtime: a release archive below, or Docker. No Rust, no database, no dedicated disk — a dev node pointed at a local directory is enough. Building from source, S3, a cluster: [`self-hosting.md`](./self-hosting.md).
+**You need:** Node.js ≥ 22.6 (or Python ≥ 3.11, Go ≥ 1.25, or Rust ≥ 1.85 to write the service in those languages) and a Cairnflow runtime: a release archive below, or Docker. No database, no dedicated disk, and no Rust toolchain needed to run the pre-built runtime — a dev node pointed at a local directory is enough. Building from source, S3, a cluster: [`self-hosting.md`](./self-hosting.md).
 
 ---
 

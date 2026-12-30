@@ -299,8 +299,9 @@ jobs:
           push: false
 
   # The approval gate of a tag: a `v*` tag alone cannot put an image under its
-  # tag or publish SDKs. The two images already passed smoke + Trivy and exist
-  # in ghcr.io by digest; nothing carries the tag until this job is approved.
+  # tag or publish SDKs. The two per-arch images already exist in ghcr.io by
+  # digest (with SBOM and provenance); nothing carries the tag until this job is
+  # approved.
   image:
     if: github.event_name == 'push'
     needs: [image-amd64, image-arm64]
@@ -387,7 +388,6 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "24"
-          registry-url: "https://registry.npmjs.org"
       - name: publish @cairnflow/sdk with npm provenance (OIDC)
         working-directory: sdk/typescript
         run: |
