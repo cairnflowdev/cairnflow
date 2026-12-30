@@ -58,6 +58,15 @@ impl AbortOnDrop {
     fn take(&mut self) -> Option<tokio::task::JoinHandle<()>> {
         self.0.take()
     }
+
+    async fn finish_or_abort(mut self, grace: Duration) {
+        if let Some(mut h) = self.0.take() {
+            if tokio::time::timeout(grace, &mut h).await.is_err() {
+                h.abort();
+                let _ = h.await;
+            }
+        }
+    }
 }
 
 impl Drop for AbortOnDrop {
@@ -286,9 +295,7 @@ async fn run_worker_session(
             code: WS_CLOSE_CONFLICT,
             reason: "identity_required",
         });
-        if let Some(h) = driver.take() {
-            let _ = tokio::time::timeout(WORKER_SHUTDOWN_DRIVER_GRACE, h).await;
-        }
+        driver.finish_or_abort(WORKER_SHUTDOWN_DRIVER_GRACE).await;
         return;
     }
     if st.deploy_no_rr_compression {
@@ -307,9 +314,7 @@ async fn run_worker_session(
             code: WS_CLOSE_CONFLICT,
             reason: "compression_required",
         });
-        if let Some(h) = driver.take() {
-            let _ = tokio::time::timeout(WORKER_SHUTDOWN_DRIVER_GRACE, h).await;
-        }
+        driver.finish_or_abort(WORKER_SHUTDOWN_DRIVER_GRACE).await;
         return;
     }
     deployment.tenant = tenant.as_str().to_string();
@@ -342,9 +347,7 @@ async fn run_worker_session(
                 code: WS_CLOSE_CONFLICT,
                 reason: "registration_failed",
             });
-            if let Some(h) = driver.take() {
-                let _ = tokio::time::timeout(WORKER_SHUTDOWN_DRIVER_GRACE, h).await;
-            }
+            driver.finish_or_abort(WORKER_SHUTDOWN_DRIVER_GRACE).await;
             return;
         }
     };
@@ -400,9 +403,7 @@ async fn run_worker_session(
     if let Some(reason) = mid_handshake_close {
         drop(guard);
         worker.evict(reason);
-        if let Some(h) = driver.take() {
-            let _ = tokio::time::timeout(WORKER_SHUTDOWN_DRIVER_GRACE, h).await;
-        }
+        driver.finish_or_abort(WORKER_SHUTDOWN_DRIVER_GRACE).await;
         return;
     }
 
@@ -677,14 +678,27 @@ async fn register_or_reuse_pull_deployment(
         };
         if reusable {
             if activate != ActivateMode::False {
+                // For `ActivateMode::Auto`, refresh the tenant's catalog from S3 before
+                // deciding whether to promote so a push deployment or newer pull revision
+                // registered on another node cannot be overwritten using stale RAM state.
+                if activate == ActivateMode::Auto && st.deployments.is_some() {
+                    hydrate_pull_revisions_from_bucket(st, tenant, pool, &existing.services)
+                        .await?;
+                    snapshot = st.registry.snapshot();
+                }
                 // Only promote an older matching revision when:
                 // - the caller explicitly asked for `activate=force` (intentional rollback), OR
                 // - the service has no current deployment, OR
-                // - the current deployment has zero healthy online workers (prevents a
-                //   draining v1 pod reconnect from silently rolling back a healthy v2 deploy).
+                // - the current deployment is a `pull://` deployment with zero healthy online
+                //   workers (prevents a draining v1 pod reconnect from silently rolling back
+                //   a healthy v2 deploy or hijacking a push endpoint).
                 let mut should_promote = false;
+                let mut expected_current: std::collections::BTreeMap<String, Option<String>> =
+                    std::collections::BTreeMap::new();
                 for s in &existing.services {
-                    match snapshot.current_id(tenant.as_str(), &s.name) {
+                    let cur = snapshot.current_id(tenant.as_str(), &s.name).map(str::to_string);
+                    expected_current.insert(s.name.clone(), cur.clone());
+                    match cur.as_deref() {
                         None => {
                             should_promote = true;
                         }
@@ -725,19 +739,27 @@ async fn register_or_reuse_pull_deployment(
                         }),
                     )
                     .await?;
+                    let expected_ref = (activate == ActivateMode::Auto).then_some(&expected_current);
                     let res = run_with_registry_sync(
                         st,
-                        promote_pull_services_checked(st, tenant, &existing_id, &existing.services),
+                        promote_pull_services_checked(
+                            st,
+                            tenant,
+                            &existing_id,
+                            &existing.services,
+                            expected_ref,
+                        ),
                     )
                     .await;
                     if let Some(i) = intent {
                         match &res {
-                            Ok(()) => i.done("ok", StatusCode::OK.as_u16()).await,
+                            Ok(true) => i.done("ok", StatusCode::OK.as_u16()).await,
+                            Ok(false) => i.done("skipped", StatusCode::OK.as_u16()).await,
                             Err(e) => i.done("error", e.status.as_u16()).await,
                         }
                     }
                     match res {
-                        Ok(()) => return Ok(existing_id),
+                        Ok(_) => return Ok(existing_id),
                         Err(e) if e.status == StatusCode::CONFLICT => {
                             // Deployment started retiring mid-promotion; fall through to create
                             // a fresh revision instead of attaching to a retiring one.
@@ -885,20 +907,35 @@ async fn promote_pull_services(
 
 /// Promotes `services` to `deployment_id`, verifying `ensure_not_retiring` AFTER the catalog
 /// CAS and rolling back if the deployment began retiring concurrently (matching `set_revision`).
+/// When `expected_current` is `Some` (`ActivateMode::Auto`), aborts without modifying the
+/// catalog (`Ok(false)`) if any service's current deployment moved concurrently.
 async fn promote_pull_services_checked(
     st: &AppState,
     tenant: &cairn_store::TenantId,
     deployment_id: &str,
     services: &[discovery::ServiceManifest],
-) -> Result<(), ApiError> {
+    expected_current: Option<&std::collections::BTreeMap<String, Option<String>>>,
+) -> Result<bool, ApiError> {
     let names: Vec<String> = services.iter().map(|s| s.name.clone()).collect();
     match &st.deployments {
         Some(store) => {
             let before =
                 std::sync::Mutex::new(std::collections::BTreeMap::<String, Option<String>>::new());
+            let moved = std::sync::atomic::AtomicBool::new(false);
             let id = deployment_id.to_string();
             let doc = store
                 .update_catalog(tenant, &mut |c: &mut cairn_store::CatalogDoc| {
+                    if let Some(exp) = expected_current {
+                        let still_matches = names.iter().all(|svc| {
+                            c.services.get(svc).map(String::as_str)
+                                == exp.get(svc).and_then(|v| v.as_deref())
+                        });
+                        if !still_matches {
+                            moved.store(true, std::sync::atomic::Ordering::Relaxed);
+                            return Ok(());
+                        }
+                    }
+                    moved.store(false, std::sync::atomic::Ordering::Relaxed);
                     let mut prev = before.lock().unwrap_or_else(|e| e.into_inner());
                     prev.clear();
                     for svc in &names {
@@ -909,6 +946,9 @@ async fn promote_pull_services_checked(
                 })
                 .await
                 .map_err(store_error)?;
+            if moved.load(std::sync::atomic::Ordering::Relaxed) {
+                return Ok(false);
+            }
             if let Err(refused) = deployments::ensure_not_retiring(st, tenant, deployment_id).await
             {
                 let prev = before.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -937,9 +977,12 @@ async fn promote_pull_services_checked(
             }
             st.registry
                 .set_revisions_written(tenant.as_str(), doc.version, &doc.services);
-            Ok(())
+            Ok(true)
         }
-        None => promote_pull_services(st, tenant, deployment_id, services).await,
+        None => {
+            promote_pull_services(st, tenant, deployment_id, services).await?;
+            Ok(true)
+        }
     }
 }
 
@@ -971,18 +1014,11 @@ pub(super) async fn list_workers(
         .tunnels
         .local_worker_details(&node, Some(tenant.as_str()));
     let mut missing = Vec::new();
+    let discovered_peers = st.tunnels.discover_peer_addrs().await;
     if cluster {
-        let query = vec![("tenant", tenant.as_str().to_string())];
-        let fanned = observe::fan_out::<Vec<PullWorkerDetail>>(
-            &st,
-            "/internal/pull/workers/details",
-            &query,
-        )
-        .await;
-        for (_, part) in fanned.parts {
-            workers.extend(part);
-        }
-        missing = fanned.missing;
+        let (peer_workers, peer_missing) = st.tunnels.cluster_worker_details(tenant.as_str()).await;
+        workers.extend(peer_workers);
+        missing = peer_missing;
     }
 
     // Compute `attachedToNonCurrent`: true iff we have a complete view (either cluster-wide
@@ -992,12 +1028,13 @@ pub(super) async fn list_workers(
     let online_deployments: BTreeSet<&str> =
         workers.iter().map(|w| w.deployment_id.as_str()).collect();
     let catalog = st.registry.snapshot();
-    let has_peers = st
-        .router
-        .routing
-        .snapshot()
-        .into_iter()
-        .any(|(_, leader)| Some(leader.node_id.as_str()) != st.router.node_id.as_deref());
+    let has_peers = !discovered_peers.is_empty()
+        || st
+            .router
+            .routing
+            .snapshot()
+            .into_iter()
+            .any(|(_, leader)| Some(leader.node_id.as_str()) != st.router.node_id.as_deref());
     let complete_view = missing.is_empty() && (cluster || !has_peers);
     let flags: Vec<bool> = workers
         .iter()

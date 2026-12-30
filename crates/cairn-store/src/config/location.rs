@@ -78,20 +78,33 @@ fn endpoint_host(endpoint: &str) -> String {
 }
 
 fn is_s3_express_host(host: &str) -> bool {
-    let labels: Vec<&str> = host.split('.').collect();
+    let mut labels: Vec<&str> = host.split('.').collect();
     // S3 Express One Zone endpoints have the form:
-    //   [bucket.]s3express-<az-id>.<region>.amazonaws.com[.cn]
-    // Check the service label (immediately before `<region>.amazonaws.com[.cn]`) rather than
-    // matching `s3express-` anywhere in the host, so a standard S3 bucket named
-    // `s3express-backups.s3.<region>.amazonaws.com` is not falsely flagged.
-    let service_label = if labels.ends_with(&["amazonaws", "com"]) && labels.len() >= 4 {
-        Some(labels[labels.len() - 4])
-    } else if labels.ends_with(&["amazonaws", "com", "cn"]) && labels.len() >= 5 {
-        Some(labels[labels.len() - 5])
+    //   [bucket.]s3express-<az-id>.[dualstack.]<region>.amazonaws.com[.cn]
+    //   [bucket.][vpce-<id>.]s3express-<az-id>.<region>.vpce.amazonaws.com[.cn]
+    // Strip the AWS suffix, optional `vpce`, `<region>`, and optional `dualstack` so the
+    // service label is checked accurately without flagging a standard S3 bucket named
+    // `s3express-backups.s3.<region>.amazonaws.com`.
+    if labels.ends_with(&["amazonaws", "com", "cn"]) {
+        labels.truncate(labels.len() - 3);
+    } else if labels.ends_with(&["amazonaws", "com"]) {
+        labels.truncate(labels.len() - 2);
     } else {
-        None
-    };
-    service_label.is_some_and(|l| l.starts_with("s3express-"))
+        return false;
+    }
+    if labels.last() == Some(&"vpce") {
+        labels.pop();
+    }
+    // Strip `<region>`
+    if labels.pop().is_none() {
+        return false;
+    }
+    if labels.last() == Some(&"dualstack") {
+        labels.pop();
+    }
+    labels
+        .last()
+        .is_some_and(|l| l.starts_with("s3express-"))
 }
 
 /// Returns `true` when `uri` names an AWS S3 Express One Zone directory bucket
@@ -873,6 +886,8 @@ mod atomic_put_tests {
             Some("https://mybucket--use1-az4--x-s3.s3express-use1-az4.us-east-1.amazonaws.com"),
             Some("https://s3express-use1-az4.us-east-1.amazonaws.com"),
             Some("https://mybucket--cnn1-az1--x-s3.s3express-cnn1-az1.cn-north-1.amazonaws.com.cn"),
+            Some("https://mybucket--use1-az4--x-s3.s3express-use1-az4.dualstack.us-east-1.amazonaws.com"),
+            Some("https://vpce-0123456.s3express-use1-az4.us-east-1.vpce.amazonaws.com"),
         ] {
             assert_eq!(
                 verified_s3_endpoint(endpoint),

@@ -98,10 +98,11 @@ pub fn message_units_with(m: &Message, new: usize) -> u64 {
 
         // ── Invocation lifecycle: 1 at creation and 1 at the end, at the
         // status write (`stage_status`) — every creating/ending path, including
-        // paths without an entry (`cancel`, `kill`). Direct ingress `Input`
+        // paths without an entry (`cancel`, `kill`). Direct ingress and schedule `Input`
         // payloads > 64 KiB bill `surplus(input.len())` directly in `Engine::create`
-        // (exempting `reply_to` / `drop_inbound` so `ctx.call`/`ctx.send` are not
-        // double-billed); `Output` carries only its excess.
+        // (exempting `reply_to` / `sender` for `ctx.call`/`ctx.send` and `queue_fire` for
+        // durable queues, which bill payload surplus on the caller/enqueue side); `Output`
+        // carries only its excess.
         Message::Input(_) => 0,
         Message::Output(o) => surplus(match &o.result {
             Some(Out::Value(v)) => carried_len(v) + new,

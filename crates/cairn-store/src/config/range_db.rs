@@ -150,6 +150,8 @@ impl ObjectStores {
         use crate::writer::{Batch, Flush, RangeStore};
         tracing::info!(range, "draining the native WAL to SSTs for the shared WAL");
         let db = self.open_db(range).await?;
+        let floor_clock = self.take_floor_clock(range);
+        let _ = self.take_db_stats(range);
         // SlateDB's memtable flush retries without bound (every background I/O must be
         // bounded): bound the whole drain. Past the bound ⇒ an error, the next range open
         // redoes it (reopening the Db fences this attempt).
@@ -173,6 +175,9 @@ impl ObjectStores {
                 flushed.and(closed)
             })
             .await;
+        if let Some(fc) = floor_clock {
+            fc.freeze();
+        }
         match drained {
             Ok(r) => r?,
             Err(e) => return Err(e.into()),

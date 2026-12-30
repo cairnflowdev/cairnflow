@@ -172,11 +172,7 @@ impl SystemClock for FloorClock {
         let chosen = prev_max.max(local_ms);
         self.behind_ms
             .store((chosen - local_ms).max(0), Ordering::Relaxed);
-        if chosen == local_ms {
-            local
-        } else {
-            from_millis(chosen)
-        }
+        from_millis(chosen)
     }
 
     fn sleep<'a>(&'a self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {

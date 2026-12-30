@@ -357,7 +357,7 @@ impl RangeSpawner {
                 // closed mark (SM-17) is removed as in the usual open below, then the leadership
                 // loop retries.
                 if let Err(e) = cairn_store::migrate::run_range_db(
-                    &me.stores,
+                    &range_stores,
                     partition.0,
                     &mut keeper,
                     data,
@@ -366,7 +366,7 @@ impl RangeSpawner {
                 )
                 .await
                 {
-                    heal_stale_close(&me.stores, &me.cluster, partition).await;
+                    heal_stale_close(&range_stores, &me.cluster, partition).await;
                     return Err(e.into());
                 }
                 // Every range opens on the shared WAL: native-WAL ranges have moved to the shared
@@ -446,11 +446,14 @@ impl RangeSpawner {
                 // index) the nodes would kill each other in turn. `Db` is a shared handle: this
                 // copy can still seal after the writer/engine has swallowed the other one.
                 let opened_db = db.clone();
+                let db_stats = range_stores.take_db_stats(partition.0);
+                let floor_clock = range_stores.take_floor_clock(partition.0);
+                let floor_clock_on_err = floor_clock.clone();
                 let opened = async {
                     let mut writer = PartitionWriter::open(grant, db)
                         .await?
-                        .with_db_stats(me.stores.take_db_stats(partition.0))
-                        .with_floor_clock(range_stores.take_floor_clock(partition.0));
+                        .with_db_stats(db_stats)
+                        .with_floor_clock(floor_clock);
                     // The part after opening: the missing range-level steps, durable, then the
                     // `data=` mark written **last** on the owner record — dying in between means
                     // the next open runs them again (the steps are idempotent). Before the
@@ -484,6 +487,9 @@ impl RangeSpawner {
                 let engine = match opened {
                     Ok(engine) => engine,
                     Err(e) => {
+                        if let Some(fc) = floor_clock_on_err {
+                            fc.freeze();
+                        }
                         tracing::warn!(range = partition.0, error = %e, "range open failed after the Db was opened — sealing, then handing over");
                         seal_failed_open(partition, opened_db, &mut keeper).await;
                         return Err(e);
