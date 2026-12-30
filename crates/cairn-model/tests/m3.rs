@@ -24,10 +24,15 @@ fn report(name: &str, c: &impl Checker<M3>) {
     );
 }
 
+fn default_threads() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get())
+}
+
 /// BFS over the **whole** state space.
-fn check_all(name: &str, fences: Fences) -> impl Checker<M3> {
+fn check_all_threads(name: &str, fences: Fences, threads: usize) -> impl Checker<M3> {
     let c = M3::new(fences)
         .checker()
+        .threads(threads)
         .finish_when(HasDiscoveries::AllFailures)
         .spawn_bfs()
         .join();
@@ -36,12 +41,17 @@ fn check_all(name: &str, fences: Fences) -> impl Checker<M3> {
     c
 }
 
+/// BFS over the **whole** state space.
+fn check_all(name: &str, fences: Fences) -> impl Checker<M3> {
+    check_all_threads(name, fences, default_threads())
+}
+
 /// Whether an `always` invariant has a counterexample (exhaustive): an acked id
 /// is lost ([`m3::ACKED_RECOVERABLE`]), or — node liveness — a live incarnation
 /// had its live log sealed or met its own live log
 /// ([`m3::NO_LIVE_LOG_FENCED`]).
-fn breaks(name: &str, fences: Fences) -> bool {
-    let c = check_all(name, fences);
+fn breaks_with_threads(name: &str, fences: Fences, threads: usize) -> bool {
+    let c = check_all_threads(name, fences, threads);
     c.discovery(m3::ACKED_RECOVERABLE).is_some() || c.discovery(m3::NO_LIVE_LOG_FENCED).is_some()
 }
 
@@ -659,7 +669,7 @@ fn matrix() -> Vec<(&'static str, Knock, bool, bool)> {
 
 #[test]
 fn matrix_one_fence_off() {
-    let mut wrong = Vec::new();
+    let mut cases = Vec::new();
     for (name, knock, with_clock, without_clock) in matrix() {
         for (base, fences, want) in [
             ("clock", Fences::ALL, with_clock),
@@ -667,21 +677,42 @@ fn matrix_one_fence_off() {
         ] {
             let mut f = fences;
             knock(&mut f);
-            let got = breaks(&format!("{base} - {name}"), f);
-            if got != want {
-                wrong.push(format!("{base} - {name}: breaks = {got}, pinned = {want}"));
-            }
+            cases.push((cases.len(), base, name, f, want));
         }
     }
+    let queue = std::sync::Mutex::new(cases.into_iter());
+    let wrong = std::sync::Mutex::new(Vec::new());
+    let workers = default_threads();
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| loop {
+                let next = queue.lock().unwrap().next();
+                let Some((idx, base, name, f, want)) = next else {
+                    break;
+                };
+                let got = breaks_with_threads(&format!("{base} - {name}"), f, 1);
+                if got != want {
+                    wrong.lock().unwrap().push((
+                        idx,
+                        format!("{base} - {name}: breaks = {got}, pinned = {want}"),
+                    ));
+                }
+            });
+        }
+    });
+    let mut wrong = wrong.into_inner().unwrap();
+    wrong.sort_by_key(|(idx, _)| *idx);
+    let wrong: Vec<String> = wrong.into_iter().map(|(_, msg)| msg).collect();
     assert!(wrong.is_empty(), "matrix mismatch:\n{}", wrong.join("\n"));
 }
 
 // ───────────────────────────────────────── (e) follower (4.3)
 
 /// Exhaustive search with a follower tailing `A`'s log.
-fn check_follower(name: &str, fences: Fences) -> impl Checker<M3> {
+fn check_follower_threads(name: &str, fences: Fences, threads: usize) -> impl Checker<M3> {
     let c = M3::with_follower(fences)
         .checker()
+        .threads(threads)
         .finish_when(HasDiscoveries::AllFailures)
         .spawn_bfs()
         .join();
@@ -690,9 +721,14 @@ fn check_follower(name: &str, fences: Fences) -> impl Checker<M3> {
     c
 }
 
+/// Exhaustive search with a follower tailing `A`'s log.
+fn check_follower(name: &str, fences: Fences) -> impl Checker<M3> {
+    check_follower_threads(name, fences, default_threads())
+}
+
 /// With a follower: an id that was acked **or exposed** is lost.
-fn follower_breaks(name: &str, fences: Fences) -> bool {
-    let c = check_follower(name, fences);
+fn follower_breaks_with_threads(name: &str, fences: Fences, threads: usize) -> bool {
+    let c = check_follower_threads(name, fences, threads);
     c.discovery(m3::ACKED_RECOVERABLE).is_some()
         || c.discovery(m3::EXPOSED_RECOVERABLE).is_some()
         || c.discovery(m3::NO_LIVE_LOG_FENCED).is_some()
@@ -819,16 +855,38 @@ fn follower_matrix() -> Vec<(&'static str, Knock, bool, bool)> {
 }
 
 fn run_follower_matrix(base: &str, fences: Fences, pick: fn(bool, bool) -> bool) {
-    let mut wrong = Vec::new();
-    for (name, knock, with_clock, without_clock) in follower_matrix() {
-        let mut f = fences;
-        knock(&mut f);
-        let want = pick(with_clock, without_clock);
-        let got = follower_breaks(&format!("follower {base} - {name}"), f);
-        if got != want {
-            wrong.push(format!("{base} - {name}: breaks = {got}, pinned = {want}"));
+    let cases: Vec<_> = follower_matrix()
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (name, knock, with_clock, without_clock))| {
+            let mut f = fences;
+            knock(&mut f);
+            (idx, name, f, pick(with_clock, without_clock))
+        })
+        .collect();
+    let queue = std::sync::Mutex::new(cases.into_iter());
+    let wrong = std::sync::Mutex::new(Vec::new());
+    let workers = default_threads();
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| loop {
+                let next = queue.lock().unwrap().next();
+                let Some((idx, name, f, want)) = next else {
+                    break;
+                };
+                let got = follower_breaks_with_threads(&format!("follower {base} - {name}"), f, 1);
+                if got != want {
+                    wrong.lock().unwrap().push((
+                        idx,
+                        format!("{base} - {name}: breaks = {got}, pinned = {want}"),
+                    ));
+                }
+            });
         }
-    }
+    });
+    let mut wrong = wrong.into_inner().unwrap();
+    wrong.sort_by_key(|(idx, _)| *idx);
+    let wrong: Vec<String> = wrong.into_iter().map(|(_, msg)| msg).collect();
     assert!(
         wrong.is_empty(),
         "follower matrix mismatch:\n{}",
