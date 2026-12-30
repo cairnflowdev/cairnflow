@@ -63,9 +63,9 @@ run the pre-built runtime). The full guide, with Python, Go and Docker:
 [releases page](https://github.com/cairnflowdev/cairnflow/releases) has Linux arm64 and macOS arm64.
 
 ```sh
-A=cairnflow-v0.1.0-beta.2-x86_64-unknown-linux-musl
+A=cairnflow-v1.0.0-rc.1-x86_64-unknown-linux-musl
 mkdir -p ~/.local/bin                                  # or any directory on your PATH
-curl -L "https://github.com/cairnflowdev/cairnflow/releases/download/v0.1.0-beta.2/$A.tar.gz" \
+curl -L "https://github.com/cairnflowdev/cairnflow/releases/download/v1.0.0-rc.1/$A.tar.gz" \
   | tar -xz -C ~/.local/bin --strip-components=1 "$A/cairnflow" "$A/cairn" "$A/cairn-ctl" "$A/cairn-query-worker"
 cairnflow --no-auth       # no key, nothing to configure: for a machine only you reach
 ```
@@ -82,7 +82,7 @@ With Docker instead:
 docker run -d --name cairnflow -p 127.0.0.1:8080:8080 \
   --add-host=host.docker.internal:host-gateway \
   -v cairnflow-data:/var/lib/cairnflow \
-  ghcr.io/cairnflowdev/cairnflow:v0.1.0-beta.2 --no-auth
+  ghcr.io/cairnflowdev/cairnflow:v1.0.0-rc.1 --no-auth
 cairn() { docker exec cairnflow cairn "$@"; }   # the CLI is in the container
 ```
 

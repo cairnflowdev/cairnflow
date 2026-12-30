@@ -13,7 +13,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0-beta.2"
+version = "1.0.0-rc.1"
 edition = "2021"
 rust-version = "1.85"
 license = "Apache-2.0"
@@ -50,8 +50,8 @@ tower = "0.5"
 tracing = "0.1"
 url = "2"
 
-cairnflow-wire = { version = "0.1.0-beta.2", path = "crates/cairnflow-wire" }
-cairnflow-core = { version = "0.1.0-beta.2", path = "crates/cairnflow-core" }
-cairnflow-macros = { version = "0.1.0-beta.2", path = "crates/cairnflow-macros" }
-cairnflow = { version = "0.1.0-beta.2", path = "crates/cairnflow" }
-cairnflow-test = { version = "0.1.0-beta.2", path = "crates/cairnflow-test" }
+cairnflow-wire = { version = "1.0.0-rc.1", path = "crates/cairnflow-wire" }
+cairnflow-core = { version = "1.0.0-rc.1", path = "crates/cairnflow-core" }
+cairnflow-macros = { version = "1.0.0-rc.1", path = "crates/cairnflow-macros" }
+cairnflow = { version = "1.0.0-rc.1", path = "crates/cairnflow" }
+cairnflow-test = { version = "1.0.0-rc.1", path = "crates/cairnflow-test" }

@@ -97,7 +97,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "cairnflow"
-version = "0.1.0-beta.2"
+version = "1.0.0-rc.1"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -129,7 +129,7 @@ dependencies = [
 
 [[package]]
 name = "cairnflow-core"
-version = "0.1.0-beta.2"
+version = "1.0.0-rc.1"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -149,7 +149,7 @@ dependencies = [
 
 [[package]]
 name = "cairnflow-macros"
-version = "0.1.0-beta.2"
+version = "1.0.0-rc.1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -158,7 +158,7 @@ dependencies = [
 
 [[package]]
 name = "cairnflow-test"
-version = "0.1.0-beta.2"
+version = "1.0.0-rc.1"
 dependencies = [
  "bytes",
  "cairnflow",
@@ -172,7 +172,7 @@ dependencies = [
 
 [[package]]
 name = "cairnflow-wire"
-version = "0.1.0-beta.2"
+version = "1.0.0-rc.1"
 dependencies = [
  "bytes",
  "proptest",
@@ -939,7 +939,7 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
 name = "orderservice"
-version = "0.1.0-beta.2"
+version = "1.0.0-rc.1"
 dependencies = [
  "cairnflow",
  "serde",
