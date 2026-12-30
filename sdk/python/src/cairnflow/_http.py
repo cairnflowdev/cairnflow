@@ -352,6 +352,37 @@ class Sent:
     resent: bool
 
 
+def safe_leader_url(origin: str, candidate: str) -> str | None:
+    """Validates a ``leader`` URL from a 503 or SSE moved event before forwarding
+    credentials. Requires ``http``/``https`` matching ``origin``'s scheme, a non-empty
+    host, no userinfo, no query/fragment, and no non-empty path prefix."""
+    try:
+        orig = urlsplit(origin.strip())
+        if orig.scheme not in ("http", "https"):
+            return None
+        raw = candidate.strip()
+        if not raw:
+            return None
+        if "://" not in raw:
+            if orig.scheme != "http" or any(ch in raw for ch in "/?#@"):
+                return None
+            raw = f"http://{raw}"
+        cand = urlsplit(raw)
+        # Validate port parsing (raises ValueError on non-numeric port like javascript:alert(1)).
+        _ = cand.port
+    except ValueError:
+        return None
+    if cand.scheme != orig.scheme or not cand.hostname:
+        return None
+    if cand.username is not None or cand.password is not None:
+        return None
+    if cand.query or cand.fragment:
+        return None
+    if cand.path not in ("", "/"):
+        return None
+    return f"{cand.scheme}://{cand.netloc}"
+
+
 class Transport:
     """Sends requests under the error contract at the top of this module."""
 
@@ -452,18 +483,21 @@ class Transport:
                 continue
             if res.status == 503:
                 leader = res.json_object().get("leader")
+                leader_url = (
+                    safe_leader_url(self.url, leader)
+                    if isinstance(leader, str) and leader != ""
+                    else None
+                )
                 if (
                     self.follow_leader
                     and not followed
-                    and isinstance(leader, str)
-                    and leader != ""
-                    and _scheme(normalize_url(leader)) == _scheme(self.url)
-                    and normalize_url(leader) != at
-                    and normalize_url(leader) not in dead
+                    and leader_url is not None
+                    and leader_url != at
+                    and leader_url not in dead
                     and not last
                 ):
                     await res.aclose()
-                    at = normalize_url(leader)
+                    at = leader_url
                     followed = True
                     continue
                 if last:

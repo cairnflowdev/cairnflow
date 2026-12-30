@@ -117,6 +117,38 @@ const scheme = (url: string): string => {
   return i < 0 ? "" : url.slice(0, i);
 };
 
+/**
+ * Validates a `leader` URL returned by a `503` or SSE `moved` event before forwarding
+ * credentials. Requires `http:`/`https:` matching `origin`'s scheme, a non-empty host,
+ * no userinfo, no query/fragment, and no non-empty path prefix. Returns canonical
+ * `scheme://host[:port]` or `null` if unsafe or malformed.
+ */
+export function safeLeaderUrl(origin: string, candidate: string): string | null {
+  if (isRelativeUrl(origin)) return null;
+  const trimmed = candidate.trim();
+  if (!trimmed || isRelativeUrl(trimmed)) return null;
+  try {
+    const orig = new URL(origin);
+    if (orig.protocol !== "http:" && orig.protocol !== "https:") return null;
+    let raw = trimmed;
+    if (!raw.includes("://")) {
+      // Bare `host:port` is accepted only on `http:` origins (never downgrading `https:`)
+      // and must not carry path, query, fragment, or userinfo characters.
+      if (orig.protocol !== "http:" || /[/?#@]/.test(raw)) return null;
+      raw = `http://${raw}`;
+    }
+    const cand = new URL(raw);
+    if (cand.protocol !== orig.protocol) return null;
+    if (!cand.hostname) return null;
+    if (cand.username !== "" || cand.password !== "") return null;
+    if (cand.search !== "" || cand.hash !== "") return null;
+    if (cand.pathname !== "" && cand.pathname !== "/") return null;
+    return cand.origin;
+  } catch {
+    return null;
+  }
+}
+
 /** Exponential backoff for attempt `n` (from 1): 100 ms, 200 ms, … capped at 2 s. */
 export const backoffMs = (n: number): number => Math.min(2000, 100 * 2 ** Math.max(0, n - 1));
 
@@ -222,14 +254,15 @@ export class Transport {
       if (atSeed >= 0 && res.status !== 503) this.seedIndex = atSeed;
       if (res.status === 503) {
         const leader = await peekField(res, "leader");
-        const leaderUrl = typeof leader === "string" && leader.length > 0 ? normalizeUrl(leader) : "";
+        const leaderUrl =
+          typeof leader === "string" && leader.length > 0
+            ? safeLeaderUrl(this.urls[seedIdx]!, leader)
+            : null;
         if (
           this.followLeader &&
           !followed &&
-          leaderUrl.length > 0 &&
+          leaderUrl !== null &&
           !isRelativeUrl(at) &&
-          !isRelativeUrl(leaderUrl) &&
-          scheme(leaderUrl) === scheme(this.urls[seedIdx]!) &&
           leaderUrl !== at &&
           !dead.has(leaderUrl) &&
           !last

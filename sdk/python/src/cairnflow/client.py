@@ -1450,6 +1450,8 @@ async def read_stream(
         # the leader advertises when the client speaks `https://`). Skip => keep reading at
         # the original node.
         if moved:
-            to = normalize_url(moved)
-            node = to if urlsplit(to).scheme == urlsplit(home).scheme else home
+            from ._http import safe_leader_url
+
+            to = safe_leader_url(home, moved)
+            node = to if to is not None else home
         # Closed without `end` (maximum lifetime, or a leader change): reconnect from `next`.
