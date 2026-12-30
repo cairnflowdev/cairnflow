@@ -771,3 +771,62 @@ async fn m2_4_extension_builder_exempt_audit_ingress_guard_and_registry_sync() -
     running.shutdown().await;
     Ok(())
 }
+
+/// An `IngressGuard` requiring an edge-injected header (e.g. `x-edge-token`) must not
+/// break in-process `/query` fetches of `sys_*` view tables (`RouterSource::get`) after
+/// the outer `POST /query` request has already passed the guard.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "red until Round 1B fixes"]
+async fn ingress_guard_does_not_break_query_sys_view_tables() -> Result<()> {
+    struct RequireEdgeHeader;
+    impl IngressGuard for RequireEdgeHeader {
+        fn check(
+            &self,
+            headers: &axum::http::HeaderMap,
+            _ext: &axum::http::Extensions,
+            _identity: Option<&cairn_server::auth::Identity>,
+        ) -> std::result::Result<(), (axum::http::StatusCode, String)> {
+            if headers.get("x-edge-ok").and_then(|v| v.to_str().ok()) == Some("1") {
+                Ok(())
+            } else {
+                Err((axum::http::StatusCode::FORBIDDEN, "missing x-edge-ok".into()))
+            }
+        }
+    }
+
+    let mut cfg = common::test_config(NodeMode::single(1));
+    cfg.ingress_guards.push(Arc::new(RequireEdgeHeader));
+    let running = node::start(cfg).await.map_err(|e| anyhow!("{e}"))?;
+    let http = reqwest::Client::new();
+    let base = running.url();
+
+    // Direct request without edge header is blocked.
+    let blocked = http
+        .post(format!("{base}/query"))
+        .json(&serde_json::json!({ "sql": "SELECT id FROM sys_deployment" }))
+        .send()
+        .await?;
+    ensure!(
+        blocked.status() == 403,
+        "direct /query without edge header must be 403, got {}",
+        blocked.status()
+    );
+
+    // Outer POST /query WITH edge header passes the guard; internal RouterSource::get to
+    // /deployments must succeed even though it does not carry x-edge-ok.
+    let ok = http
+        .post(format!("{base}/query"))
+        .header("x-edge-ok", "1")
+        .json(&serde_json::json!({ "sql": "SELECT id FROM sys_deployment" }))
+        .send()
+        .await?;
+    let status = ok.status();
+    let body = ok.text().await?;
+    ensure!(
+        status == 200,
+        "POST /query over sys_deployment with valid edge header must return 200, got {status}: {body}"
+    );
+
+    running.shutdown().await;
+    Ok(())
+}

@@ -1716,3 +1716,117 @@ async fn pull_worker_cap_and_reconnect_deploy_rate_isolation() -> Result<()> {
     )
     .await
 }
+
+/// A reconnecting pull worker (`activate=true`) must NOT silently hijack a service whose
+/// current deployment is a push (`http://`/`https://`) endpoint (which naturally has zero
+/// pull workers). Only `activate=force` may replace a push deployment.
+#[tokio::test]
+#[ignore = "red until Round 1B fixes"]
+async fn pull_worker_auto_promote_does_not_hijack_push_deployment() -> Result<()> {
+    within(
+        Duration::from_secs(30),
+        "pull auto-promote vs push deployment",
+        async {
+            let bucket = common::bucket();
+            let stores = cairn_store::ObjectStores::single(cairn_store::StoreLocation::from_store(
+                (*bucket).clone(),
+                "",
+                "memory://",
+            ));
+            let mut cfg = cairn_server::node::NodeConfig::new(
+                stores,
+                cairn_server::node::NodeMode::single(1),
+            );
+            cfg.auth = AuthConfig {
+                required: true,
+                admin_key: Some(BOOT_KEY.into()),
+                cluster_secret: Some(CLUSTER_SECRET.into()),
+                ..Default::default()
+            };
+            let node = common::start_led(cfg).await?;
+            let http = Client::new();
+
+            // 1. Connect a pull worker for `HybridSvc` (v1) so its pull deployment exists.
+            let w1 = connect_test_worker(
+                &node.url(),
+                BOOT_KEY,
+                "hybrid-pool",
+                true,
+                "HybridSvc",
+                "v1",
+            )
+            .await?;
+            let dp_pull =
+                wait_deployment_count(&http, &node.url(), BOOT_KEY, "pull://hybrid-pool", None)
+                    .await?;
+
+            // 2. Register a push HTTP deployment for `HybridSvc` (becomes current revision).
+            let push_ep = common::fake_sdk::FakeSdk::builder()
+                .service("HybridSvc", "run", vec![common::fake_sdk::Step::output("ok")])
+                .spawn()
+                .await?;
+            let reg = http
+                .post(format!("{}/deployments", node.url()))
+                .bearer_auth(BOOT_KEY)
+                .json(&json!({ "uri": push_ep.url }))
+                .send()
+                .await?;
+            ensure!(reg.status().is_success(), "register push: {}", reg.status());
+            let reg_v: Value = reg.json().await?;
+            let dp_push = reg_v["id"]
+                .as_str()
+                .ok_or_else(|| anyhow!("missing push deployment id: {reg_v}"))?
+                .to_string();
+
+            // 3. Reconnect the v1 pull worker with `activate=true`: must NOT hijack dp_push!
+            let w1_reconn = connect_test_worker(
+                &node.url(),
+                BOOT_KEY,
+                "hybrid-pool",
+                true,
+                "HybridSvc",
+                "v1",
+            )
+            .await?;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let svcs: Value = http
+                .get(format!("{}/services", node.url()))
+                .bearer_auth(BOOT_KEY)
+                .send()
+                .await?
+                .json()
+                .await?;
+            let cur = svcs
+                .as_array()
+                .and_then(|a| a.iter().find(|s| s["name"] == "HybridSvc"))
+                .and_then(|s| s["deployment"].as_str())
+                .map(str::to_string);
+            ensure!(
+                cur.as_deref() == Some(dp_push.as_str()),
+                "pull reconnect hijacked push deployment {dp_push} -> {cur:?} (pull={dp_pull:?})"
+            );
+
+            // 4. GET /workers must NOT report attachedToNonCurrent=true when current is push.
+            let wk: Value = http
+                .get(format!("{}/workers?scope=cluster", node.url()))
+                .bearer_auth(BOOT_KEY)
+                .send()
+                .await?
+                .json()
+                .await?;
+            for w in wk["workers"].as_array().into_iter().flatten() {
+                ensure!(
+                    w["attachedToNonCurrent"] == json!(false),
+                    "worker falsely flagged attachedToNonCurrent when current is push: {w}"
+                );
+            }
+
+            w1_reconn.stop().await;
+            w1.stop().await;
+            drop(push_ep);
+            node.shutdown().await;
+            Ok(())
+        },
+    )
+    .await
+}

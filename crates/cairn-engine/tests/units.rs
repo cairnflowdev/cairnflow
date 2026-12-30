@@ -252,3 +252,32 @@ async fn new_artifact_rows_count_by_size_once() {
     bucket.flush();
     assert_eq!(units(t), 2 + 1);
 }
+
+/// Same-partition `ctx.send` (`OneWayCall`, where `sender` is `Some(caller)` and
+/// `reply_to` / `drop_inbound` are `None`) already billed payload surplus on the caller's
+/// command entry and must not bill `surplus(input_len)` a second time on child `create`.
+#[tokio::test]
+#[ignore = "red until Round 1B fixes"]
+async fn same_partition_one_way_send_does_not_double_bill_input_surplus() {
+    let t = "units-oneway-send";
+    let bucket = RangeBucket::new();
+    let mut e = open(&bucket).await;
+    let caller = fresh_id();
+    let callee = fresh_id();
+    let big = Bytes::from(vec![b'a'; 128 * 1024]); // 128 KiB ⇒ surplus = 1 if billed
+    e.create(
+        callee,
+        &target(t),
+        CreateOptions {
+            sender: Some(caller),
+            ..CreateOptions::default()
+        },
+        StartParams::default(),
+        big,
+    )
+    .await
+    .unwrap();
+    bucket.flush();
+    // Only the base 1 creation unit should be billed — NOT 1 + surplus(128 KiB) = 2.
+    assert_eq!(units(t), 1);
+}
