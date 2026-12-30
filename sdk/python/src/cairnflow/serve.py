@@ -145,13 +145,13 @@ async def _connection(
             if closing is not None and closing.is_set():
                 break
             try:
-                if not first_request and closing is not None:
+                if closing is not None:
                     read_task: asyncio.Task[Any] = asyncio.create_task(_read_head(reader))
                     close_task: asyncio.Task[Any] = asyncio.create_task(closing.wait())
                     try:
                         done, pending = await asyncio.wait(
                             (read_task, close_task),
-                            timeout=it,
+                            timeout=ht if first_request else it,
                             return_when=asyncio.FIRST_COMPLETED,
                         )
                         for p in pending:

@@ -34,6 +34,7 @@ import {
   backoffMs,
   isRelativeUrl,
   normalizeUrl as normalize,
+  safeLeaderUrl,
   sleepAbortable as sleep,
   Transport,
   type TransportSeed,
@@ -278,8 +279,7 @@ export async function* readStream(
     // when `home` is a relative proxy path, or when the leader has a different scheme — a
     // Bearer key does not go over `http://` to an internal address when speaking `https://`.
     if (followLeader && !isRelativeUrl(home) && typeof moved === "string" && moved.length > 0) {
-      const to = normalize(moved);
-      node = !isRelativeUrl(to) && new URL(to).protocol === new URL(home).protocol ? to : home;
+      node = safeLeaderUrl(home, moved) ?? home;
     } else if (moved !== undefined) {
       node = home;
     }

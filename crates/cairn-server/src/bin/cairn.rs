@@ -1533,10 +1533,10 @@ async fn run() -> Result<()> {
             let base = invoke_path(scope.as_deref(), &service, &handler, send);
             let mut qs = Vec::new();
             if let Some(k) = &key {
-                qs.push(format!("key={k}"));
+                qs.push(format!("key={}", encode_path_segment(k)));
             }
             if let Some(l) = &limit_key {
-                qs.push(format!("limit-key={l}"));
+                qs.push(format!("limit-key={}", encode_path_segment(l)));
             }
             let path = if qs.is_empty() {
                 base
@@ -2551,9 +2551,11 @@ async fn main() {
 /// Builds the HTTP path for `cairn invoke` (with or without `--send` and `--scope`).
 fn invoke_path(scope: Option<&str>, service: &str, handler: &str, send: bool) -> String {
     let suffix = if send { "/send" } else { "" };
+    let svc = encode_path_segment(service);
+    let h = encode_path_segment(handler);
     match scope {
-        Some(sc) => format!("/scope/{sc}/invoke/{service}/{handler}{suffix}"),
-        None => format!("/invoke/{service}/{handler}{suffix}"),
+        Some(sc) => format!("/scope/{}/invoke/{svc}/{h}{suffix}", encode_path_segment(sc)),
+        None => format!("/invoke/{svc}/{h}{suffix}"),
     }
 }
 
@@ -2869,6 +2871,10 @@ mod tests {
         assert_eq!(
             invoke_path(Some("acme"), "Orders", "submit", true),
             "/scope/acme/invoke/Orders/submit/send"
+        );
+        assert_eq!(
+            invoke_path(Some("a/b"), "My Svc", "h#1", false),
+            "/scope/a%2Fb/invoke/My%20Svc/h%231"
         );
     }
 }

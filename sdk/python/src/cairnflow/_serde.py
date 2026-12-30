@@ -16,39 +16,59 @@ from typing import Any
 from .errors import TerminalError
 
 
-def _contains_cairn_hook(value: Any) -> bool:
-    if callable(getattr(value, "_cairn_to_json", None)):
-        return True
-    if isinstance(value, dict):
-        return any(_contains_cairn_hook(v) for v in value.values())
-    if isinstance(value, (list, tuple, set, frozenset)):
-        return any(_contains_cairn_hook(v) for v in value)
-    if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        return any(_contains_cairn_hook(getattr(value, f.name)) for f in dataclasses.fields(value))
-    fields = getattr(type(value), "model_fields", None)
+def _patch_cairn_hooks(orig: Any, dumped: Any) -> Any:
+    """Replaces any nested value exposing ``_cairn_to_json`` inside a Pydantic
+    ``model_dump(mode="json")`` output while preserving ``Field(exclude=True)``,
+    ``serialize_by_alias``, ``@computed_field``, ``RootModel``, and native Pydantic
+    serializers (``datetime``, ``UUID``, ``Decimal``, ``@field_serializer``)."""
+    to_cairn = getattr(orig, "_cairn_to_json", None)
+    if callable(to_cairn):
+        return to_cairn()
+    if isinstance(orig, dict) and isinstance(dumped, dict):
+        return {
+            k: _patch_cairn_hooks(orig[k], v) if k in orig else v
+            for k, v in dumped.items()
+        }
+    if isinstance(orig, (list, tuple)) and isinstance(dumped, list) and len(orig) == len(dumped):
+        return [_patch_cairn_hooks(o, d) for o, d in zip(orig, dumped)]
+    if dataclasses.is_dataclass(orig) and not isinstance(orig, type) and isinstance(dumped, dict):
+        out = dict(dumped)
+        for f in dataclasses.fields(orig):
+            if f.name in out:
+                out[f.name] = _patch_cairn_hooks(getattr(orig, f.name), out[f.name])
+        return out
+    fields = getattr(type(orig), "model_fields", None)
     if isinstance(fields, dict):
-        extra = getattr(value, "model_extra", None) or {}
-        return any(_contains_cairn_hook(getattr(value, k)) for k in fields) or any(
-            _contains_cairn_hook(v) for v in extra.values()
-        )
-    return False
+        # RootModel: single "root" field serialized unwrapped by Pydantic.
+        if list(fields.keys()) == ["root"] and hasattr(orig, "root") and not (
+            isinstance(dumped, dict) and "root" in dumped
+        ):
+            return _patch_cairn_hooks(getattr(orig, "root"), dumped)
+        if isinstance(dumped, dict):
+            out = dict(dumped)
+            for name, finfo in fields.items():
+                key = None
+                if name in out:
+                    key = name
+                else:
+                    ser_alias = getattr(finfo, "serialization_alias", None)
+                    alias = getattr(finfo, "alias", None)
+                    if isinstance(ser_alias, str) and ser_alias in out:
+                        key = ser_alias
+                    elif isinstance(alias, str) and alias in out:
+                        key = alias
+                if key is not None:
+                    out[key] = _patch_cairn_hooks(getattr(orig, name), out[key])
+            extra = getattr(orig, "model_extra", None) or {}
+            for k, fv in extra.items():
+                if k in out:
+                    out[k] = _patch_cairn_hooks(fv, out[k])
+            return out
+    return dumped
 
 
 def _dump_pydantic(value: Any, dump: Any) -> Any:
-    fields = getattr(type(value), "model_fields", None)
-    if isinstance(fields, dict) and _contains_cairn_hook(value):
-        out: dict[str, Any] = {}
-        for k in fields:
-            fv = getattr(value, k)
-            if _contains_cairn_hook(fv):
-                out[k] = _to_plain(fv)
-            else:
-                out[k] = _to_plain(dump(mode="json", include={k})[k])
-        extra = getattr(value, "model_extra", None) or {}
-        for k, fv in extra.items():
-            out[k] = _to_plain(fv)
-        return out
-    return _to_plain(dump(mode="json"))
+    return _patch_cairn_hooks(value, dump(mode="json"))
 
 
 def _to_plain(value: Any) -> Any:

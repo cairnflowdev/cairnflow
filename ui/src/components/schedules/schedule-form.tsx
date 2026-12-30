@@ -117,11 +117,17 @@ export function ScheduleForm({ initial, onClose }: { initial?: Schedule; onClose
             }
             setInputError(null);
             const spec: Spec = {
-              target: { service, handler, ...(key ? { key } : {}) },
+              target: { service, handler, ...(keyed && key ? { key } : {}) },
               ...(mode === "cron"
                 ? { cron, timeZone: tz }
                 : { everyMs: Math.round(Number(everyS) * 1000) }),
               ...(parsed === undefined ? {} : { input: parsed }),
+              ...(initial?.paused ? { paused: true } : {}),
+              ...(initial?.jitterMs ? { jitterMs: initial.jitterMs } : {}),
+              ...(initial?.limitKey ? { limitKey: initial.limitKey } : {}),
+              ...(initial?.overlap && (!keyed || initial.overlap === "skip")
+                ? { overlap: initial.overlap }
+                : {}),
             };
             save.mutate(spec);
           }}
@@ -148,9 +154,13 @@ export function ScheduleForm({ initial, onClose }: { initial?: Schedule; onClose
             id="sch-service"
             value={service}
             onChange={(e) => {
+              const nextSvc = list.find((x) => x.name === e.target.value);
               setService(e.target.value);
               // Changing the service ⇒ its first handler (the old handler does not belong to the new service).
-              setHandler(list.find((x) => x.name === e.target.value)?.handlers[0]?.name ?? "");
+              setHandler(nextSvc?.handlers[0]?.name ?? "");
+              if (nextSvc?.ty === "service") {
+                setKey("");
+              }
             }}
             required
           >

@@ -280,7 +280,7 @@ class _Session:
                         await self.writer.drain()
                     if self._terminated:
                         return
-                if self._idle_timeout is not None and not self.streams and not self._rr:
+                if self._idle_timeout is not None and not self._tasks and not self.streams and not self._rr:
                     try:
                         data = await asyncio.wait_for(reader.read(65536), timeout=self._idle_timeout)
                     except asyncio.TimeoutError:

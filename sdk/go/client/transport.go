@@ -11,6 +11,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -102,11 +103,46 @@ func normalizeURL(node string) string {
 	return "http://" + n
 }
 
-func scheme(url string) string {
-	if i := strings.IndexByte(url, ':'); i >= 0 {
-		return url[:i]
+func scheme(u string) string {
+	if i := strings.IndexByte(u, ':'); i >= 0 {
+		return u[:i]
 	}
 	return ""
+}
+
+// safeLeaderURL validates a `leader` URL returned in a 503 or SSE moved event before
+// forwarding credentials. Requires http/https matching origin's scheme, a non-empty host,
+// no userinfo, no query/fragment, and no non-empty path prefix. Returns canonical
+// `scheme://host[:port]` or "" if unsafe/malformed.
+func safeLeaderURL(origin, candidate string) string {
+	orig, err := url.Parse(strings.TrimSpace(origin))
+	if err != nil || (orig.Scheme != "http" && orig.Scheme != "https") {
+		return ""
+	}
+	raw := strings.TrimSpace(candidate)
+	if raw == "" {
+		return ""
+	}
+	if !strings.Contains(raw, "://") {
+		if orig.Scheme != "http" || strings.ContainsAny(raw, "/?#@") {
+			return ""
+		}
+		raw = "http://" + raw
+	}
+	cand, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	if cand.Scheme != orig.Scheme || cand.Host == "" || cand.Hostname() == "" {
+		return ""
+	}
+	if cand.User != nil || cand.RawQuery != "" || cand.Fragment != "" {
+		return ""
+	}
+	if cand.Path != "" && cand.Path != "/" {
+		return ""
+	}
+	return cand.Scheme + "://" + cand.Host
 }
 
 // response is one HTTP response. A buffered response holds its whole body in body; a
@@ -278,8 +314,8 @@ func (t *transport) request(ctx context.Context, r request) (*sent, error) {
 		}
 		if res.status == http.StatusServiceUnavailable {
 			leader, _ := stringField(res.object(), "leader")
-			to := normalizeURL(leader)
-			if t.followLeader && !followed && leader != "" && scheme(to) == scheme(t.base) &&
+			to := safeLeaderURL(t.base, leader)
+			if t.followLeader && !followed && to != "" &&
 				to != at && !dead[to] && !last {
 				res.close()
 				at = to

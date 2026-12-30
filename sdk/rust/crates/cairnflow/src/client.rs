@@ -623,29 +623,33 @@ impl Target {
         p
     }
 
-    fn build_headers(&self, handler: &str, opts: &InvokeOptions) -> (HeaderMap, bool) {
+    fn build_headers(
+        &self,
+        handler: &str,
+        opts: &InvokeOptions,
+    ) -> Result<(HeaderMap, bool), ClientError> {
         let auto = !(self.workflow && handler == "run");
         let mut h = HeaderMap::new();
         if let Some(ref k) = opts.idempotency_key {
-            if let Ok(v) = HeaderValue::from_str(k) {
-                h.insert("idempotency-key", v);
-            }
+            let v = HeaderValue::from_str(k)
+                .map_err(|e| ClientError::Codec(format!("invalid idempotency-key header: {e}")))?;
+            h.insert("idempotency-key", v);
         } else if !opts.disable_idempotency_key && auto {
             if let Ok(v) = HeaderValue::from_str(&random_uuid_v4()) {
                 h.insert("idempotency-key", v);
             }
         }
         if let Some(ref lk) = opts.limit_key {
-            if let Ok(v) = HeaderValue::from_str(lk) {
-                h.insert("x-cairn-limit-key", v);
-            }
+            let v = HeaderValue::from_str(lk)
+                .map_err(|e| ClientError::Codec(format!("invalid x-cairn-limit-key header: {e}")))?;
+            h.insert("x-cairn-limit-key", v);
         }
         if let Some(ref ll) = opts.log_level {
-            if let Ok(v) = HeaderValue::from_str(ll) {
-                h.insert("x-cairn-log-level", v);
-            }
+            let v = HeaderValue::from_str(ll)
+                .map_err(|e| ClientError::Codec(format!("invalid x-cairn-log-level header: {e}")))?;
+            h.insert("x-cairn-log-level", v);
         }
-        (h, auto)
+        Ok((h, auto))
     }
 
     pub async fn call<I: Serialize, O: DeserializeOwned>(
@@ -664,7 +668,7 @@ impl Target {
         opts: InvokeOptions,
     ) -> Result<O, ClientError> {
         let body = serde_json::to_vec(input).map_err(|e| ClientError::Codec(e.to_string()))?;
-        let (headers, auto) = self.build_headers(handler, &opts);
+        let (headers, auto) = self.build_headers(handler, &opts)?;
         let (res, resent) = self
             .client
             .request_raw(
@@ -722,7 +726,7 @@ impl Target {
         opts: InvokeOptions,
     ) -> Result<InvocationHandle, ClientError> {
         let body = serde_json::to_vec(input).map_err(|e| ClientError::Codec(e.to_string()))?;
-        let (headers, auto) = self.build_headers(handler, &opts);
+        let (headers, auto) = self.build_headers(handler, &opts)?;
         let (res, resent) = self
             .client
             .request_raw(
@@ -1462,9 +1466,9 @@ impl SchedulesClient {
         let key = idempotency_key
             .map(ToString::to_string)
             .unwrap_or_else(random_uuid_v4);
-        if let Ok(v) = HeaderValue::from_str(&key) {
-            h.insert("idempotency-key", v);
-        }
+        let header_val = HeaderValue::from_str(&key)
+            .map_err(|e| ClientError::Codec(format!("invalid idempotency-key header: {e}")))?;
+        h.insert("idempotency-key", header_val);
         let (res, _) = self
             .client
             .request_raw(

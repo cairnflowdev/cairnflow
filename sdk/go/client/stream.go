@@ -363,8 +363,7 @@ func readStream(ctx context.Context, home, id, name string, cfg *streamConfig, o
 			// leader advertises when the client speaks https://). Skipped: keep reading at
 			// the original node.
 			if moved != "" && cfg.followLeader {
-				to := normalizeURL(moved)
-				if scheme(to) == scheme(home) {
+				if to := safeLeaderURL(home, moved); to != "" {
 					node = to
 				} else {
 					node = home
