@@ -30,10 +30,15 @@ fn report(name: &str, c: &impl Checker<M2>) {
     );
 }
 
-fn check_all(name: &str, model: &M2) -> impl Checker<M2> {
+fn default_threads() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get())
+}
+
+fn check_all_threads(name: &str, model: &M2, threads: usize) -> impl Checker<M2> {
     let c = model
         .clone()
         .checker()
+        .threads(threads)
         .finish_when(HasDiscoveries::AllFailures)
         .spawn_bfs()
         .join();
@@ -42,9 +47,13 @@ fn check_all(name: &str, model: &M2) -> impl Checker<M2> {
     c
 }
 
+fn check_all(name: &str, model: &M2) -> impl Checker<M2> {
+    check_all_threads(name, model, default_threads())
+}
+
 /// Safety invariants with a counterexample, plus [`STUCK`] if the system cannot settle by itself.
-fn broken(name: &str, model: &M2) -> Vec<&'static str> {
-    let c = check_all(name, model);
+fn broken_with_threads(name: &str, model: &M2, threads: usize) -> Vec<&'static str> {
+    let c = check_all_threads(name, model, threads);
     let mut out: Vec<&'static str> = model
         .properties()
         .into_iter()
@@ -56,6 +65,11 @@ fn broken(name: &str, model: &M2) -> Vec<&'static str> {
         out.push(STUCK);
     }
     out
+}
+
+/// Safety invariants with a counterexample, plus [`STUCK`] if the system cannot settle by itself.
+fn broken(name: &str, model: &M2) -> Vec<&'static str> {
+    broken_with_threads(name, model, default_threads())
 }
 
 fn holds(name: &str, model: &M2) {
@@ -1150,13 +1164,30 @@ fn unnamed(m: M2) -> M2 {
 /// Switch exactly one layer off (or one bug with the layers it needs): which invariants break.
 #[test]
 fn each_bug_alone() {
-    let mut wrong = Vec::new();
-    for (name, model, want) in matrix() {
-        let got = broken(name, &model());
-        if got != want {
-            wrong.push(format!("{name}: want {want:?}, got {got:?}"));
+    let cases: Vec<_> = matrix().into_iter().enumerate().collect();
+    let queue = std::sync::Mutex::new(cases.into_iter());
+    let wrong = std::sync::Mutex::new(Vec::new());
+    let workers = default_threads();
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| loop {
+                let next = queue.lock().unwrap().next();
+                let Some((idx, (name, model, want))) = next else {
+                    break;
+                };
+                let got = broken_with_threads(name, &model(), 1);
+                if got != want {
+                    wrong
+                        .lock()
+                        .unwrap()
+                        .push((idx, format!("{name}: want {want:?}, got {got:?}")));
+                }
+            });
         }
-    }
+    });
+    let mut wrong = wrong.into_inner().unwrap();
+    wrong.sort_by_key(|(idx, _)| *idx);
+    let wrong: Vec<String> = wrong.into_iter().map(|(_, msg)| msg).collect();
     assert!(
         wrong.is_empty(),
         "matrix mismatch:\n  {}",

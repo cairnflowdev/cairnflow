@@ -13,7 +13,7 @@ runs:
       run: |
         set -euo pipefail
         df -h / | tail -1
-        sudo rm -rf \
+        for d in \
           /usr/share/dotnet \
           /usr/local/lib/android \
           /opt/ghc /usr/local/.ghcup \
@@ -21,6 +21,9 @@ runs:
           /usr/share/swift \
           /usr/local/share/powershell \
           /usr/local/share/chromium \
-          /usr/local/lib/node_modules || true
-        sudo docker image prune --all --force > /dev/null || true
+          /usr/local/lib/node_modules; do
+          sudo rm -rf "$d" &
+        done
+        sudo docker image prune --all --force > /dev/null 2>&1 &
+        wait || true
         df -h / | tail -1

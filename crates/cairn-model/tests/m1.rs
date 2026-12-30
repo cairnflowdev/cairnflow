@@ -31,6 +31,7 @@ fn report(name: &str, c: &impl Checker<M1>) {
 fn check_all(name: &str, model: M1) -> impl Checker<M1> {
     let c = model
         .checker()
+        .threads(std::thread::available_parallelism().map_or(1, |n| n.get()))
         .finish_when(HasDiscoveries::AllFailures)
         .spawn_bfs()
         .join();

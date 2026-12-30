@@ -1,20 +1,24 @@
 # CI for every pull request and every push to main.
 #
-# Jobs:
-#   ui    — console checks (i18n, typecheck, Biome, Vitest + axe, build, size limit);
-#           uploads ui/dist, which the Rust jobs embed (crate cairn-ui embeds it at
-#           compile time — without it the binary carries a placeholder page).
-#   rust  — fmt, source lints, clippy (default, testkit, failpoints), workspace tests
-#           with nextest (`--profile ci`: tests that measure load or time on the
-#           runner are left out, see .config/nextest.toml), doctests.
-#   model — the protocol models (cairn-model): about half of the workspace's test
-#           time, so they run beside `rust` instead of inside it.
+# Required status checks (branch protection on `main`):
+#   ui       — console checks (i18n, typecheck, Biome, Vitest + axe, build, size limit);
+#              uploads ui/dist, which the Rust jobs embed (crate cairn-ui embeds it at
+#              compile time — without it the binary carries a placeholder page).
+#   rust     — aggregator over the parallel Rust jobs:
+#                rust-check    — cargo fmt --check, scripts/lint-sources.sh
+#                rust-clippy   — clippy matrix (default, testkit, failpoints)
+#                rust-doctests — workspace doctests
+#                rust-crates   — nextest for all workspace crates except cairn-model/server/ui
+#                rust-server   — 4-way sharded nextest for cairn-server (+ cairn-ui)
+#   model    — aggregator over `model-run` (m1, m2, m3, m4 in parallel).
 #   ts       — TypeScript SDK typecheck, unit/conformance/pull tests, tarball smoke,
 #              and the end-to-end matrix {single node, 4-range cluster} × {BIDI, RR}.
+#   licenses — cargo audit, cargo deny, npm audit and the npm license gate.
+#
+# Additional jobs:
 #   python   — Python SDK unit/conformance tests (with h2 + hypercorn) and pyright.
 #   go       — Go SDK gofmt, go vet, staticcheck and race-enabled unit/conformance tests.
 #   rust-sdk — Rust SDK (`sdk/rust/`) fmt, clippy and unit/wire/conformance tests.
-#   licenses — cargo audit, cargo deny, npm audit and the npm license gate.
 #
 # The full local gate is scripts/check.sh (see CONTRIBUTING.md); nightly.yml runs
 # it in full plus fault injection, simulation, chaos and the mixed-binary upgrade.
@@ -37,7 +41,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
-  # No debuginfo. The workspace builds about 190 statically linked test binaries;
+  # No debuginfo. The workspace builds ~190 statically linked test binaries;
   # with line tables they took 56 GB (measured on Linux), more than the ~44 GB the
   # runner has after free-disk. debug = 0 alone leaves the debuginfo of std and
   # the C dependencies (50 GB); stripping it too brings the build to 32 GB.
@@ -70,10 +74,106 @@ jobs:
           path: ui/dist
           retention-days: 1
 
-  rust:
+  rust-check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+      - name: Rust toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: cargo fmt --check
+        run: cargo fmt --all --check
+      - name: source lints
+        run: scripts/lint-sources.sh
+
+  rust-clippy:
     needs: ui
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: default
+            flags: ""
+          - name: testkit
+            flags: "--features cairn-server/testkit"
+          - name: failpoints
+            flags: "--features cairn-server/failpoints,cairn-store/failpoints"
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ui-dist
+          path: ui/dist
+      - name: System tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler mold
+      - name: Rust toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: clippy-${{ matrix.name }}
+      - name: clippy (${{ matrix.name }})
+        run: cargo clippy --workspace --all-targets ${{ matrix.flags }} -- -D warnings
+
+  rust-doctests:
+    needs: ui
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ui-dist
+          path: ui/dist
+      - name: System tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler mold
+      - name: Rust toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: doctests
+        run: cargo test --workspace --doc
+
+  rust-crates:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+      - name: System tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler mold
+      - name: Rust toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@86f7a0ffb25f40114606501a311ebcfaf882ea32 # v2.88.0
+        with:
+          tool: cargo-nextest
+      - name: tests (library crates)
+        run: cargo nextest run --workspace --exclude cairn-model --exclude cairn-server --exclude cairn-ui --profile ci --no-fail-fast
+
+  rust-server:
+    needs: ui
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -84,65 +184,136 @@ jobs:
           name: ui-dist
           path: ui/dist
       - name: System tools
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler mold
       - name: Rust toolchain (rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - uses: taiki-e/install-action@86f7a0ffb25f40114606501a311ebcfaf882ea32 # v2.88.0
         with:
           tool: cargo-nextest
-      - name: cargo fmt --check
-        run: cargo fmt --all --check
-      - name: source lints
-        run: scripts/lint-sources.sh
-      - name: clippy (default features)
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: clippy (testkit)
-        run: cargo clippy --workspace --all-targets --features cairn-server/testkit -- -D warnings
-      - name: clippy (failpoints)
-        run: cargo clippy --workspace --all-targets --features cairn-server/failpoints,cairn-store/failpoints -- -D warnings
       - name: Allow unprivileged user namespaces
         # Ubuntu 24.04 restricts them through AppArmor; query_isolation's
         # node_as_pid_1_answers_queries starts the node under `unshare --user`.
         run: |
           f=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
           if [ -e "$f" ]; then sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0; fi
-      - name: tests (nextest)
-        run: cargo nextest run --workspace --exclude cairn-model --profile ci --no-fail-fast
-      - name: doctests
-        run: cargo test --workspace --doc
+      - name: tests (cairn-server shard ${{ matrix.shard }}/4)
+        run: |
+          set -euo pipefail
+          SHARD=${{ matrix.shard }}
+          TOTAL=4
+          mapfile -t TESTS < <(python3 -c '
+          import json, subprocess, sys
+          shard, total = int(sys.argv[1]), int(sys.argv[2])
+          meta = json.loads(subprocess.check_output(["cargo", "metadata", "--no-deps", "--format-version", "1"]))
+          pkg = next(p for p in meta["packages"] if p["name"] == "cairn-server")
+          # Default features of cairn-server include only "ui".
+          names = sorted(
+              t["name"] for t in pkg["targets"]
+              if "test" in t["kind"] and not (set(t.get("required-features", [])) - {"ui"})
+          )
+          for i, name in enumerate(names):
+              if i % total == shard - 1:
+                  print(name)
+          ' "$SHARD" "$TOTAL")
+          if [ "${#TESTS[@]}" -eq 0 ]; then
+            echo "Shard $SHARD/$TOTAL selected 0 integration test targets" >&2
+            exit 1
+          fi
+          echo "Shard $SHARD/$TOTAL (${#TESTS[@]} integration test binaries): ${TESTS[*]}"
+          args=()
+          if [ "$SHARD" -eq 1 ]; then
+            args+=(--lib --bins)
+          fi
+          for t in "${TESTS[@]}"; do
+            args+=(--test "$t")
+          done
+          cargo nextest run -p cairn-server "${args[@]}" --profile ci --no-fail-fast
+          if [ "$SHARD" -eq 1 ]; then
+            cargo nextest run -p cairn-ui --profile ci --no-fail-fast
+          fi
 
-  model:
+  rust:
+    needs: [rust-check, rust-clippy, rust-doctests, rust-crates, rust-server]
+    if: always()
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 5
+    steps:
+      - name: Verify all Rust jobs succeeded
+        run: |
+          for r in \
+            "${{ needs.rust-check.result }}" \
+            "${{ needs.rust-clippy.result }}" \
+            "${{ needs.rust-doctests.result }}" \
+            "${{ needs.rust-crates.result }}" \
+            "${{ needs.rust-server.result }}"; do
+            if [ "$r" != "success" ]; then
+              echo "Upstream Rust job did not succeed (result=$r)" >&2
+              exit 1
+            fi
+          done
+          echo "All Rust jobs passed."
+
+  model-run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [m1, m2, m3, m4]
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: true # cargo reads every workspace manifest, vendor/slatedb included
+      - name: System tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mold
       - name: Rust toolchain (rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - uses: taiki-e/install-action@86f7a0ffb25f40114606501a311ebcfaf882ea32 # v2.88.0
         with:
           tool: cargo-nextest
-      - name: tests (nextest)
-        run: cargo nextest run -p cairn-model --profile ci --no-fail-fast
+      - name: tests (${{ matrix.suite }})
+        run: |
+          set -euo pipefail
+          args=(--test "${{ matrix.suite }}")
+          if [ "${{ matrix.suite }}" = "m1" ]; then
+            args+=(--lib)
+          fi
+          cargo nextest run -p cairn-model "${args[@]}" --profile ci --no-fail-fast
+
+  model:
+    needs: [model-run]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify all model suites succeeded
+        run: |
+          if [ "${{ needs.model-run.result }}" != "success" ]; then
+            echo "Upstream model-run job did not succeed (result=${{ needs.model-run.result }})" >&2
+            exit 1
+          fi
+          echo "All model suites passed."
 
   ts:
     needs: ui
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 60
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: true
-      - uses: ./.github/actions/free-disk
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ui-dist
           path: ui/dist
       - name: System tools
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler mold
       - name: Rust toolchain (rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -179,28 +350,47 @@ jobs:
       - name: SDK unit tests
         working-directory: sdk/typescript
         run: node --test --test-reporter=spec --test-timeout=300000 "test/*.test.ts"
-      - name: e2e single node (BIDI_STREAM)
+      - name: e2e matrix (single node & 4-range cluster × BIDI_STREAM & REQUEST_RESPONSE)
         working-directory: sdk/typescript
-        env:
-          CAIRNFLOW_E2E_SDK_MODE: BIDI_STREAM
-        run: node --test --test-reporter=spec --test-timeout=120000 test/e2e.test.ts
-      - name: e2e single node (REQUEST_RESPONSE)
-        working-directory: sdk/typescript
-        env:
-          CAIRNFLOW_E2E_SDK_MODE: REQUEST_RESPONSE
-        run: node --test --test-reporter=spec --test-timeout=120000 test/e2e.test.ts
-      - name: e2e 4-range cluster (BIDI_STREAM)
-        working-directory: sdk/typescript
-        env:
-          CAIRNFLOW_E2E_SDK_MODE: BIDI_STREAM
-          CAIRNFLOW_E2E_ARGS: --main-store memory:// --cluster --partitions 4 --tick-interval-ms 100
-        run: node --test --test-reporter=spec --test-timeout=120000 test/e2e.test.ts
-      - name: e2e 4-range cluster (REQUEST_RESPONSE)
-        working-directory: sdk/typescript
-        env:
-          CAIRNFLOW_E2E_SDK_MODE: REQUEST_RESPONSE
-          CAIRNFLOW_E2E_ARGS: --main-store memory:// --cluster --partitions 4 --tick-interval-ms 100
-        run: node --test --test-reporter=spec --test-timeout=120000 test/e2e.test.ts
+        run: |
+          set -euo pipefail
+          logdir="$(mktemp -d)"
+          trap 'rm -rf "$logdir"' EXIT
+
+          run_case() {
+            local name="$1" mode="$2" extra="${3:-}"
+            (
+              export CAIRNFLOW_E2E_SDK_MODE="$mode"
+              if [ -n "$extra" ]; then
+                export CAIRNFLOW_E2E_ARGS="$extra"
+              else
+                unset CAIRNFLOW_E2E_ARGS
+              fi
+              node --test --test-reporter=spec --test-timeout=120000 test/e2e.test.ts
+            ) > "$logdir/$name.log" 2>&1
+          }
+
+          pids=()
+          names=(single-bidi single-rr cluster4-bidi cluster4-rr)
+          run_case single-bidi BIDI_STREAM "" & pids+=($!)
+          run_case single-rr REQUEST_RESPONSE "" & pids+=($!)
+          run_case cluster4-bidi BIDI_STREAM "--main-store memory:// --cluster --partitions 4 --tick-interval-ms 100" & pids+=($!)
+          run_case cluster4-rr REQUEST_RESPONSE "--main-store memory:// --cluster --partitions 4 --tick-interval-ms 100" & pids+=($!)
+
+          fail=0
+          for i in "${!names[@]}"; do
+            name="${names[$i]}"
+            if wait "${pids[$i]}"; then
+              echo "::group::e2e $name (PASS)"
+              cat "$logdir/$name.log"
+              echo "::endgroup::"
+            else
+              echo "::error::e2e $name FAILED"
+              cat "$logdir/$name.log"
+              fail=1
+            fi
+          done
+          exit "$fail"
 
   licenses:
     runs-on: ubuntu-24.04
@@ -290,10 +480,12 @@ jobs:
   rust-sdk:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: System tools
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler mold
       - name: Rust toolchain (rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3

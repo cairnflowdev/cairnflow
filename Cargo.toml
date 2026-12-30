@@ -153,3 +153,6 @@ slatedb = { path = "vendor/slatedb/slatedb" }
 
 [profile.dev.package.cairn-split]
 opt-level = 3
+
+[profile.dev.package.cairn-lifecycle]
+opt-level = 3
