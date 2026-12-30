@@ -103,17 +103,10 @@ func normalizeURL(node string) string {
 	return "http://" + n
 }
 
-func scheme(u string) string {
-	if i := strings.IndexByte(u, ':'); i >= 0 {
-		return u[:i]
-	}
-	return ""
-}
-
 // safeLeaderURL validates a `leader` URL returned in a 503 or SSE moved event before
-// forwarding credentials. Requires http/https matching origin's scheme, a non-empty host,
-// no userinfo, no query/fragment, and no non-empty path prefix. Returns canonical
-// `scheme://host[:port]` or "" if unsafe/malformed.
+// forwarding credentials. Requires http/https matching origin's scheme, a non-empty
+// printable ASCII host, valid port (if present), no userinfo, no query/fragment, and no
+// non-empty path prefix. Returns canonical `scheme://host[:port]` or "" if unsafe/malformed.
 func safeLeaderURL(origin, candidate string) string {
 	orig, err := url.Parse(strings.TrimSpace(origin))
 	if err != nil || (orig.Scheme != "http" && orig.Scheme != "https") {
@@ -122,6 +115,11 @@ func safeLeaderURL(origin, candidate string) string {
 	raw := strings.TrimSpace(candidate)
 	if raw == "" {
 		return ""
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] <= 0x20 || raw[i] >= 0x7f || raw[i] == '\\' {
+			return ""
+		}
 	}
 	if !strings.Contains(raw, "://") {
 		if orig.Scheme != "http" || strings.ContainsAny(raw, "/?#@") {
@@ -133,8 +131,14 @@ func safeLeaderURL(origin, candidate string) string {
 	if err != nil {
 		return ""
 	}
-	if cand.Scheme != orig.Scheme || cand.Host == "" || cand.Hostname() == "" {
+	if cand.Scheme != orig.Scheme || cand.Host == "" || cand.Hostname() == "" || strings.HasSuffix(cand.Host, ":") {
 		return ""
+	}
+	if p := cand.Port(); p != "" {
+		n, perr := strconv.Atoi(p)
+		if perr != nil || n < 1 || n > 65535 {
+			return ""
+		}
 	}
 	if cand.User != nil || cand.RawQuery != "" || cand.Fragment != "" {
 		return ""

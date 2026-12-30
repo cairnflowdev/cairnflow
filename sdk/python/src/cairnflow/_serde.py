@@ -25,28 +25,43 @@ def _patch_cairn_hooks(orig: Any, dumped: Any) -> Any:
     if callable(to_cairn):
         return to_cairn()
     if isinstance(orig, dict) and isinstance(dumped, dict):
-        return {
-            k: _patch_cairn_hooks(orig[k], v) if k in orig else v
-            for k, v in dumped.items()
-        }
+        # Pydantic stringifies non-str dict keys (e.g. `int`, `UUID`) in `mode="json"`.
+        str_map: dict[str, Any] | None = None
+        out_dict: dict[Any, Any] = {}
+        for k, v in dumped.items():
+            if k in orig:
+                out_dict[k] = _patch_cairn_hooks(orig[k], v)
+            else:
+                if str_map is None:
+                    str_map = {str(ok): ov for ok, ov in orig.items()}
+                out_dict[k] = _patch_cairn_hooks(str_map[k], v) if k in str_map else v
+        return out_dict
     if isinstance(orig, (list, tuple)) and isinstance(dumped, list) and len(orig) == len(dumped):
         return [_patch_cairn_hooks(o, d) for o, d in zip(orig, dumped)]
+    if isinstance(orig, (set, frozenset)) and isinstance(dumped, list) and len(orig) == len(dumped):
+        # Sets have no guaranteed order across dump/iteration; patch when elements
+        # carry `_cairn_to_json`, otherwise preserve Pydantic's JSON representation.
+        items = list(orig)
+        if any(callable(getattr(o, "_cairn_to_json", None)) for o in items):
+            return [_to_plain(o) for o in items]
+        return dumped
     if dataclasses.is_dataclass(orig) and not isinstance(orig, type) and isinstance(dumped, dict):
         out = dict(dumped)
         for f in dataclasses.fields(orig):
             if f.name in out:
                 out[f.name] = _patch_cairn_hooks(getattr(orig, f.name), out[f.name])
         return out
-    fields = getattr(type(orig), "model_fields", None)
+    cls = type(orig)
+    fields = getattr(cls, "model_fields", None)
     if isinstance(fields, dict):
-        # RootModel: single "root" field serialized unwrapped by Pydantic.
-        if list(fields.keys()) == ["root"] and hasattr(orig, "root") and not (
-            isinstance(dumped, dict) and "root" in dumped
-        ):
+        # Pydantic v2 RootModel exposes `__pydantic_root_model__ = True` (unwrapped dump).
+        if getattr(cls, "__pydantic_root_model__", False) and hasattr(orig, "root"):
             return _patch_cairn_hooks(getattr(orig, "root"), dumped)
         if isinstance(dumped, dict):
             out = dict(dumped)
             for name, finfo in fields.items():
+                if getattr(finfo, "exclude", False):
+                    continue
                 key = None
                 if name in out:
                     key = name
@@ -59,6 +74,18 @@ def _patch_cairn_hooks(orig: Any, dumped: Any) -> Any:
                         key = alias
                 if key is not None:
                     out[key] = _patch_cairn_hooks(getattr(orig, name), out[key])
+            computed = getattr(cls, "model_computed_fields", None)
+            if isinstance(computed, dict):
+                for cname, cinfo in computed.items():
+                    ckey = None
+                    if cname in out:
+                        ckey = cname
+                    else:
+                        calias = getattr(cinfo, "alias", None)
+                        if isinstance(calias, str) and calias in out:
+                            ckey = calias
+                    if ckey is not None:
+                        out[ckey] = _patch_cairn_hooks(getattr(orig, cname), out[ckey])
             extra = getattr(orig, "model_extra", None) or {}
             for k, fv in extra.items():
                 if k in out:

@@ -1080,12 +1080,16 @@ impl InvocationHandle {
                                     }
                                     "moved" => {
                                         if st.client.follow_leader {
-                                            if let Some(ref leader) = ev.leader {
-                                                if let Some(safe) =
-                                                    safe_leader_url(&st.client.base_url, leader)
-                                                {
-                                                    st.base = safe;
-                                                }
+                                            if let Some(safe) = ev
+                                                .leader
+                                                .as_deref()
+                                                .and_then(|l| {
+                                                    safe_leader_url(&st.client.base_url, l)
+                                                })
+                                            {
+                                                st.base = safe;
+                                            } else {
+                                                st.base = st.client.base_url.clone();
                                             }
                                         }
                                         st.active = None;
@@ -1882,15 +1886,38 @@ fn normalize_base_url(raw: &str) -> String {
 }
 
 /// Validates that a `503` / `moved` leader URL is a strict `http`/`https` origin matching
-/// `base_url`'s scheme, with no userinfo, path prefix, query, or fragment.
+/// `base_url`'s scheme, with no userinfo, path prefix, query, or fragment. Bare `host:port`
+/// (requiring an explicit port) is accepted only when `base_url` is `http://`.
 fn safe_leader_url(base_url: &str, leader: &str) -> Option<String> {
     let trimmed = leader.trim();
-    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b <= 0x20 || b >= 0x7f || b == b'\\')
+    {
         return None;
     }
-    let base_parsed = Url::parse(base_url).ok()?;
-    let cand_parsed = Url::parse(trimmed).ok()?;
+    let base_parsed = Url::parse(base_url.trim()).ok()?;
+    if !matches!(base_parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let bare = !trimmed.contains("://");
+    let raw = if bare {
+        if base_parsed.scheme() != "http"
+            || trimmed.contains(['/', '?', '#', '@'])
+            || trimmed.ends_with(':')
+        {
+            return None;
+        }
+        format!("http://{trimmed}")
+    } else {
+        trimmed.to_string()
+    };
+    let cand_parsed = Url::parse(&raw).ok()?;
     if cand_parsed.scheme() != base_parsed.scheme() {
+        return None;
+    }
+    if bare && cand_parsed.port().is_none() {
         return None;
     }
     cand_parsed.host_str()?;

@@ -275,6 +275,7 @@ func readStream(ctx context.Context, home, id, name string, cfg *streamConfig, o
 				return
 			}
 			moved := ""
+			sawMoved := false
 			reborn := false
 			stopped := false
 			perr := parseSSE(res.stream, func(raw rawEvent) bool {
@@ -323,6 +324,7 @@ func readStream(ctx context.Context, home, id, name string, cfg *streamConfig, o
 					stopped = true
 					return false
 				case EventMoved:
+					sawMoved = true
 					moved = e.Leader
 				case EventReset:
 					next = 0
@@ -362,9 +364,13 @@ func readStream(ctx context.Context, home, id, name string, cfg *streamConfig, o
 			// another scheme (an API key does not go over http:// to the internal address the
 			// leader advertises when the client speaks https://). Skipped: keep reading at
 			// the original node.
-			if moved != "" && cfg.followLeader {
-				if to := safeLeaderURL(home, moved); to != "" {
-					node = to
+			if sawMoved {
+				if moved != "" && cfg.followLeader {
+					if to := safeLeaderURL(home, moved); to != "" {
+						node = to
+					} else {
+						node = home
+					}
 				} else {
 					node = home
 				}

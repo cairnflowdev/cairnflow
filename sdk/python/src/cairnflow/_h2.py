@@ -280,11 +280,34 @@ class _Session:
                         await self.writer.drain()
                     if self._terminated:
                         return
-                if self._idle_timeout is not None and not self._tasks and not self.streams and not self._rr:
-                    try:
-                        data = await asyncio.wait_for(reader.read(65536), timeout=self._idle_timeout)
-                    except asyncio.TimeoutError:
-                        return
+                if self._idle_timeout is not None:
+                    if not self._tasks and not self.streams and not self._rr:
+                        try:
+                            data = await asyncio.wait_for(
+                                reader.read(65536), timeout=self._idle_timeout
+                            )
+                        except asyncio.TimeoutError:
+                            return
+                    else:
+                        # Race `reader.read` against `self._idle.wait()` so once all
+                        # active streams finish we immediately loop back and arm
+                        # `self._idle_timeout` instead of blocking forever.
+                        read_task: asyncio.Task[Any] = asyncio.create_task(reader.read(65536))
+                        idle_task: asyncio.Task[Any] = asyncio.create_task(self._idle.wait())
+                        done, pending = await asyncio.wait(
+                            {read_task, idle_task}, return_when=asyncio.FIRST_COMPLETED
+                        )
+                        for p in pending:
+                            p.cancel()
+                        if pending:
+                            await asyncio.gather(*pending, return_exceptions=True)
+                        if read_task in done:
+                            data = read_task.result()
+                        else:
+                            data = b""
+                            if self._terminated:
+                                return
+                            continue
                 else:
                     data = await reader.read(65536)
                 if not data or self._terminated:
@@ -518,22 +541,48 @@ async def _connection(
     it = _IDLE_TIMEOUT if idle_timeout is None else idle_timeout
     seen = b""
     # One differing byte is enough to conclude h1: "PRI " and "POST" differ at byte 2.
-    # Bound the preface sniff so silent/trickling slowloris connections are dropped.
+    # Bound the preface sniff so silent/trickling slowloris connections are dropped,
+    # and wake immediately on graceful shutdown (`closing`).
+    cur_task = asyncio.current_task()
+    if active is not None and cur_task is not None:
+        active.add(cur_task)
     deadline = asyncio.get_running_loop().time() + ht
-    while len(seen) < len(H2_PREFACE) and H2_PREFACE.startswith(seen):
-        left = deadline - asyncio.get_running_loop().time()
-        if left <= 0:
-            writer.close()
-            return
-        try:
-            chunk = await asyncio.wait_for(reader.read(65536), timeout=left)
-        except asyncio.TimeoutError:
-            writer.close()
-            return
-        if not chunk:
-            writer.close()
-            return
-        seen += chunk
+    try:
+        while len(seen) < len(H2_PREFACE) and H2_PREFACE.startswith(seen):
+            if closing is not None and closing.is_set():
+                writer.close()
+                return
+            left = deadline - asyncio.get_running_loop().time()
+            if left <= 0:
+                writer.close()
+                return
+            if closing is not None:
+                read_t: asyncio.Task[Any] = asyncio.create_task(reader.read(65536))
+                close_t: asyncio.Task[Any] = asyncio.create_task(closing.wait())
+                done, pending = await asyncio.wait(
+                    {read_t, close_t}, timeout=left, return_when=asyncio.FIRST_COMPLETED
+                )
+                for p in pending:
+                    p.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+                if close_t in done or read_t not in done:
+                    writer.close()
+                    return
+                chunk = read_t.result()
+            else:
+                try:
+                    chunk = await asyncio.wait_for(reader.read(65536), timeout=left)
+                except asyncio.TimeoutError:
+                    writer.close()
+                    return
+            if not chunk:
+                writer.close()
+                return
+            seen += chunk
+    finally:
+        if active is not None and cur_task is not None:
+            active.discard(cur_task)
     if seen.startswith(H2_PREFACE):
         sess = _Session(endpoint, writer, idle_timeout=it)
         if sessions is not None:
