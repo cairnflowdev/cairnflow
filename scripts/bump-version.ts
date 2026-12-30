@@ -6,11 +6,11 @@
  * Keeps every versioned file in the repository synchronized to one semver string.
  *
  * Usage:
- *   node scripts/bump-version.ts --check            # fail if any of the 13 files drifted
- *   node scripts/bump-version.ts 1.0.0              # bump all 13 files to 1.0.0 (and PEP 440)
+ *   node scripts/bump-version.ts --check            # fail if any of the 14 files drifted
+ *   node scripts/bump-version.ts 1.0.0              # bump all 14 files to 1.0.0 (and PEP 440)
  *   node scripts/bump-version.ts 1.0.0-rc.1         # prerelease (PEP 440: 1.0.0rc1)
  *
- * Synchronized files (13):
+ * Synchronized files (14):
  *   1.  Cargo.toml
  *   2.  Cargo.lock
  *   3.  sdk/rust/Cargo.toml
@@ -24,6 +24,7 @@
  *   11. deploy/helm/cairnflow/values.yaml
  *   12. README.md
  *   13. docs/quickstart.md
+ *   14. docs/self-hosting.md
  */
 
 import { execFileSync } from "node:child_process";
