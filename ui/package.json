@@ -57,7 +57,7 @@
     "@size-limit/file": "14.3.0",
     "@storybook/react": "10.6.5",
     "@storybook/react-vite": "10.6.5",
-    "@tailwindcss/vite": "4.3.3",
+    "@tailwindcss/vite": "4.3.5",
     "@tanstack/router-plugin": "1.168.48",
     "@testing-library/dom": "10.4.2",
     "@testing-library/react": "16.3.3",
