@@ -14,7 +14,7 @@ import { Table, TBody, TD, TH, THead, TRow } from "@/components/cairn/table";
 import { Time } from "@/components/cairn/time";
 import { DeploymentState, PullWorkerBadge } from "@/components/deploy/state";
 import { Button } from "@/components/ui/button";
-import { ok, rest } from "@/data/api";
+import { ApiError, ok, rest } from "@/data/api";
 import { useCapabilities } from "@/data/session";
 import { deploymentState } from "@/lib/manifest-diff";
 import { m } from "@/paraglide/messages";
@@ -28,22 +28,30 @@ function useDeployments() {
   });
 }
 
-function useWorkers() {
+function useWorkers(enabled: boolean) {
   return useQuery({
     queryKey: ["workers", "cluster"],
     queryFn: () => ok(rest.GET("/workers", { params: { query: { scope: "cluster" } } })),
+    enabled,
     retry: false,
-    refetchInterval: 5_000,
+    refetchInterval: (query) => {
+      const err = query.state.error;
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) return false;
+      return 5_000;
+    },
   });
 }
 
 function Deployments() {
   const q = useDeployments();
-  const workers = useWorkers();
+  const hasPull = q.data?.some((d) => d.endpoint.startsWith("pull://")) ?? false;
+  const workers = useWorkers(hasPull);
   const caps = useCapabilities();
   const workerCounts = new Map<string, number>();
-  for (const w of workers.data?.workers ?? []) {
-    workerCounts.set(w.deploymentId, (workerCounts.get(w.deploymentId) ?? 0) + 1);
+  if (!workers.isError) {
+    for (const w of workers.data?.workers ?? []) {
+      workerCounts.set(w.deploymentId, (workerCounts.get(w.deploymentId) ?? 0) + 1);
+    }
   }
   return (
     <div className="flex flex-col gap-4 p-6">
@@ -114,8 +122,11 @@ function Deployments() {
                   <TD priority="status">
                     <span className="inline-flex flex-wrap items-center gap-1.5">
                       <DeploymentState state={deploymentState(d)} />
-                      {d.endpoint.startsWith("pull://") && workers.data ? (
-                        <PullWorkerBadge count={workerCounts.get(d.id) ?? 0} />
+                      {d.endpoint.startsWith("pull://") && workers.data && !workers.isError ? (
+                        <PullWorkerBadge
+                          count={workerCounts.get(d.id) ?? 0}
+                          partial={workers.data.partial}
+                        />
                       ) : null}
                     </span>
                   </TD>

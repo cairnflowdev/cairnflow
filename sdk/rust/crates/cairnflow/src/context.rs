@@ -1166,6 +1166,9 @@ impl SpanGuard {
         if self.target.is_stopping() {
             return;
         }
+        if self.error.is_none() && std::thread::panicking() {
+            self.error = Some("panic".to_string());
+        }
         let ts = self.target.now_ms();
         let mut obj = serde_json::Map::with_capacity(8);
         obj.insert("kind".to_string(), serde_json::json!("end"));

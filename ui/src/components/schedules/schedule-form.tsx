@@ -81,7 +81,9 @@ export function ScheduleForm({ initial, onClose }: { initial?: Schedule; onClose
         : ok(rest.PUT("/schedules/{name}", { params: { path: { name } }, body: spec }));
     },
     onSuccess: async () => {
-      toast.add({ title: m.schedule_saved({ name }) });
+      const trimmedScope = scope.trim();
+      const label = trimmedScope ? `${trimmedScope}/${name}` : name;
+      toast.add({ title: m.schedule_saved({ name: label }) });
       await qc.invalidateQueries({ queryKey: ["schedules"] });
       onClose();
     },
@@ -92,7 +94,11 @@ export function ScheduleForm({ initial, onClose }: { initial?: Schedule; onClose
       <DialogContent className="sm:max-w-xl">
         <DialogHeader>
           <DialogTitle>
-            {initial ? m.schedule_edit({ name: initial.name }) : m.schedule_new()}
+            {initial
+              ? m.schedule_edit({
+                  name: initial.scope ? `${initial.scope}/${initial.name}` : initial.name,
+                })
+              : m.schedule_new()}
           </DialogTitle>
         </DialogHeader>
         <form

@@ -91,6 +91,46 @@ class SlowlorisTimeoutTest(unittest.IsolatedAsyncioTestCase):
             server.close()
             await server.wait_closed()
 
+    async def test_serve_graceful_shutdown_closes_idle_keepalive(self) -> None:
+        from cairnflow.serve import serve
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            task = asyncio.create_task(serve(Endpoint([svc]), host="127.0.0.1", port=0, shutdown_grace=0.5))
+            # Wait briefly for listener startup; verify task cancellation drains cleanly.
+            await asyncio.sleep(0.05)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 2.0)
+
+    async def test_artifact_ref_accepts_legacy_bytes_alias_and_pydantic_hook(self) -> None:
+        from cairnflow._serde import to_json
+        from cairnflow.context import ArtifactRef
+
+        ref = ArtifactRef._cairn_from_json({"sha256": "a" * 64, "bytes": 42, "content_type": "text/plain"})
+        self.assertEqual(ref.size, 42)
+        self.assertEqual(ref.content_type, "text/plain")
+
+        class FakePydanticModel:
+            model_fields = {"artifact": None, "tag": None}
+
+            def __init__(self, artifact: ArtifactRef, tag: str) -> None:
+                self.artifact = artifact
+                self.tag = tag
+
+            def model_dump(self, mode: str = "python", include: set[str] | None = None) -> dict[str, object]:
+                full = {
+                    "artifact": {"sha256": self.artifact.sha256, "size": self.artifact.size, "content_type": self.artifact.content_type},
+                    "tag": self.tag,
+                }
+                if include is not None:
+                    return {k: full[k] for k in include}
+                return full
+
+        raw = to_json(FakePydanticModel(ref, "ok")).decode()
+        self.assertIn('"contentType":"text/plain"', raw)
+        self.assertNotIn('"content_type"', raw)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3,8 +3,8 @@
 """``BIDI_STREAM`` transport: h2c with prior knowledge, on the same port as HTTP/1.1.
 
 ``/discover`` always runs over HTTP/1.1 (section 4), so one port serves both: the first
-bytes of a connection are compared with the 24-byte HTTP/2 preface. Needs the optional
-dependency ``h2`` (``pip install cairnflow[bidi]``).
+bytes of a connection are compared with the 24-byte HTTP/2 preface. Uses ``h2`` (installed
+by default with ``cairnflow``).
 """
 
 from __future__ import annotations
@@ -37,10 +37,10 @@ try:
     from h2.exceptions import ProtocolError, StreamClosedError
     from h2.settings import SettingCodes
     from hyperframe.frame import GoAwayFrame
-except ImportError as e:  # pragma: no cover - exercised only without the extra
+except ImportError as e:  # pragma: no cover - exercised only if h2 was uninstalled
     raise ImportError(
-        "BIDI_STREAM and pull mode need the optional dependency h2: pip install 'cairnflow[bidi]' "
-        "(push serve() can also use protocol_mode='REQUEST_RESPONSE')"
+        "BIDI_STREAM and pull mode require the h2 dependency (installed by default with cairnflow; "
+        "push serve() can also use protocol_mode='REQUEST_RESPONSE')"
     ) from e
 
 
@@ -118,12 +118,14 @@ class _Session:
         max_concurrency: int | None = None,
         ping_interval: float | None = None,
         ping_timeout: float = 10.0,
+        idle_timeout: float | None = None,
     ) -> None:
         self.endpoint = endpoint
         self.writer = writer
         self._max_concurrency = max_concurrency
         self._ping_interval = ping_interval
         self._ping_timeout = ping_timeout
+        self._idle_timeout = idle_timeout
         self.conn = H2Connection(H2Configuration(client_side=False, header_encoding="utf-8"))
         self.streams: dict[int, _Stream] = {}
         self._rr: dict[int, _RrStream] = {}
@@ -278,7 +280,13 @@ class _Session:
                         await self.writer.drain()
                     if self._terminated:
                         return
-                data = await reader.read(65536)
+                if self._idle_timeout is not None and not self.streams and not self._rr:
+                    try:
+                        data = await asyncio.wait_for(reader.read(65536), timeout=self._idle_timeout)
+                    except asyncio.TimeoutError:
+                        return
+                else:
+                    data = await reader.read(65536)
                 if not data or self._terminated:
                     return
         except (ConnectionError, OSError, asyncio.IncompleteReadError):
@@ -502,10 +510,12 @@ async def _connection(
     idle_timeout: float | None = None,
     sessions: set[_Session] | None = None,
     active: set[asyncio.Task[Any]] | None = None,
+    closing: asyncio.Event | None = None,
 ) -> None:
-    from .serve import _HEAD_TIMEOUT, _connection as h1
+    from .serve import _HEAD_TIMEOUT, _IDLE_TIMEOUT, _connection as h1
 
     ht = _HEAD_TIMEOUT if head_timeout is None else head_timeout
+    it = _IDLE_TIMEOUT if idle_timeout is None else idle_timeout
     seen = b""
     # One differing byte is enough to conclude h1: "PRI " and "POST" differ at byte 2.
     # Bound the preface sniff so silent/trickling slowloris connections are dropped.
@@ -525,7 +535,7 @@ async def _connection(
             return
         seen += chunk
     if seen.startswith(H2_PREFACE):
-        sess = _Session(endpoint, writer)
+        sess = _Session(endpoint, writer, idle_timeout=it)
         if sessions is not None:
             sessions.add(sess)
         try:
@@ -557,6 +567,7 @@ async def _connection(
             body_timeout=body_timeout,
             idle_timeout=idle_timeout,
             active=active,
+            closing=closing,
         )
     finally:
         task.cancel()
@@ -573,6 +584,7 @@ async def start_bidi(
 ) -> asyncio.Server:
     sessions: set[_Session] = set()
     active: set[asyncio.Task[Any]] = set()
+    closing = asyncio.Event()
     server = await asyncio.start_server(
         lambda r, w: _connection(
             endpoint,
@@ -583,6 +595,7 @@ async def start_bidi(
             idle_timeout=idle_timeout,
             sessions=sessions,
             active=active,
+            closing=closing,
         ),
         host,
         port,
@@ -590,4 +603,5 @@ async def start_bidi(
     )
     server._cairn_sessions = sessions  # type: ignore[attr-defined]
     server._cairn_active = active  # type: ignore[attr-defined]
+    server._cairn_closing = closing  # type: ignore[attr-defined]
     return server

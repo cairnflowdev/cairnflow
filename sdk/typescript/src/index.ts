@@ -55,6 +55,7 @@ export {
   type SharedHandler,
   type Span,
   type Stream,
+  Suspend,
   TerminalError,
   type Trace,
   TurnFailed,

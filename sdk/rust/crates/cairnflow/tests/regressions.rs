@@ -1642,3 +1642,59 @@ async fn m4a5c_durable_log_and_trace_golden_json_and_replay() {
         })
     );
 }
+
+#[test]
+fn queue_advance_ack_and_last_failure_schema_match_server() {
+    let ack: cairnflow::QueueAdvanceAck = serde_json::from_str(
+        r#"{"applied":true,"startSeq":10,"endSeq":20,"count":10,"nextCursorChunkStart":20}"#,
+    )
+    .expect("deserialize QueueAdvanceAck");
+    assert!(ack.applied);
+    assert_eq!(ack.start_seq, 10);
+    assert_eq!(ack.end_seq, 20);
+    assert_eq!(ack.count, 10);
+    assert_eq!(ack.next_cursor_chunk_start, Some(20));
+
+    let lf: cairnflow::LastFailure = serde_json::from_str(
+        r#"{"code":500,"message":"boom","attempt":2,"atMs":1700000000000,"nextAttemptAtMs":1700000005000}"#,
+    )
+    .expect("deserialize LastFailure");
+    assert_eq!(lf.next_attempt_at_ms, Some(1_700_000_005_000));
+}
+
+#[tokio::test]
+async fn span_guard_records_error_on_panic_unwind() {
+    let svc = ServiceBuilder::new("PanicSpan")
+        .handler_no_input("boom", |ctx| async move {
+            let _guard = ctx.trace().enter("explode");
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _inner = ctx.trace().enter("inner_panic");
+                panic!("simulated handler panic");
+            }));
+            Ok::<_, HandlerError>("recovered")
+        })
+        .build();
+    let body = svc.find_handler("boom").unwrap().body.clone();
+    let mut cfg = TurnConfig::default();
+    cfg.wire_version = 4;
+    cfg.now = Some(Arc::new(|| 1_700_000_000_000));
+    let req = encode_frames(&[make_start(1, false), make_input(b"null")]);
+    let resp = request_response(body, req, cfg).await;
+    let frames = decode_frames(resp).unwrap();
+    let mut inner_end: Option<serde_json::Value> = None;
+    for f in &frames {
+        if let Ok(Message::StreamAppend(sa)) = decode_message(f) {
+            if sa.name == "$trace" {
+                for rec in sa.records {
+                    let v: serde_json::Value = serde_json::from_slice(&rec.payload).unwrap();
+                    if v["kind"] == "end" && v["name"] == "inner_panic" {
+                        inner_end = Some(v);
+                    }
+                }
+            }
+        }
+    }
+    let end = inner_end.expect("inner_panic span end must be emitted");
+    assert_eq!(end["status"], "error", "panicking drop must record error: {end}");
+    assert_eq!(end["error"], "panic", "panicking drop must record panic message: {end}");
+}

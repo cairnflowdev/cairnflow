@@ -43,9 +43,16 @@ function Deployment() {
     queryFn: () => ok(rest.GET("/workers", { params: { query: { scope: "cluster" } } })),
     enabled: isPull,
     retry: false,
-    refetchInterval: 5_000,
+    refetchInterval: (query) => {
+      const err = query.state.error;
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) return false;
+      return 5_000;
+    },
   });
-  const onlineWorkers = (workers.data?.workers ?? []).filter((w) => w.deploymentId === id);
+  const onlineWorkers =
+    !workers.isError && workers.data
+      ? workers.data.workers.filter((w) => w.deploymentId === id)
+      : [];
   const remove = useMutation({
     mutationFn: () =>
       ok(rest.DELETE("/deployments/{deploymentId}", { params: { path: { deploymentId: id } } })),
@@ -119,11 +126,11 @@ function Deployment() {
         <dl className="grid grid-cols-[auto_1fr] gap-x-6 gap-y-2">
           <dt className="text-muted-foreground">{m.deployment_endpoint()}</dt>
           <dd className="font-mono break-all">{q.data.endpoint}</dd>
-          {isPull && workers.data ? (
+          {isPull && workers.data && !workers.isError ? (
             <>
               <dt className="text-muted-foreground">{m.deployment_workers()}</dt>
               <dd className="flex flex-wrap items-center gap-2">
-                <PullWorkerBadge count={onlineWorkers.length} />
+                <PullWorkerBadge count={onlineWorkers.length} partial={workers.data.partial} />
                 {onlineWorkers.length > 0 ? (
                   <span className="font-mono text-xs text-muted-foreground">
                     {onlineWorkers
