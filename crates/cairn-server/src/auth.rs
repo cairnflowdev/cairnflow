@@ -3167,4 +3167,15 @@ mod tests {
             vec![k]
         );
     }
+
+    #[tokio::test]
+    #[ignore = "red until Round 1B fixes"]
+    async fn bearer_failures_capped_includes_retry_after_ms() {
+        let resp = bearer_failures_capped(std::time::Duration::from_millis(2500));
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["code"], "auth_failures_limited");
+        assert_eq!(v["retryAfterMs"], 2500);
+    }
 }
