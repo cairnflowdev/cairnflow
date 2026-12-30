@@ -236,4 +236,17 @@ mod tests {
         local.0.store(floor + 9_000, Ordering::Relaxed);
         assert_eq!(clock.now().timestamp_millis(), floor + 500);
     }
+
+    #[test]
+    #[ignore = "red until Round 1A fixes"]
+    fn raise_floor_reports_effective_behind_ms_on_stale_lower_value() {
+        let local = Arc::new(FixedClock(AtomicI64::new(1_000_000)));
+        let floor = 1_000_000 + 10_000;
+        let clock = FloorClock::new(local, floor);
+        assert_eq!(clock.behind_ms(), 10_000);
+
+        // Passing a lower floor must keep the higher effective floor and its lag metric.
+        clock.raise_floor(1_000_000 - 5_000);
+        assert_eq!(clock.behind_ms(), 10_000);
+    }
 }

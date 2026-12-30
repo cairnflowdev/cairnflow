@@ -850,6 +850,15 @@ mod atomic_put_tests {
             );
         }
     }
+
+    #[test]
+    #[ignore = "red until Round 1A fixes"]
+    fn s3_express_check_allows_standard_bucket_named_s3express() {
+        assert_eq!(
+            verified_s3_endpoint(Some("https://s3express-backups.s3.us-east-1.amazonaws.com")),
+            Some("AWS S3")
+        );
+    }
 }
 
 #[cfg(test)]
