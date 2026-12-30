@@ -350,6 +350,7 @@ fn settle(
     id: u64,
     done: Pending,
     spent: &AtomicU64,
+    reserved: u64,
     budget: u64,
     over_budget: &mut bool,
     warn: &QueryCtx,
@@ -362,12 +363,14 @@ fn settle(
         Pending::Scan { r: Ok(resp), .. } => {
             // Both `Serve::Local` (via `serve_shared`) and `Serve::Far` (pre-charged
             // `grant` on dispatch and reconciled to `resp.read` on completion) have
-            // already updated `spent`.
-            let now = spent.load(Ordering::Relaxed);
+            // already updated `spent`. Subtract still-in-flight speculative `Serve::Far`
+            // reservations so an `Ok` scan never falsely trips `over_budget` while
+            // another target is holding an unspent reservation.
+            let committed = spent.load(Ordering::Relaxed).saturating_sub(reserved);
             for w in &resp.warnings {
                 warn.warn(w.range, w.reason.clone());
             }
-            if now > budget {
+            if committed > budget {
                 ToWorker::Scan {
                     id,
                     reply: Err(over(over_budget)),
@@ -727,7 +730,7 @@ async fn converse(
                         let (node, ranges) = (t.node.clone(), t.ranges.clone());
                         let shared = Arc::clone(spent);
                         inflight.push(Box::pin(async move {
-                            let r = cairn_query::remote::serve_shared(
+                            let (r, charged) = cairn_query::remote::serve_shared(
                                 handles.clone(),
                                 req,
                                 shared,
@@ -739,7 +742,7 @@ async fn converse(
                                 Pending::Scan {
                                     node,
                                     ranges,
-                                    grant: 0,
+                                    grant: charged,
                                     charged_live: true,
                                     retry: None,
                                     r,
@@ -847,7 +850,8 @@ async fn converse(
                         inflight_far = inflight_far.saturating_sub(1);
                         // Reconcile the pre-charged `grant` in `spent`:
                         // - `Ok(resp)`: adjust to actual `resp.read`
-                        // - `Err(Budget)`: keep `grant` charged (peer actually read `grant`)
+                        // - `Err(Budget)`: handled below (rolled back if queued for exclusive
+                        //   retry, otherwise kept charged on terminal 422)
                         // - other `Err`: return full unused `grant`
                         match r {
                             Ok(resp) if resp.read < *grant => {
@@ -870,12 +874,23 @@ async fn converse(
                     Pending::View(_) => {}
                 }
                 if let Pending::Scan {
+                    grant,
                     r: Err(QueryError::Budget(_)),
                     retry: Some((target, scan)),
                     ..
                 } = done
                 {
-                    if !over_budget && spent.load(Ordering::Relaxed) < budget {
+                    // Check committed spend excluding still-in-flight reservations and
+                    // this aborted sliced attempt's own charge (`grant` for `Serve::Far`,
+                    // or `charged` live units for `Serve::Local`).
+                    let committed_without_self = spent
+                        .load(Ordering::Relaxed)
+                        .saturating_sub(reserved)
+                        .saturating_sub(grant);
+                    if !over_budget && committed_without_self < budget {
+                        if grant > 0 {
+                            spent.fetch_sub(grant, Ordering::Relaxed);
+                        }
                         retry_far.push_back((id, target, scan));
                         pump!();
                         continue;
@@ -894,6 +909,7 @@ async fn converse(
                         id,
                         done,
                         spent,
+                        reserved,
                         budget,
                         &mut over_budget,
                         warn,
@@ -901,7 +917,15 @@ async fn converse(
                     pump!();
                     continue;
                 }
-                relayed = relayed.saturating_add(send(&settle(id, done, spent, budget, &mut over_budget, warn)));
+                relayed = relayed.saturating_add(send(&settle(
+                    id,
+                    done,
+                    spent,
+                    reserved,
+                    budget,
+                    &mut over_budget,
+                    warn,
+                )));
                 if relayed > MAX_RELAYED_BYTES {
                     break Err(Ended::Failed(QueryError::Budget(format!(
                         "the query's scans returned more than {} MiB — narrow it",
@@ -951,10 +975,13 @@ async fn converse(
                                             "the query read more than {budget} units"
                                         ))),
                                     });
-                                } else if cur_spent >= budget || exclusive_retry_id.is_some() {
+                                } else if cur_spent >= budget
+                                    || exclusive_retry_id.is_some()
+                                    || !retry_far.is_empty()
+                                {
                                     // Budget is currently held by in-flight `Serve::Far`
-                                    // reservations (or an exclusive retry is active): queue
-                                    // for exclusive retry once reservations return.
+                                    // reservations (or an exclusive retry is active/queued):
+                                    // queue for exclusive retry once reservations return.
                                     retry_far.push_back((id, target as usize, req.scan));
                                     pump!();
                                 } else {
@@ -974,7 +1001,7 @@ async fn converse(
                                     let (node, ranges) = (t.node.clone(), t.ranges.clone());
                                     let shared = Arc::clone(spent);
                                     inflight.push(Box::pin(async move {
-                                        let r = cairn_query::remote::serve_shared(
+                                        let (r, charged) = cairn_query::remote::serve_shared(
                                             handles.clone(),
                                             req,
                                             shared,
@@ -986,7 +1013,7 @@ async fn converse(
                                             Pending::Scan {
                                                 node,
                                                 ranges,
-                                                grant: 0,
+                                                grant: charged,
                                                 charged_live: true,
                                                 retry,
                                                 r,
@@ -1765,6 +1792,113 @@ mod tests {
         let res = converse(stdin, stdout, &j, &spent, &warn).await;
         child.await.unwrap();
         assert!(res.is_ok(), "skewed query must succeed without false 422");
+        assert_eq!(spent.load(Ordering::Relaxed), 60);
+    }
+
+    #[tokio::test]
+    async fn skewed_two_ranges_fast_hot_target_retries_after_slow_empty_peer() {
+        // Two parallel Serve::Far targets with budget = 100 (grant = 50 each):
+        // Target 0 needs 60 and returns Err(Budget) immediately while Target 1
+        // is still in flight holding its 50-unit reservation, then Target 1
+        // completes with 0 reads. Target 0 must retry exclusively and succeed
+        // with exact spent == 60 (regression for reserved included in spent).
+        struct FastOrSlowRemote {
+            name: String,
+            cost: u64,
+            delay: Duration,
+        }
+        #[async_trait::async_trait]
+        impl RemoteScan for FastOrSlowRemote {
+            fn node(&self) -> &str {
+                &self.name
+            }
+            fn ranges(&self) -> &[u32] {
+                &[0]
+            }
+            async fn scan(&self, req: ScanRequest) -> Result<ScanResponse, QueryError> {
+                if !self.delay.is_zero() {
+                    tokio::time::sleep(self.delay).await;
+                }
+                if self.cost > req.read_budget {
+                    return Err(QueryError::Budget(format!(
+                        "slice budget {} exceeded",
+                        req.read_budget
+                    )));
+                }
+                Ok(ScanResponse {
+                    v: WIRE_VERSION,
+                    read: self.cost,
+                    ..Default::default()
+                })
+            }
+        }
+
+        let targets: Vec<_> = vec![
+            (
+                Target {
+                    node: "n0".into(),
+                    ranges: vec![0],
+                    spans: Vec::new(),
+                },
+                Serve::Far(Arc::new(FastOrSlowRemote {
+                    name: "n0".into(),
+                    cost: 60,
+                    delay: Duration::ZERO,
+                })),
+            ),
+            (
+                Target {
+                    node: "n1".into(),
+                    ranges: vec![1],
+                    spans: Vec::new(),
+                },
+                Serve::Far(Arc::new(FastOrSlowRemote {
+                    name: "n1".into(),
+                    cost: 0,
+                    delay: Duration::from_millis(30),
+                })),
+            ),
+        ];
+        let j = Relay {
+            tenant: TenantScope::One("acme".into()),
+            class_counts: None,
+            targets,
+            views: None,
+            sql: "SELECT 1".into(),
+            params: Vec::new(),
+            limits: cairn_query::Limits {
+                read_budget: 100,
+                deadline: Duration::from_secs(5),
+                ..Default::default()
+            },
+        };
+        let (stdin, stdout, mut c) = pipes();
+        let child = tokio::spawn(async move {
+            c.read().await;
+            for i in 0..2u32 {
+                let FromWorker::Scan { req, .. } = scan(0, Pred::default()) else {
+                    unreachable!()
+                };
+                c.send(&FromWorker::Scan {
+                    id: u64::from(i),
+                    target: i,
+                    req,
+                })
+                .await;
+            }
+            for _ in 0..2 {
+                match c.read().await {
+                    ToWorker::Scan { reply: Ok(_), .. } => {}
+                    other => panic!("2-way skewed hot target falsely failed: {other:?}"),
+                }
+            }
+            c.send(&done()).await;
+        });
+        let spent = Arc::new(AtomicU64::new(0));
+        let warn = QueryCtx::new(j.tenant.clone(), Vec::new());
+        let res = converse(stdin, stdout, &j, &spent, &warn).await;
+        child.await.unwrap();
+        assert!(res.is_ok(), "2-way skewed query must succeed without false 422");
         assert_eq!(spent.load(Ordering::Relaxed), 60);
     }
 }

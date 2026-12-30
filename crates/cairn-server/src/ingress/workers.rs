@@ -60,11 +60,18 @@ impl AbortOnDrop {
     }
 
     async fn finish_or_abort(mut self, grace: Duration) {
-        if let Some(mut h) = self.0.take() {
-            if tokio::time::timeout(grace, &mut h).await.is_err() {
+        let timed_out = match self.0.as_mut() {
+            Some(h) => tokio::time::timeout(grace, h).await.is_err(),
+            None => return,
+        };
+        if timed_out {
+            if let Some(h) = self.0.take() {
                 h.abort();
                 let _ = h.await;
             }
+        } else {
+            // Task finished cleanly within `grace`; disarm `Drop`.
+            self.0 = None;
         }
     }
 }
@@ -923,7 +930,7 @@ async fn promote_pull_services_checked(
                 std::sync::Mutex::new(std::collections::BTreeMap::<String, Option<String>>::new());
             let moved = std::sync::atomic::AtomicBool::new(false);
             let id = deployment_id.to_string();
-            let doc = store
+            let doc = match store
                 .update_catalog(tenant, &mut |c: &mut cairn_store::CatalogDoc| {
                     if let Some(exp) = expected_current {
                         let still_matches = names.iter().all(|svc| {
@@ -932,7 +939,7 @@ async fn promote_pull_services_checked(
                         });
                         if !still_matches {
                             moved.store(true, std::sync::atomic::Ordering::Relaxed);
-                            return Ok(());
+                            return Err("catalog moved".into());
                         }
                     }
                     moved.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -945,10 +952,15 @@ async fn promote_pull_services_checked(
                     Ok(())
                 })
                 .await
-                .map_err(store_error)?;
-            if moved.load(std::sync::atomic::Ordering::Relaxed) {
-                return Ok(false);
-            }
+            {
+                Ok(doc) => doc,
+                Err(cairn_store::StoreError::CatalogRejected { .. })
+                    if moved.load(std::sync::atomic::Ordering::Relaxed) =>
+                {
+                    return Ok(false);
+                }
+                Err(e) => return Err(store_error(e)),
+            };
             if let Err(refused) = deployments::ensure_not_retiring(st, tenant, deployment_id).await
             {
                 let prev = before.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -1014,12 +1026,14 @@ pub(super) async fn list_workers(
         .tunnels
         .local_worker_details(&node, Some(tenant.as_str()));
     let mut missing = Vec::new();
-    let discovered_peers = st.tunnels.discover_peer_addrs().await;
-    if cluster {
+    let discovered_peers = if cluster {
         let (peer_workers, peer_missing) = st.tunnels.cluster_worker_details(tenant.as_str()).await;
         workers.extend(peer_workers);
         missing = peer_missing;
-    }
+        Vec::new()
+    } else {
+        st.tunnels.discover_peer_addrs().await
+    };
 
     // Compute `attachedToNonCurrent`: true iff we have a complete view (either cluster-wide
     // with no missing peers, or a single-node cluster where local IS the whole cluster) and

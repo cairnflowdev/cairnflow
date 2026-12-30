@@ -222,19 +222,21 @@ pub async fn serve(
     req: ScanRequest,
 ) -> Result<ScanResponse, QueryError> {
     let budget = req.read_budget;
-    serve_inner(handles, req, None, budget).await
+    serve_inner(handles, req, None, budget).await.0
 }
 
 /// Coordinating-node side for isolated queries: run `req` on local read handles
 /// while sharing `shared_units` against `total_budget` across concurrent local
-/// scans. Every local target runs in parallel with exact per-scan `resp.read`
-/// and exact combined budget enforcement.
+/// scans. Returns `(result, charged_units)` where `charged_units` is the exact
+/// number of units this call added to `shared_units` (even on `Err(Budget)`),
+/// so a sliced local scan can roll back its partial charge before retrying
+/// exclusively once concurrent remote reservations settle.
 pub async fn serve_shared(
     handles: Vec<RangeReadHandle>,
     req: ScanRequest,
     shared_units: std::sync::Arc<std::sync::atomic::AtomicU64>,
     total_budget: u64,
-) -> Result<ScanResponse, QueryError> {
+) -> (Result<ScanResponse, QueryError>, u64) {
     serve_inner(handles, req, Some(shared_units), total_budget).await
 }
 
@@ -243,12 +245,15 @@ async fn serve_inner(
     req: ScanRequest,
     shared_units: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
     read_budget: u64,
-) -> Result<ScanResponse, QueryError> {
+) -> (Result<ScanResponse, QueryError>, u64) {
     if req.v != WIRE_VERSION {
-        return Err(QueryError::Internal(format!(
-            "unknown ScanRequest v{} (known: v{WIRE_VERSION})",
-            req.v
-        )));
+        return (
+            Err(QueryError::Internal(format!(
+                "unknown ScanRequest v{} (known: v{WIRE_VERSION})",
+                req.v
+            ))),
+            0,
+        );
     }
     let tenant = match req.tenant {
         None => TenantScope::All,
@@ -275,43 +280,54 @@ async fn serve_inner(
         v: WIRE_VERSION,
         ..Default::default()
     };
-    match req.scan {
-        Scan::Counts => {
-            for (k, n) in crate::counts::local_sums(&ctx) {
-                resp.counts.push(WireCount {
-                    tenant: k.0,
-                    service: k.1,
-                    handler: k.2,
-                    class: k.3.to_string(),
-                    root: k.4,
-                    n,
-                });
+    let run_res: Result<(), QueryError> = async {
+        match req.scan {
+            Scan::Counts => {
+                for (k, n) in crate::counts::local_sums(&ctx) {
+                    resp.counts.push(WireCount {
+                        tenant: k.0,
+                        service: k.1,
+                        handler: k.2,
+                        class: k.3.to_string(),
+                        root: k.4,
+                        n,
+                    });
+                }
+            }
+            Scan::ArtifactBytes => {
+                for (tenant, bytes) in crate::artifact_bytes::local_sums(&ctx) {
+                    resp.artifact_bytes
+                        .push(WireArtifactBytes { tenant, bytes });
+                }
+            }
+            Scan::Keyed { name, args } => {
+                let spec = crate::keyed::spec(&name)
+                    .ok_or_else(|| QueryError::Internal(format!("no table {name}")))?;
+                resp.cells = crate::keyed::local(&ctx, spec, &args).await?;
+            }
+            Scan::Invocation {
+                pred,
+                order,
+                path,
+                fetch,
+                projection,
+            } => {
+                resp.rows =
+                    invocation::serve_rows(&ctx, *pred, order, path, fetch, projection).await?;
             }
         }
-        Scan::ArtifactBytes => {
-            for (tenant, bytes) in crate::artifact_bytes::local_sums(&ctx) {
-                resp.artifact_bytes
-                    .push(WireArtifactBytes { tenant, bytes });
-            }
-        }
-        Scan::Keyed { name, args } => {
-            let spec = crate::keyed::spec(&name)
-                .ok_or_else(|| QueryError::Internal(format!("no table {name}")))?;
-            resp.cells = crate::keyed::local(&ctx, spec, &args).await?;
-        }
-        Scan::Invocation {
-            pred,
-            order,
-            path,
-            fetch,
-            projection,
-        } => {
-            resp.rows = invocation::serve_rows(&ctx, *pred, order, path, fetch, projection).await?;
-        }
+        Ok(())
     }
-    resp.warnings = ctx.warnings();
-    resp.read = ctx.stats.units();
-    Ok(resp)
+    .await;
+    let charged = ctx.stats.units();
+    match run_res {
+        Ok(()) => {
+            resp.warnings = ctx.warnings();
+            resp.read = charged;
+            (Ok(resp), charged)
+        }
+        Err(e) => (Err(e), charged),
+    }
 }
 
 /// `Class` by its wire name — `cairn-store` does not depend on serde.
