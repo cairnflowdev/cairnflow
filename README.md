@@ -54,9 +54,10 @@ Business Source License 1.1, the SDK and protocol under permissive licenses. See
 
 ## Quickstart (about two minutes)
 
-You need Node.js 22.18 or newer (or 22.6 with `--experimental-strip-types`) — or Python ≥ 3.11 or
-Go ≥ 1.25 — and a Cairnflow runtime. No Rust, no database. The full guide, with Python, Go and
-Docker: [`docs/quickstart.md`](docs/quickstart.md).
+You need Node.js 22.18 or newer (or 22.6 with `--experimental-strip-types`) — or Python ≥ 3.11,
+Go ≥ 1.25, or Rust ≥ 1.85 — and a Cairnflow runtime. No database (and no Rust toolchain needed to
+run the pre-built runtime). The full guide, with Python, Go and Docker:
+[`docs/quickstart.md`](docs/quickstart.md).
 
 **1. Install and run a node.** Linux x86_64 below; the
 [releases page](https://github.com/cairnflowdev/cairnflow/releases) has Linux arm64 and macOS arm64.

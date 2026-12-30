@@ -5,7 +5,7 @@ metadata:
   name: {{ include "cairnflow.name" . }}
   labels: {{- include "cairnflow.labels" . | nindent 4 }}
 spec:
-  {{- if hasKey .Values.pdb "maxUnavailable" }}
+  {{- if not (kindIs "invalid" .Values.pdb.maxUnavailable) }}
   maxUnavailable: {{ .Values.pdb.maxUnavailable }}
   {{- else }}
   minAvailable: {{ .Values.pdb.minAvailable }}

@@ -98,7 +98,7 @@ function checkAll(expectedTag?: string): void {
     errors.push(`sdk/rust/Cargo.toml: [workspace.package] version is ${rustSdkVer}, expected ${version}`);
   }
   const rustSdkToml = readRel("sdk/rust/Cargo.toml");
-  for (const m of rustSdkToml.matchAll(/^(cairnflow-[a-z]+)\s*=\s*\{\s*version\s*=\s*"([^"]+)"/gm)) {
+  for (const m of rustSdkToml.matchAll(/^(cairnflow(?:-[a-z]+)?)\s*=\s*\{\s*version\s*=\s*"([^"]+)"/gm)) {
     if (m[2] !== version) {
       errors.push(`sdk/rust/Cargo.toml: ${m[1]} version is ${m[2]}, expected ${version}`);
     }
@@ -155,6 +155,10 @@ function checkAll(expectedTag?: string): void {
 
   // 10. deploy/helm/cairnflow/Chart.yaml
   const chart = readRel("deploy/helm/cairnflow/Chart.yaml");
+  const chartVer = /^version:\s*"?([^"\n]+)"?/m.exec(chart)?.[1]?.trim();
+  if (chartVer !== version) {
+    errors.push(`deploy/helm/cairnflow/Chart.yaml: version is ${chartVer}, expected ${version}`);
+  }
   const appVer = /^appVersion:\s*"?([^"\n]+)"?/m.exec(chart)?.[1]?.trim();
   if (appVer !== version) {
     errors.push(`deploy/helm/cairnflow/Chart.yaml: appVersion is ${appVer}, expected ${version}`);
@@ -199,7 +203,7 @@ function bumpAll(next: string): void {
   }
   const pep = toPep440(next);
   const tag = `v${next}`;
-  const chartVer = next.split("-")[0];
+  const chartVer = next;
 
   // 1. Cargo.toml
   writeRel(
@@ -215,7 +219,7 @@ function bumpAll(next: string): void {
     "sdk/rust/Cargo.toml",
     readRel("sdk/rust/Cargo.toml")
       .replace(/(\[workspace\.package\][\s\S]*?^version\s*=\s*")[^"]+(")/m, `$1${next}$2`)
-      .replace(/(^cairnflow-[a-z]+\s*=\s*\{\s*version\s*=\s*")[^"]+(")/gm, `$1${next}$2`),
+      .replace(/(^cairnflow(?:-[a-z]+)?\s*=\s*\{\s*version\s*=\s*")[^"]+(")/gm, `$1${next}$2`),
   );
 
   // 5. sdk/typescript/package.json
@@ -296,7 +300,13 @@ function bumpAll(next: string): void {
 const argv = process.argv.slice(2);
 if (argv.includes("--check")) {
   const tagIdx = argv.indexOf("--tag");
-  const expectedTag = tagIdx >= 0 ? argv[tagIdx + 1] : undefined;
+  let expectedTag: string | undefined;
+  if (tagIdx >= 0) {
+    expectedTag = argv[tagIdx + 1];
+    if (!expectedTag || expectedTag.startsWith("-")) {
+      fail("--tag requires a value (e.g. --tag v1.0.0)");
+    }
+  }
   checkAll(expectedTag);
 } else if (argv.length === 1 && !argv[0].startsWith("-")) {
   bumpAll(argv[0]);
