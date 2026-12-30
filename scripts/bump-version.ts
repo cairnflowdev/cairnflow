@@ -171,8 +171,8 @@ function checkAll(expectedTag?: string): void {
     errors.push(`deploy/helm/cairnflow/values.yaml: image.tag is ${imgTag}, expected ${tag}`);
   }
 
-  // 12 & 13. README.md and docs/quickstart.md
-  for (const doc of ["README.md", "docs/quickstart.md"]) {
+  // 12–14. README.md, docs/quickstart.md, and docs/self-hosting.md
+  for (const doc of ["README.md", "docs/quickstart.md", "docs/self-hosting.md"]) {
     const text = readRel(doc);
     const matches = [
       ...text.matchAll(
@@ -194,7 +194,7 @@ function checkAll(expectedTag?: string): void {
     for (const e of errors) console.error(`  - ${e}`);
     process.exit(1);
   }
-  console.log(`bump-version: all 13 files match ${version} (PEP 440 ${pep}, tag ${tag})`);
+  console.log(`bump-version: all 14 files match ${version} (PEP 440 ${pep}, tag ${tag})`);
 }
 
 function bumpAll(next: string): void {
@@ -276,8 +276,8 @@ function bumpAll(next: string): void {
     readRel("deploy/helm/cairnflow/values.yaml").replace(/(^\s+tag:\s*)\S+/m, `$1${tag}`),
   );
 
-  // 12 & 13. README.md and docs/quickstart.md
-  for (const doc of ["README.md", "docs/quickstart.md"]) {
+  // 12–14. README.md, docs/quickstart.md, and docs/self-hosting.md
+  for (const doc of ["README.md", "docs/quickstart.md", "docs/self-hosting.md"]) {
     writeRel(
       doc,
       readRel(doc).replace(

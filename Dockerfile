@@ -106,6 +106,6 @@ WORKDIR /var/lib/cairnflow
 EXPOSE 8080 8081
 
 HEALTHCHECK --interval=10s --timeout=3s --start-period=10s --retries=3 \
-  CMD h="${CAIRNFLOW_HOST:-127.0.0.1}"; [ "$h" = "0.0.0.0" ] || [ "$h" = "::" ] && h="127.0.0.1"; curl -fsS "http://${h}:${CAIRNFLOW_PORT:-8080}/health" || exit 1
+  CMD h="${CAIRNFLOW_HOST:-127.0.0.1}"; case "$h" in 0.0.0.0) h=127.0.0.1 ;; ::|'[::]') h='[::1]' ;; '['*']') ;; *:*) h="[$h]" ;; esac; curl -fsS "http://${h}:${CAIRNFLOW_PORT:-8080}/health" || exit 1
 
 ENTRYPOINT ["cairnflow"]
