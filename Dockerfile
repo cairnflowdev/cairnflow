@@ -23,10 +23,10 @@ ARG NODE_VERSION=26
 # version above, fetch the new digest with `docker buildx imagetools inspect
 # <image>` (the digest of the multi-platform manifest list) and update it in the
 # same commit; `scripts/lint-sources.sh` (check 10) fails when a `FROM` lacks a
-# digest. Fetched on 2026-11-07.
+# digest. DEBIAN_DIGEST refreshed on 2026-12-31.
 ARG NODE_DIGEST=sha256:add5c17c14752c54d2f3d519ec46a3815684d41c33f198bcb09fb998f7dcbf68
 ARG RUST_DIGEST=sha256:2775a09d208ff0d7c1f50490c45b62db929e87ba1dcbc3f2132ac71a704bcdd3
-ARG DEBIAN_DIGEST=sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
+ARG DEBIAN_DIGEST=sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 
 # ───────────────────────────────────────────── web console
 # Build `ui/` first: the `cairn-ui` crate embeds `ui/dist` at `cargo build`; without
@@ -71,6 +71,7 @@ FROM debian:${DEBIAN_RELEASE}-slim@${DEBIAN_DIGEST}
 
 # ca-certificates: TLS to a real S3. curl: healthcheck (`GET /health`).
 RUN apt-get update \
+ && apt-get upgrade -y --no-install-recommends \
  && apt-get install -y --no-install-recommends ca-certificates curl \
  && rm -rf /var/lib/apt/lists/* \
  && groupadd --system --gid 10001 cairnflow \
