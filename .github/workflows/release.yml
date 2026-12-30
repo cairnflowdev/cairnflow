@@ -190,7 +190,7 @@ jobs:
           path: dist-licenses
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
-        if: github.event_name == 'push'
+        if: startsWith(github.ref, 'refs/tags/v')
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -223,7 +223,7 @@ jobs:
       # and SLSA provenance attached.
       - name: push verified image by digest
         id: build
-        if: github.event_name == 'push'
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -232,13 +232,13 @@ jobs:
           provenance: mode=max
           outputs: type=image,name=ghcr.io/cairnflowdev/cairnflow,push-by-digest=true,name-canonical=true,push=true
       - name: keep the digest
-        if: github.event_name == 'push'
+        if: startsWith(github.ref, 'refs/tags/v')
         run: |
           mkdir -p /tmp/digests
           digest="${{ steps.build.outputs.digest }}"
           touch "/tmp/digests/${digest#sha256:}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: github.event_name == 'push'
+        if: startsWith(github.ref, 'refs/tags/v')
         with:
           name: digest-amd64
           path: /tmp/digests/*
@@ -262,14 +262,14 @@ jobs:
           path: dist-licenses
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
-        if: github.event_name == 'push'
+        if: startsWith(github.ref, 'refs/tags/v')
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: build the image
         id: build
-        if: github.event_name == 'push'
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -278,13 +278,13 @@ jobs:
           provenance: mode=max
           outputs: type=image,name=ghcr.io/cairnflowdev/cairnflow,push-by-digest=true,name-canonical=true,push=true
       - name: keep the digest
-        if: github.event_name == 'push'
+        if: startsWith(github.ref, 'refs/tags/v')
         run: |
           mkdir -p /tmp/digests
           digest="${{ steps.build.outputs.digest }}"
           touch "/tmp/digests/${digest#sha256:}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: github.event_name == 'push'
+        if: startsWith(github.ref, 'refs/tags/v')
         with:
           name: digest-arm64
           path: /tmp/digests/*
@@ -303,7 +303,7 @@ jobs:
   # digest (with SBOM and provenance); nothing carries the tag until this job is
   # approved.
   image:
-    if: github.event_name == 'push'
+    if: startsWith(github.ref, 'refs/tags/v')
     needs: [image-amd64, image-arm64]
     runs-on: ubuntu-24.04
     environment: release

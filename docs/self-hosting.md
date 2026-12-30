@@ -258,7 +258,7 @@ same version (`--version` prints `data=` and `knows=`, section 7). Default: one 
 image from a checkout:
 
 ```sh
-IMAGE=ghcr.io/cairnflowdev/cairnflow:v0.1.0-beta.0
+IMAGE=ghcr.io/cairnflowdev/cairnflow:v0.1.0-beta.2
 docker pull $IMAGE                # a release. Or build the same image from a checkout:
 git submodule update --init       # the Dockerfile COPYs vendor/ — the build fails without it
 docker build -t cairnflow:local . # then IMAGE=cairnflow:local below
@@ -1163,6 +1163,6 @@ aarch64 and for macOS aarch64 — each archive holds the four binaries (`cairnfl
 `cairn-ctl`, `cairn-query-worker`) with the licenses and this documentation, and comes with its
 `.sha256` — a multi-arch container image `ghcr.io/cairnflowdev/cairnflow:<tag>` (section 5), and a
 draft GitHub Release a maintainer publishes by hand. The archive names carry the tag, e.g.
-`cairnflow-v0.1.0-beta.0-x86_64-unknown-linux-musl.tar.gz`; the one-liner that installs one is
+`cairnflow-v0.1.0-beta.2-x86_64-unknown-linux-musl.tar.gz`; the one-liner that installs one is
 step 1 of [`quickstart.md`](./quickstart.md). **The workflow has never run** — see the top of
 that file. Until there is a release: build from source (section 2) or use Docker (section 5).
