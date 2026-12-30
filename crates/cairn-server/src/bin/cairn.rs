@@ -128,7 +128,8 @@ struct Cli {
 }
 
 /// Validates a `leader` URL returned in a `503` response before forwarding the bearer token.
-/// Blocks scheme downgrade (`https` -> `http`), non-HTTP(S) schemes, userinfo, and query/fragment.
+/// Blocks scheme downgrade (`https` -> `http`), non-HTTP(S) schemes, userinfo, non-empty
+/// paths, and query/fragment.
 fn safe_leader_url(origin: &str, candidate: &str) -> Option<String> {
     let orig = reqwest::Url::parse(origin).ok()?;
     let cand = reqwest::Url::parse(candidate.trim()).ok()?;
@@ -145,15 +146,15 @@ fn safe_leader_url(origin: &str, candidate: &str) -> Option<String> {
     if cand.query().is_some() || cand.fragment().is_some() {
         return None;
     }
+    let path = cand.path().trim_end_matches('/');
+    if !path.is_empty() {
+        return None;
+    }
     let host = cand.host_str()?;
     let mut out = format!("{scheme}://{host}");
     if let Some(port) = cand.port() {
         out.push(':');
         out.push_str(&port.to_string());
-    }
-    let path = cand.path().trim_end_matches('/');
-    if !path.is_empty() {
-        out.push_str(path);
     }
     Some(out)
 }
@@ -425,6 +426,19 @@ fn render_services(v: &Value) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn filter_workers_json(raw: &str, pool_filter: Option<&str>) -> String {
+    let Some(pool) = pool_filter else {
+        return raw.to_string();
+    };
+    let Ok(mut v) = serde_json::from_str::<Value>(raw) else {
+        return raw.to_string();
+    };
+    if let Some(arr) = v.get_mut("workers").and_then(Value::as_array_mut) {
+        arr.retain(|w| s(w, "pool") == pool);
+    }
+    serde_json::to_string(&v).unwrap_or_else(|_| raw.to_string())
 }
 
 fn render_workers(v: &Value, pool_filter: Option<&str>) -> String {
@@ -1461,6 +1475,7 @@ async fn run() -> Result<()> {
                 "/workers"
             };
             let (st, text) = cli.get(path).await?;
+            let text = filter_workers_json(&text, pool.as_deref());
             emit(&cli, st, &text, |v| render_workers(v, pool.as_deref()))
         }
         "revision" => {
@@ -2777,6 +2792,21 @@ mod tests {
             safe_leader_url("http://node-a.example", "file:///etc/passwd"),
             None
         );
+        // Must reject non-empty path prefixes so redirects cannot smuggle paths.
+        assert_eq!(
+            safe_leader_url("http://node-a.example", "http://node-b.example/evil/prefix"),
+            None
+        );
+    }
+
+    #[test]
+    fn filter_workers_json_applies_pool_filter() {
+        let raw = r#"{"scope":"local","partial":false,"missing":[],"workers":[{"pool":"orders","workerId":"w-1"},{"pool":"billing","workerId":"w-2"}]}"#;
+        let filtered: serde_json::Value =
+            serde_json::from_str(&filter_workers_json(raw, Some("orders"))).unwrap();
+        let arr = filtered["workers"].as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["workerId"], "w-1");
     }
 
     #[test]

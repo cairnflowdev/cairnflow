@@ -118,6 +118,10 @@ def _response(answer: Answer, keep_alive: bool) -> bytes:
     return ("\r\n".join(head) + "\r\n\r\n").encode("latin-1") + answer.body
 
 
+class _BodyTimeout(Exception):
+    pass
+
+
 async def _connection(
     endpoint: Endpoint,
     reader: asyncio.StreamReader,
@@ -127,6 +131,7 @@ async def _connection(
     body_timeout: float | None = None,
     idle_timeout: float | None = None,
     active: set[asyncio.Task[Any]] | None = None,
+    closing: asyncio.Event | None = None,
 ) -> None:
     task = asyncio.current_task()
     if active is not None and task is not None:
@@ -137,8 +142,33 @@ async def _connection(
     first_request = True
     try:
         while True:
+            if closing is not None and closing.is_set():
+                break
             try:
-                head = await asyncio.wait_for(_read_head(reader), timeout=ht if first_request else it)
+                if not first_request and closing is not None:
+                    read_task: asyncio.Task[Any] = asyncio.create_task(_read_head(reader))
+                    close_task: asyncio.Task[Any] = asyncio.create_task(closing.wait())
+                    try:
+                        done, pending = await asyncio.wait(
+                            (read_task, close_task),
+                            timeout=it,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        for p in pending:
+                            p.cancel()
+                        if pending:
+                            await asyncio.gather(*pending, return_exceptions=True)
+                        if not done:
+                            raise asyncio.TimeoutError
+                        if close_task in done and read_task not in done:
+                            break
+                        head = read_task.result()
+                    except BaseException:
+                        read_task.cancel()
+                        close_task.cancel()
+                        raise
+                else:
+                    head = await asyncio.wait_for(_read_head(reader), timeout=ht if first_request else it)
             except asyncio.TimeoutError:
                 if first_request:
                     writer.write(_response(Answer(408, "text/plain", b"request header timeout"), False))
@@ -159,11 +189,14 @@ async def _connection(
 
             async def body() -> bytes:
                 consumed.append(True)
-                return await asyncio.wait_for(_read_body(reader, headers), timeout=bt)
+                try:
+                    return await asyncio.wait_for(_read_body(reader, headers), timeout=bt)
+                except asyncio.TimeoutError as e:
+                    raise _BodyTimeout() from e
 
             try:
                 answer = await endpoint.answer(method, path, headers, body)
-            except asyncio.TimeoutError:
+            except _BodyTimeout:
                 writer.write(_response(Answer(408, "text/plain", b"request body timeout"), False))
                 try:
                     await writer.drain()
@@ -216,6 +249,7 @@ async def start(
             idle_timeout=idle_timeout,
         )
     active: set[asyncio.Task[Any]] = set()
+    closing = asyncio.Event()
     server = await asyncio.start_server(
         lambda r, w: _connection(
             endpoint,
@@ -225,12 +259,14 @@ async def start(
             body_timeout=body_timeout,
             idle_timeout=idle_timeout,
             active=active,
+            closing=closing,
         ),
         host,
         port,
         limit=_MAX_HEADER,
     )
     server._cairn_active = active  # type: ignore[attr-defined]
+    server._cairn_closing = closing  # type: ignore[attr-defined]
     return server
 
 
@@ -247,10 +283,12 @@ async def serve(
     addr = server.sockets[0].getsockname() if server.sockets else (host, port)
     log.info("cairnflow endpoint listening on %s:%s", addr[0], addr[1])
     try:
-        async with server:
-            await server.serve_forever()
+        await server.serve_forever()
     finally:
         server.close()
+        closing = getattr(server, "_cairn_closing", None)
+        if closing is not None:
+            closing.set()
         sessions = getattr(server, "_cairn_sessions", None)
         if sessions:
             await asyncio.gather(*(s.drain(shutdown_grace) for s in list(sessions)), return_exceptions=True)
@@ -261,4 +299,6 @@ async def serve(
                 _, still = await asyncio.wait(pending, timeout=shutdown_grace)
                 for t in still:
                     t.cancel()
+                if still:
+                    await asyncio.gather(*still, return_exceptions=True)
         await server.wait_closed()

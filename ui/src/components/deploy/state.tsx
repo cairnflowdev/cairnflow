@@ -32,18 +32,26 @@ export function DeploymentState({ state }: { state: ReturnType<typeof deployment
 }
 
 /** Online pull-worker count badge shown for `pull://` deployments. */
-export function PullWorkerBadge({ count }: { count: number }) {
+export function PullWorkerBadge({ count, partial = false }: { count: number; partial?: boolean }) {
   const empty = count === 0;
   return (
     <span
       className={cn(
         "inline-flex h-5 items-center rounded-sm border px-1.5 text-xs whitespace-nowrap",
-        empty
+        empty && !partial
           ? "border-status-paused-foreground/40 text-status-paused-foreground"
-          : "border-primary/40 font-medium",
+          : empty && partial
+            ? "border-border text-muted-foreground"
+            : "border-primary/40 font-medium",
       )}
     >
-      {empty ? m.deployment_workers_none() : m.deployment_workers_online({ n: String(count) })}
+      {empty
+        ? partial
+          ? `${m.deployment_workers_none()} (?)`
+          : m.deployment_workers_none()
+        : partial
+          ? `${m.deployment_workers_online({ n: String(count) })}+`
+          : m.deployment_workers_online({ n: String(count) })}
     </span>
   );
 }

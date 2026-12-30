@@ -790,6 +790,8 @@ pub struct LastFailure {
     pub message: String,
     pub attempt: u32,
     pub at_ms: Option<i64>,
+    #[serde(default)]
+    pub next_attempt_at_ms: Option<i64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -1663,8 +1665,10 @@ pub struct QueueDeleteAck {
 pub struct QueueAdvanceAck {
     pub applied: bool,
     pub start_seq: u64,
-    pub cursor_seq: u64,
-    pub backlog: u64,
+    pub end_seq: u64,
+    pub count: u64,
+    #[serde(default)]
+    pub next_cursor_chunk_start: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -1743,9 +1747,17 @@ impl QueuesClient {
             .await
     }
 
-    pub async fn advance(&self, name: &str, to_seq: u64) -> Result<QueueAdvanceAck, ClientError> {
-        let body = serde_json::to_vec(&serde_json::json!({ "cursorSeq": to_seq }))
-            .map_err(|e| ClientError::Codec(e.to_string()))?;
+    pub async fn advance(
+        &self,
+        name: &str,
+        past_chunk: u64,
+        apply: bool,
+    ) -> Result<QueueAdvanceAck, ClientError> {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "pastChunk": past_chunk,
+            "apply": apply,
+        }))
+        .map_err(|e| ClientError::Codec(e.to_string()))?;
         self.client
             .do_json(
                 Method::POST,
@@ -1777,9 +1789,9 @@ impl QueuesClient {
         let body = serde_json::to_vec(&payload).map_err(|e| ClientError::Codec(e.to_string()))?;
         let mut h = HeaderMap::new();
         let key = opts.idempotency_key.unwrap_or_else(random_uuid_v4);
-        if let Ok(v) = HeaderValue::from_str(&key) {
-            h.insert("idempotency-key", v);
-        }
+        let header_val = HeaderValue::from_str(&key)
+            .map_err(|e| ClientError::Codec(format!("invalid idempotency-key header: {e}")))?;
+        h.insert("idempotency-key", header_val);
         let (res, _) = self
             .client
             .request_raw(
@@ -1837,6 +1849,19 @@ impl QueueHandle {
             scope: self.scope.clone(),
         }
         .enqueue_with(&self.name, messages, opts)
+        .await
+    }
+
+    pub async fn advance(
+        &self,
+        past_chunk: u64,
+        apply: bool,
+    ) -> Result<QueueAdvanceAck, ClientError> {
+        QueuesClient {
+            client: self.client.clone(),
+            scope: self.scope.clone(),
+        }
+        .advance(&self.name, past_chunk, apply)
         .await
     }
 }

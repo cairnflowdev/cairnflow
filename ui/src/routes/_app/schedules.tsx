@@ -37,6 +37,9 @@ type Schedule = components["schemas"]["Schedule"];
 /** Unique row key: scoped schedules can share a name across different scopes. */
 const scheduleRowKey = (s: Schedule) => (s.scope ? `${s.scope}:${s.name}` : s.name);
 
+/** Human-facing display & confirmation label, disambiguating scoped schedules. */
+const scheduleLabel = (s: Schedule) => (s.scope ? `${s.scope}/${s.name}` : s.name);
+
 /** Most recent run — `last` has at most 10 entries, newest last. */
 const latest = (s: Schedule) => s.last.at(-1);
 
@@ -75,10 +78,9 @@ function Schedules() {
         : ok(rest.POST("/schedules/{name}/pause", { params: { path: { name: s.name } } }));
     },
     onSuccess: async (s) => {
+      const label = scheduleLabel(s);
       toast.add({
-        title: s.paused
-          ? m.schedule_paused({ name: s.name })
-          : m.schedule_resumed({ name: s.name }),
+        title: s.paused ? m.schedule_paused({ name: label }) : m.schedule_resumed({ name: label }),
       });
       await done();
     },
@@ -108,10 +110,10 @@ function Schedules() {
       setConfirm(null);
       await done();
       if (c.kind === "trigger" && out && "id" in out && "created" in out) {
-        toast.add({ title: m.schedule_triggered({ name: c.s.name }) });
+        toast.add({ title: m.schedule_triggered({ name: scheduleLabel(c.s) }) });
         await navigate({ to: "/invocations/$id", params: { id: out.id } });
       } else {
-        toast.add({ title: m.schedule_deleted({ name: c.s.name }) });
+        toast.add({ title: m.schedule_deleted({ name: scheduleLabel(c.s) }) });
       }
     },
   });
@@ -232,7 +234,7 @@ function Schedules() {
                               {m.schedule_edit_short()}
                             </RowButton>
                             <RowDelete
-                              label={`${m.schedule_delete()} ${s.name}`}
+                              label={`${m.schedule_delete()} ${scheduleLabel(s)}`}
                               title={m.schedule_delete()}
                               onClick={() => setConfirm({ kind: "delete", s })}
                             />
@@ -265,12 +267,12 @@ function Schedules() {
           title={confirm.kind === "trigger" ? m.schedule_trigger() : m.schedule_delete()}
           description={
             confirm.kind === "trigger"
-              ? m.schedule_trigger_body({ name: confirm.s.name })
-              : m.schedule_delete_body({ name: confirm.s.name })
+              ? m.schedule_trigger_body({ name: scheduleLabel(confirm.s) })
+              : m.schedule_delete_body({ name: scheduleLabel(confirm.s) })
           }
           confirmLabel={confirm.kind === "trigger" ? m.schedule_trigger() : m.schedule_delete()}
           destructive={confirm.kind === "delete"}
-          typeToConfirm={confirm.kind === "delete" ? confirm.s.name : undefined}
+          typeToConfirm={confirm.kind === "delete" ? scheduleLabel(confirm.s) : undefined}
           busy={act.isPending}
           error={act.isError ? actionError(act.error) : null}
           onConfirm={() => act.mutate(confirm)}

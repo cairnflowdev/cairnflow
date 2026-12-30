@@ -16,6 +16,41 @@ from typing import Any
 from .errors import TerminalError
 
 
+def _contains_cairn_hook(value: Any) -> bool:
+    if callable(getattr(value, "_cairn_to_json", None)):
+        return True
+    if isinstance(value, dict):
+        return any(_contains_cairn_hook(v) for v in value.values())
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return any(_contains_cairn_hook(v) for v in value)
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return any(_contains_cairn_hook(getattr(value, f.name)) for f in dataclasses.fields(value))
+    fields = getattr(type(value), "model_fields", None)
+    if isinstance(fields, dict):
+        extra = getattr(value, "model_extra", None) or {}
+        return any(_contains_cairn_hook(getattr(value, k)) for k in fields) or any(
+            _contains_cairn_hook(v) for v in extra.values()
+        )
+    return False
+
+
+def _dump_pydantic(value: Any, dump: Any) -> Any:
+    fields = getattr(type(value), "model_fields", None)
+    if isinstance(fields, dict) and _contains_cairn_hook(value):
+        out: dict[str, Any] = {}
+        for k in fields:
+            fv = getattr(value, k)
+            if _contains_cairn_hook(fv):
+                out[k] = _to_plain(fv)
+            else:
+                out[k] = _to_plain(dump(mode="json", include={k})[k])
+        extra = getattr(value, "model_extra", None) or {}
+        for k, fv in extra.items():
+            out[k] = _to_plain(fv)
+        return out
+    return _to_plain(dump(mode="json"))
+
+
 def _to_plain(value: Any) -> Any:
     to_cairn = getattr(value, "_cairn_to_json", None)
     if callable(to_cairn):
@@ -26,7 +61,7 @@ def _to_plain(value: Any) -> Any:
         return [_to_plain(v) for v in value]
     dump = getattr(value, "model_dump", None)
     if callable(dump):  # Pydantic v2
-        return _to_plain(dump(mode="json"))
+        return _dump_pydantic(value, dump)
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         return {f.name: _to_plain(getattr(value, f.name)) for f in dataclasses.fields(value)}
     if isinstance(value, (set, frozenset, tuple)):
@@ -40,7 +75,7 @@ def _default(value: Any) -> Any:
         return to_cairn()
     dump = getattr(value, "model_dump", None)
     if callable(dump):  # Pydantic v2
-        return _to_plain(dump(mode="json"))
+        return _dump_pydantic(value, dump)
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         return {f.name: _to_plain(getattr(value, f.name)) for f in dataclasses.fields(value)}
     if isinstance(value, (set, frozenset, tuple)):

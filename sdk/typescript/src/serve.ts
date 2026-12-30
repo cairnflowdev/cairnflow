@@ -730,6 +730,9 @@ export function serve(opts: ServeOptions): Promise<Endpoint> {
   if (h2 !== undefined) {
     h2.on("session", (session: ServerHttp2Session) => {
       h2Sessions.add(session);
+      session.setTimeout(h1.keepAliveTimeout, () => {
+        if (!session.destroyed && !session.closed) session.close();
+      });
       session.on("close", () => h2Sessions.delete(session));
     });
     attachH2(h2, core, mode, usedTokens);

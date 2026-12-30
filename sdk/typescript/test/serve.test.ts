@@ -662,3 +662,9 @@ test("close() sends GOAWAY to an idle h2c session and resolves without waiting f
     client.destroy();
   }
 });
+
+test("root entrypoint re-exports Suspend for catch-block rethrow", async () => {
+  const root = await import("../src/index.ts");
+  assert.equal(typeof root.Suspend, "function");
+  assert.equal(root.Suspend.name, "Suspend");
+});
