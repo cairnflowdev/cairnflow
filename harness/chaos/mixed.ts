@@ -352,9 +352,10 @@ async function dataUpgradeChecks() {
   }
 }
 
-/** Gate steps of `lease/quiet` and `calls/placement` (`cairn_store::migrate`). */
+/** Gate steps of `lease/quiet`, `calls/placement`, and `manifest/envelope` (`cairn_store::migrate`). */
 const QUIET_LEASE = 3;
 const CALL_PLACEMENT = 5;
+const MANIFEST_ENVELOPE = 19;
 
 async function runCtl(args: string[]): Promise<{ code: number | null; out: string }> {
   const ctl = spawn(CTL, ["--main-store", STORE!, ...args], { env: process.env, stdio: ["ignore", "pipe", "pipe"] });
@@ -418,7 +419,11 @@ async function main() {
       const seq = sent++;
       const tag = `mixed-${seq}`;
       try {
-        const r = await cfetch(`/invoke/MixedService/work`, { method: "POST", body: JSON.stringify({ tag, seq }) }, 20_000);
+        const r = await cfetch(
+          `/invoke/MixedService/work`,
+          { method: "POST", headers: { "Idempotency-Key": tag }, body: JSON.stringify({ tag, seq }) },
+          20_000,
+        );
         if (r.ok || r.status === 202) {
           const body = (await r.json()) as { id?: string };
           if (body.id) acked.set(body.id, { seq, tag });
@@ -457,7 +462,7 @@ async function main() {
   // stop loudly on.
   const dataUpgrade = version > oldKnows;
   console.log(`  old binary knows=${oldKnows}, new knows=${knows}: ${dataUpgrade ? "new data step" : "gate steps differ only"}`);
-  if (CTL && existsSync(CTL) && !sameLedger) {
+  if (CTL && existsSync(CTL) && !sameLedger && oldKnows < CALL_PLACEMENT) {
     // The call gate cannot be turned on while a session of a binary that does not know the last
     // gate step remains. An old binary that knows `calls/prefix` formed a cluster with the batching
     // gate already on: compare with the state before the command, and `calls/placement` must still
@@ -473,6 +478,19 @@ async function main() {
       fail(`enable-call-prefix while old nodes remain must refuse and write nothing: exit ${code}, ${JSON.stringify(after)}\n${out.slice(0, 600)}`);
     } else {
       console.log(`  enable-call-prefix refused while old nodes remain ✓`);
+    }
+  }
+  if (CTL && existsSync(CTL) && !sameLedger && oldKnows < MANIFEST_ENVELOPE && cv.manifestEnvelope === false) {
+    const { code, out } = await runCtl(["cluster", "enable-manifest-envelope", "--apply"]);
+    const after = await clusterVersion();
+    if (
+      code !== 3 ||
+      after.manifestEnvelope !== false ||
+      after.minBinary !== cv.minBinary
+    ) {
+      fail(`enable-manifest-envelope while old nodes remain must refuse and write nothing: exit ${code}, ${JSON.stringify(after)}\n${out.slice(0, 600)}`);
+    } else {
+      console.log(`  enable-manifest-envelope refused while old nodes remain ✓`);
     }
   }
   if (dataUpgrade) await dataUpgradeChecks();
@@ -519,6 +537,21 @@ async function main() {
     await splitThenMerge("phase 3c (batching gate)");
     await sleep((PHASE_S * 1000) / 2);
     await allLed("after enabling the batching gate");
+
+    if (oldKnows < MANIFEST_ENVELOPE && knows >= MANIFEST_ENVELOPE) {
+      console.log(`\n── phase 3d: cairn-ctl cluster enable-manifest-envelope`);
+      const envOn = await runCtl(["cluster", "enable-manifest-envelope", "--apply"]);
+      if (envOn.code !== 0) fail(`enable-manifest-envelope exited ${envOn.code}: ${envOn.out.slice(0, 600)}`);
+      else console.log(`  ${envOn.out.trim().split("\n")[0]}`);
+      const cve = await clusterVersion();
+      if (cve.manifestEnvelope !== true || cve.minBinary < MANIFEST_ENVELOPE) {
+        fail(`manifest/envelope gate not on: ${JSON.stringify(cve)}`);
+      }
+      await oldBinaryRefused("old-after-manifest-envelope", "after enabling the manifest/envelope gate");
+      await splitThenMerge("phase 3d (manifest/envelope gate)");
+      await sleep((PHASE_S * 1000) / 2);
+      await allLed("after enabling the manifest/envelope gate");
+    }
   }
 
   // ── Verdict.
