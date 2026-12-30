@@ -1538,6 +1538,43 @@ async fn purge_objects_in_place_rejects_foreign_subject_path() -> Result<()> {
         "purge_objects_in_place must reject path outside root, got {err2:?}"
     );
     ensure!(store.head(&outside).await.is_ok());
+
+    // Subject::Value and Subject::QueueChunk must match exact single-object paths, not
+    // sibling segments/chunks under the same owner or queue.
+    let inv_owner = cairn_store::value::Owner::of_invocation(&[0xaa; 24]);
+    let val_subj = Subject::Value(cairn_store::value::Segment {
+        tenant: "acme".into(),
+        pk: cairn_store::PartitionKey(0x1234),
+        owner: inv_owner.clone(),
+        sha: [0x11; 32],
+        gen: 1,
+    });
+    assert!(val_subj.allows_rel(&format!(
+        "values/acme/0000000000001234/{}/{}-0000000000000001",
+        inv_owner.hex(),
+        "11".repeat(32)
+    )));
+    assert!(!val_subj.allows_rel(&format!(
+        "values/acme/0000000000001234/{}/{}-0000000000000002",
+        inv_owner.hex(),
+        "11".repeat(32)
+    )));
+
+    let qc_subj = Subject::QueueChunk(cairn_store::queue_chunk::QueueChunkRef {
+        tenant: "acme".into(),
+        pk: cairn_store::PartitionKey(0x5678),
+        queue_id: [0xbb; 24],
+        epoch: 2,
+        chunk_gen: 7,
+    });
+    assert!(qc_subj.allows_rel(&format!(
+        "queues/acme/0000000000005678/{}/0000000000000002/0000000000000007",
+        "bb".repeat(24)
+    )));
+    assert!(!qc_subj.allows_rel(&format!(
+        "queues/acme/0000000000005678/{}/0000000000000002/0000000000000008",
+        "bb".repeat(24)
+    )));
     Ok(())
 }
 

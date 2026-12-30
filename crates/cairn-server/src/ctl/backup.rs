@@ -727,19 +727,27 @@ impl Ctl {
             }
         }
         // Step 4, even on failure: remove what we set. On failure, let it expire.
-        let env_on = cairn_store::migrate::read_cluster_version(main.store(), main.prefix())
-            .await
-            .ok()
-            .flatten()
-            .is_some_and(|(cv, _)| cv.manifest_envelope_on());
-        let drop_stores = self.stores.with_manifest_envelope(env_on);
-        for (range, cp) in &checkpoints {
-            if let Err(e) = drop_stores.backup_drop_checkpoint(*range, cp).await {
+        let env_on = match cairn_store::migrate::read_cluster_version(main.store(), main.prefix()).await
+        {
+            Ok(Some((cv, _))) => Some(cv.manifest_envelope_on()),
+            Ok(None) => Some(false),
+            Err(e) => {
                 warnings.push(format!(
-                    "range {range}: cannot remove checkpoint {} ({e}) — it expires on its own \
-                     after {:?}",
-                    cp.id, BACKUP_CHECKPOINT_LIFETIME
+                    "cannot read cluster-version before dropping backup checkpoints ({e}) — leaving them to expire"
                 ));
+                None
+            }
+        };
+        if let Some(env_on) = env_on {
+            let drop_stores = self.stores.with_manifest_envelope(env_on);
+            for (range, cp) in &checkpoints {
+                if let Err(e) = drop_stores.backup_drop_checkpoint(*range, cp).await {
+                    warnings.push(format!(
+                        "range {range}: cannot remove checkpoint {} ({e}) — it expires on its own \
+                         after {:?}",
+                        cp.id, BACKUP_CHECKPOINT_LIFETIME
+                    ));
+                }
             }
         }
         // Stop renewing before removing: a renewal after the removal would set it again.
@@ -820,9 +828,7 @@ impl Ctl {
         // checkpoints of such a child leave the copy.
         let never_committed = |c: cairn_store::PartitionId| !table.contains(c);
         let env_on = cairn_store::migrate::read_cluster_version(main.store(), main.prefix())
-            .await
-            .ok()
-            .flatten()
+            .await?
             .is_some_and(|(cv, _)| cv.manifest_envelope_on());
         let backup_stores = self.stores.with_manifest_envelope(env_on);
         for r in table.partitions() {

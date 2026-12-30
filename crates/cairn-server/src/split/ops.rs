@@ -320,9 +320,7 @@ impl RangeOps {
             self.stores.main().store(),
             self.stores.main().prefix(),
         )
-        .await
-        .ok()
-        .flatten()
+        .await?
         .is_some_and(|(cv, _)| cv.manifest_envelope_on());
         let mstores = self.stores.with_manifest_envelope(env_on);
         mstores

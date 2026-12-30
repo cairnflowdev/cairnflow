@@ -279,4 +279,54 @@ async fn same_partition_one_way_send_does_not_double_bill_input_surplus() {
     bucket.flush();
     // Only the base 1 creation unit should be billed — NOT 1 + surplus(128 KiB) = 2.
     assert_eq!(units(t), 1);
+
+    // Cross-range schedule (`drop_inbound: Some`, `sender: None`, `queue_fire: None`)
+    // MUST still bill input surplus once (1 base + 1 surplus = 2).
+    let t_sched = "units-xrange-sched";
+    let sched_id = fresh_id();
+    e.create(
+        sched_id,
+        &target(t_sched),
+        CreateOptions {
+            drop_inbound: Some(cairn_engine::InboundKey {
+                seq: 1,
+                owner: PartitionKey(0),
+                kind: cairn_store::keys::InboundKind::StartCall,
+                id: sched_id,
+                completion_id: 0,
+            }),
+            ..CreateOptions::default()
+        },
+        StartParams::default(),
+        Bytes::from(vec![b'b'; 128 * 1024]),
+    )
+    .await
+    .unwrap();
+    bucket.flush();
+    assert_eq!(units(t_sched), 2, "cross-range schedule must bill surplus once");
+
+    // Same-range queue fire (`queue_fire: Some`, `drop_inbound: None`) already billed
+    // payload surplus at enqueue and MUST NOT double-bill on child create (only 1 base).
+    let t_queue = "units-samerange-queue";
+    let q_id = fresh_id();
+    e.create(
+        q_id,
+        &target(t_queue),
+        CreateOptions {
+            queue_fire: Some(cairn_engine::QueueStamp {
+                name: "q",
+                seq: "1",
+                origin: None,
+                user_headers: &[],
+                commit: None,
+            }),
+            ..CreateOptions::default()
+        },
+        StartParams::default(),
+        Bytes::from(vec![b'c'; 128 * 1024]),
+    )
+    .await
+    .unwrap();
+    bucket.flush();
+    assert_eq!(units(t_queue), 1, "same-range queue fire must not double-bill surplus");
 }

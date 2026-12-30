@@ -2265,9 +2265,9 @@ fn print_help() {
          always run. A turn always runs when nothing else holds the budget.\n\
          --memory-budget SIZE|auto (CAIRNFLOW_MEMORY_BUDGET) unified node RAM budget\n\
          (e.g. 1GiB, 4GiB, or auto = 70% of container/host RAM; min 128MiB). Splits\n\
-         the budget across the shared block/meta cache (40%), replay budget (20%),\n\
+         the budget across the shared block/meta cache (32%), replay budget (20%),\n\
          streams (10%), artifact cache (10%), value cache (10%), queue cache (5%),\n\
-         and unflushed memtables (5%), and scales default --max-concurrent-turns\n\
+         and unflushed memtables (13%), and scales default --max-concurrent-turns\n\
          (32 <= 1.5GiB, 64 < 4GiB, 128 < 8GiB, 256 >= 8GiB) unless explicitly set.\n\
          \n\
          --queue-wait-ms N     limit on waiting for a slot in the queue; when it runs\n\

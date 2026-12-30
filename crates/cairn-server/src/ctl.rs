@@ -3576,9 +3576,7 @@ impl Ctl {
             audit: None,
         };
         let env_on = migrate::read_cluster_version(main.store(), main.prefix())
-            .await
-            .ok()
-            .flatten()
+            .await?
             .is_some_and(|(cv, _)| cv.manifest_envelope_on());
         let src_stores = self.stores.with_manifest_envelope(env_on);
         let dst = dst.with_manifest_envelope(env_on);

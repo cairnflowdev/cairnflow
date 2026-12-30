@@ -167,18 +167,26 @@ impl Subject {
                     rel == base.as_ref()
                 }
             }
-            Subject::Value(s) => rel.starts_with(&format!(
-                "values/{}/{:016x}/{}/",
-                s.tenant,
-                s.pk.0,
-                s.owner.hex()
-            )),
-            Subject::QueueChunk(c) => rel.starts_with(&format!(
-                "queues/{}/{:016x}/{}/",
-                c.tenant,
-                c.pk.0,
-                crate::ids::id_hex(&c.queue_id)
-            )),
+            Subject::Value(s) => {
+                rel == format!(
+                    "values/{}/{:016x}/{}/{}-{:016x}",
+                    s.tenant,
+                    s.pk.0,
+                    s.owner.hex(),
+                    crate::artifact::sha_hex(&s.sha),
+                    s.gen
+                )
+            }
+            Subject::QueueChunk(c) => {
+                rel == format!(
+                    "queues/{}/{:016x}/{}/{:016x}/{:016x}",
+                    c.tenant,
+                    c.pk.0,
+                    crate::ids::id_hex(&c.queue_id),
+                    c.epoch,
+                    c.chunk_gen
+                )
+            }
         }
     }
 }

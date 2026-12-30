@@ -457,14 +457,19 @@ impl Lineage {
                     continue;
                 }
             }
-            let env_on = cairn_store::migrate::read_cluster_version(
+            let env_on = match cairn_store::migrate::read_cluster_version(
                 self.stores.main().store(),
                 self.stores.main().prefix(),
             )
             .await
-            .ok()
-            .flatten()
-            .is_some_and(|(cv, _)| cv.manifest_envelope_on());
+            {
+                Ok(Some((cv, _))) => cv.manifest_envelope_on(),
+                Ok(None) => false,
+                Err(e) => {
+                    tracing::debug!(range, error = %e, "lineage: cannot read cluster-version before detach — next tick");
+                    continue;
+                }
+            };
             if let Err(e) = self
                 .stores
                 .with_manifest_envelope(env_on)

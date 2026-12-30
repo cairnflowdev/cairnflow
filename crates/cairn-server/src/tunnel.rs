@@ -953,17 +953,97 @@ impl TunnelPool {
         out
     }
 
+    /// Discovers all peer HTTP base addresses from both `RoutingTable` and live cluster
+    /// membership (including 0-range peers), excluding this node's own address.
+    pub async fn discover_peer_addrs(&self) -> Vec<String> {
+        let Some(cluster) = self.inner.cluster.read().unwrap().clone() else {
+            return Vec::new();
+        };
+        Self::collect_peer_addrs(&cluster).await
+    }
+
+    async fn collect_peer_addrs(cluster: &PeerCluster) -> Vec<String> {
+        let mut peer_addrs: BTreeSet<String> = BTreeSet::new();
+        for (_, leader) in cluster.routing.snapshot() {
+            if leader.node_id == cluster.node_id {
+                continue;
+            }
+            if let Some(addr) = leader.address {
+                let norm = addr.trim_end_matches('/').to_string();
+                if !norm.is_empty() && norm != cluster.self_addr {
+                    peer_addrs.insert(norm);
+                }
+            }
+        }
+        let members = cluster.session.membership();
+        let member_addrs = tokio::time::timeout(PEER_QUERY_TIMEOUT, members.discover_peers())
+            .await
+            .unwrap_or_else(|_| members.peer_addresses());
+        for addr in member_addrs {
+            let norm = addr.trim_end_matches('/').to_string();
+            if !norm.is_empty() && norm != cluster.self_addr {
+                peer_addrs.insert(norm);
+            }
+        }
+        peer_addrs.into_iter().collect()
+    }
+
+    /// Fans out `GET /internal/pull/workers/details?tenant=<tenant>` to every discovered
+    /// peer (including 0-range peers). Returns `(workers, missing_peer_addrs)`.
+    pub async fn cluster_worker_details(
+        &self,
+        tenant: &str,
+    ) -> (Vec<PullWorkerDetail>, Vec<String>) {
+        let Some(cluster) = self.inner.cluster.read().unwrap().clone() else {
+            return (Vec::new(), Vec::new());
+        };
+        let peers = Self::collect_peer_addrs(&cluster).await;
+        if peers.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let asks = peers.into_iter().map(|addr| {
+            let http = cluster.http.clone();
+            let secret = cluster.secret.clone();
+            let tenant = tenant.to_string();
+            async move {
+                let Ok(url) = reqwest::Url::parse_with_params(
+                    &format!("{addr}/internal/pull/workers/details"),
+                    &[("tenant", tenant.as_str())],
+                ) else {
+                    return (addr, None);
+                };
+                let req = http.get(url).timeout(PEER_QUERY_TIMEOUT);
+                match secret.send(&http, req).await {
+                    Ok(resp) if resp.status().is_success() => {
+                        match resp.json::<Vec<PullWorkerDetail>>().await {
+                            Ok(list) => (addr, Some(list)),
+                            Err(_) => (addr, None),
+                        }
+                    }
+                    _ => (addr, None),
+                }
+            }
+        });
+        let mut workers = Vec::new();
+        let mut missing = Vec::new();
+        for (addr, res) in futures::future::join_all(asks).await {
+            match res {
+                Some(list) => workers.extend(list),
+                None => missing.push(addr),
+            }
+        }
+        (workers, missing)
+    }
+
     /// Returns `true` if `(tenant, deployment_id)` has at least one live worker locally or on
-    /// any cluster peer (force-refreshes the peer map on local miss so a recently connected
-    /// worker on another node is never missed due to the 2s `PEER_CACHE_TTL`).
+    /// any cluster peer (force-refreshes the peer map on local miss and fails closed to `true`
+    /// if any peer poll errors so transient peer failures cannot trigger a silent rollback).
     pub async fn has_any_workers(&self, tenant: &str, deployment_id: &str) -> bool {
         if self.worker_count(tenant, deployment_id) > 0 {
             return true;
         }
-        !self
-            .find_peers_for_inner(tenant, deployment_id, true)
-            .await
-            .is_empty()
+        let (peers, had_error) = self.find_peers_for_inner(tenant, deployment_id, true).await;
+        had_error || !peers.is_empty()
     }
 
     /// Gracefully shuts down all connected pull workers and internal BIDI bridges, awaiting
@@ -1521,6 +1601,7 @@ impl TunnelPool {
     async fn find_peers_for(&self, tenant: &str, deployment_id: &str) -> Vec<String> {
         self.find_peers_for_inner(tenant, deployment_id, false)
             .await
+            .0
     }
 
     async fn find_peers_for_inner(
@@ -1528,9 +1609,9 @@ impl TunnelPool {
         tenant: &str,
         deployment_id: &str,
         force_refresh: bool,
-    ) -> Vec<String> {
+    ) -> (Vec<String>, bool) {
         let Some(cluster) = self.inner.cluster.read().unwrap().clone() else {
-            return Vec::new();
+            return (Vec::new(), false);
         };
         let key = (tenant.to_string(), deployment_id.to_string());
         if !force_refresh {
@@ -1539,12 +1620,15 @@ impl TunnelPool {
                 .fetched_at
                 .is_some_and(|t| t.elapsed() < PEER_CACHE_TTL)
             {
-                return cache
-                    .by_deployment
-                    .get(&key)
-                    .cloned()
-                    .map(|v| self.rotate_peers(v))
-                    .unwrap_or_default();
+                return (
+                    cache
+                        .by_deployment
+                        .get(&key)
+                        .cloned()
+                        .map(|v| self.rotate_peers(v))
+                        .unwrap_or_default(),
+                    false,
+                );
             }
         }
 
@@ -1556,45 +1640,27 @@ impl TunnelPool {
                 .fetched_at
                 .is_some_and(|t| t.elapsed() < PEER_CACHE_TTL)
             {
-                return cache
-                    .by_deployment
-                    .get(&key)
-                    .cloned()
-                    .map(|v| self.rotate_peers(v))
-                    .unwrap_or_default();
+                return (
+                    cache
+                        .by_deployment
+                        .get(&key)
+                        .cloned()
+                        .map(|v| self.rotate_peers(v))
+                        .unwrap_or_default(),
+                    false,
+                );
             }
         }
 
         // Union peers from RoutingTable AND live cluster membership so nodes leading 0 ranges
         // are always discovered.
-        let mut peer_addrs: BTreeSet<String> = BTreeSet::new();
-        for (_, leader) in cluster.routing.snapshot() {
-            if leader.node_id == cluster.node_id {
-                continue;
-            }
-            if let Some(addr) = leader.address {
-                let norm = addr.trim_end_matches('/').to_string();
-                if !norm.is_empty() && norm != cluster.self_addr {
-                    peer_addrs.insert(norm);
-                }
-            }
-        }
-        let members = cluster.session.membership();
-        let member_addrs = tokio::time::timeout(PEER_QUERY_TIMEOUT, members.discover_peers())
-            .await
-            .unwrap_or_else(|_| members.peer_addresses());
-        for addr in member_addrs {
-            let norm = addr.trim_end_matches('/').to_string();
-            if !norm.is_empty() && norm != cluster.self_addr {
-                peer_addrs.insert(norm);
-            }
-        }
+        let peer_addrs = Self::collect_peer_addrs(&cluster).await;
 
         if peer_addrs.is_empty() {
             let mut cache = cluster.cache.lock().unwrap();
             cache.fetched_at = Some(tokio::time::Instant::now());
             cache.by_deployment.clear();
-            return Vec::new();
+            return (Vec::new(), false);
         }
 
         let asks = peer_addrs.into_iter().map(|addr| {
@@ -1605,27 +1671,32 @@ impl TunnelPool {
                 let req = http.get(&url).timeout(PEER_QUERY_TIMEOUT);
                 match secret.send(&http, req).await {
                     Ok(resp) if resp.status().is_success() => {
-                        let list = resp
-                            .json::<Vec<PullWorkerSummary>>()
-                            .await
-                            .unwrap_or_default();
-                        (addr, list)
+                        match resp.json::<Vec<PullWorkerSummary>>().await {
+                            Ok(list) => (addr, Ok(list)),
+                            Err(_) => (addr, Err(())),
+                        }
                     }
-                    _ => (addr, Vec::new()),
+                    _ => (addr, Err(())),
                 }
             }
         });
         let results = futures::future::join_all(asks).await;
 
         let mut next_map: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
-        for (addr, list) in results {
-            for item in list {
-                if item.workers > 0 {
-                    next_map
-                        .entry((item.tenant, item.deployment_id))
-                        .or_default()
-                        .push(addr.clone());
+        let mut had_error = false;
+        for (addr, res) in results {
+            match res {
+                Ok(list) => {
+                    for item in list {
+                        if item.workers > 0 {
+                            next_map
+                                .entry((item.tenant, item.deployment_id))
+                                .or_default()
+                                .push(addr.clone());
+                        }
+                    }
                 }
+                Err(()) => had_error = true,
             }
         }
         let found = next_map
@@ -1638,7 +1709,7 @@ impl TunnelPool {
             cache.fetched_at = Some(tokio::time::Instant::now());
             cache.by_deployment = next_map;
         }
-        found
+        (found, had_error)
     }
 
     #[allow(clippy::too_many_arguments)]
