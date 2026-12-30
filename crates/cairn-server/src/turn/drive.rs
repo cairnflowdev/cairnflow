@@ -485,8 +485,10 @@ async fn throttled(
         Some(crate::flow::ResourceKind::Rate(_) | crate::flow::ResourceKind::Tenant(_)) => "rate",
         _ => "concurrency",
     };
-    crate::metrics::invoke_throttled_by_reason(reason);
-    Ok(InvokeOutcome::Throttled { retry_after_ms })
+    Ok(InvokeOutcome::Throttled {
+        retry_after_ms,
+        reason,
+    })
 }
 
 /// [`drive`] for the **client** path: report early, then wait as long as it takes.
@@ -558,9 +560,9 @@ pub(super) async fn drive_client_untraced<'c>(
                             ) => "rate",
                             _ => "concurrency",
                         };
-                        crate::metrics::invoke_throttled_by_reason(reason);
                         InvokeOutcome::Throttled {
                             retry_after_ms: throttle_ms(ctx, &slot),
+                            reason,
                         }
                     }
                     lc::drain::EarlyReply::Waiting => InvokeOutcome::Waiting,

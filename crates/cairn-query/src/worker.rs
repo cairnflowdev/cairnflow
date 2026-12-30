@@ -555,7 +555,15 @@ mod linux {
             );
             if fd < 0 {
                 let err = std::io::Error::last_os_error();
-                if matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EOPNOTSUPP)) {
+                if matches!(
+                    err.raw_os_error(),
+                    Some(libc::ENOSYS | libc::EOPNOTSUPP | libc::EPERM)
+                ) {
+                    if err.raw_os_error() == Some(libc::EPERM) {
+                        eprintln!(
+                            "cairn-query-worker: landlock_create_ruleset returned EPERM; falling back to seccomp"
+                        );
+                    }
                     LANDLOCK_INSTALLED.store(true, Ordering::Relaxed);
                     return Ok(());
                 }

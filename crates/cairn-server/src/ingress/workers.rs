@@ -10,8 +10,9 @@ use {
         DEFAULT_MAX_CONCURRENCY, INTERNAL_BIDI_OPENING_CHUNKED, INTERNAL_BIDI_OPENING_END,
         INTERNAL_BIDI_OPENING_HEADER, INTERNAL_PULL_PROXY_ERR_HEADER,
         INTERNAL_PULL_PROXY_ERR_TOO_LARGE, INTERNAL_PULL_PROXY_ERR_TRANSPORT,
-        MAX_WORKER_CONCURRENCY, PULL_SUBPROTOCOL, WS_CLOSE_CONFLICT, WS_CLOSE_GOING_AWAY,
-        WS_CLOSE_KEY_REVOKED, WS_CLOSE_TENANT_FORBIDDEN, WS_MAX_FRAME_SIZE, WS_MAX_MESSAGE_SIZE,
+        MAX_WORKER_CONCURRENCY, PULL_SUBPROTOCOL, WS_CLOSE_CONFLICT, WS_CLOSE_DEPLOYMENT_DELETED,
+        WS_CLOSE_GOING_AWAY, WS_CLOSE_KEY_REVOKED, WS_CLOSE_TENANT_FORBIDDEN, WS_MAX_FRAME_SIZE,
+        WS_MAX_MESSAGE_SIZE,
         WS_MAX_WRITE_BUFFER_SIZE,
     },
     axum::{
@@ -358,6 +359,53 @@ async fn run_worker_session(
     let guard = st
         .tunnels
         .register_worker(tenant.as_str(), &deployment_id, Arc::clone(&worker));
+
+    // Close the handshake -> register_worker race: re-verify key validity, tenant state,
+    // and deployment existence immediately after registering so a revocation/suspension/
+    // deletion that landed mid-handshake cannot leave an active tunnel behind.
+    let mid_handshake_close: Option<CloseReason> = match st.auth.check_live(&req_headers, &req_ext)
+    {
+        crate::auth::LiveAuthStatus::KeyRevoked => Some(CloseReason {
+            code: WS_CLOSE_KEY_REVOKED,
+            reason: "key_revoked",
+        }),
+        crate::auth::LiveAuthStatus::RegistryStale => Some(CloseReason {
+            code: WS_CLOSE_GOING_AWAY,
+            reason: "registry_stale",
+        }),
+        crate::auth::LiveAuthStatus::TenantForbidden => Some(CloseReason {
+            code: WS_CLOSE_TENANT_FORBIDDEN,
+            reason: "tenant_suspended",
+        }),
+        crate::auth::LiveAuthStatus::Valid => {
+            if st
+                .tenant_settings
+                .as_ref()
+                .is_some_and(|s| s.flags(&tenant).state().refuses_turns())
+            {
+                Some(CloseReason {
+                    code: WS_CLOSE_TENANT_FORBIDDEN,
+                    reason: "tenant_suspended",
+                })
+            } else if !st.registry.contains(&deployment_id) {
+                Some(CloseReason {
+                    code: WS_CLOSE_DEPLOYMENT_DELETED,
+                    reason: "deployment_deleted",
+                })
+            } else {
+                None
+            }
+        }
+    };
+    if let Some(reason) = mid_handshake_close {
+        drop(guard);
+        worker.evict(reason);
+        if let Some(h) = driver.take() {
+            let _ = tokio::time::timeout(WORKER_SHUTDOWN_DRIVER_GRACE, h).await;
+        }
+        return;
+    }
+
     tracing::info!(
         tenant = %tenant,
         pool = %pool,
@@ -397,31 +445,31 @@ async fn run_worker_session(
                 return;
             }
             _ = heartbeat.tick() => {
-                if !st.auth.still_valid(&req_headers, &req_ext) {
-                    drop(guard);
-                    worker.evict(CloseReason {
+                let close_reason = match st.auth.check_live(&req_headers, &req_ext) {
+                    crate::auth::LiveAuthStatus::KeyRevoked => Some(CloseReason {
                         code: WS_CLOSE_KEY_REVOKED,
                         reason: "key_revoked",
-                    });
-                    if tokio::time::timeout(WORKER_SHUTDOWN_DRIVER_GRACE, &mut handle)
-                        .await
-                        .is_err()
-                    {
-                        handle.abort();
-                        let _ = handle.await;
-                    }
-                    return;
-                }
-                let tenant_forbidden = st
-                    .tenant_settings
-                    .as_ref()
-                    .is_some_and(|s| s.flags(&tenant).state().refuses_turns());
-                if tenant_forbidden {
-                    drop(guard);
-                    worker.evict(CloseReason {
+                    }),
+                    crate::auth::LiveAuthStatus::RegistryStale => Some(CloseReason {
+                        code: WS_CLOSE_GOING_AWAY,
+                        reason: "registry_stale",
+                    }),
+                    crate::auth::LiveAuthStatus::TenantForbidden => Some(CloseReason {
                         code: WS_CLOSE_TENANT_FORBIDDEN,
                         reason: "tenant_suspended",
-                    });
+                    }),
+                    crate::auth::LiveAuthStatus::Valid => st
+                        .tenant_settings
+                        .as_ref()
+                        .is_some_and(|s| s.flags(&tenant).state().refuses_turns())
+                        .then_some(CloseReason {
+                            code: WS_CLOSE_TENANT_FORBIDDEN,
+                            reason: "tenant_suspended",
+                        }),
+                };
+                if let Some(reason) = close_reason {
+                    drop(guard);
+                    worker.evict(reason);
                     if tokio::time::timeout(WORKER_SHUTDOWN_DRIVER_GRACE, &mut handle)
                         .await
                         .is_err()
@@ -532,13 +580,11 @@ async fn hydrate_pull_revisions_from_bucket(
             ids.insert(id.clone());
         }
     }
-    // Hydrate every deployment belonging to `tenant` so older pull revisions of `pull://<pool>`
-    // are also visible on peers without waiting for the next full refresh tick.
-    let all_ids = store.list_ids().await.map_err(store_error)?;
-    for (t, id) in all_ids {
-        if &t == tenant {
-            ids.insert(id);
-        }
+    // Hydrate only this tenant's deployments so older pull revisions of `pull://<pool>`
+    // are visible on peers without listing other tenants in the cluster bucket.
+    let tenant_ids = store.list_ids_for_tenant(tenant).await.map_err(store_error)?;
+    for id in tenant_ids {
+        ids.insert(id);
     }
     let want_endpoint = format!("{}{pool}", tunnel::PULL_SCHEME);
     let snapshot = st.registry.snapshot();
@@ -644,13 +690,18 @@ async fn register_or_reuse_pull_deployment(
                         }
                         Some(cur) if cur == existing_id.as_str() => {}
                         Some(cur) => {
+                            let cur_is_pull = snapshot
+                                .get(cur)
+                                .is_some_and(|d| tunnel::is_pull_endpoint(&d.endpoint));
                             if activate == ActivateMode::Force
-                                || !st.tunnels.has_any_workers(tenant.as_str(), cur).await
+                                || (cur_is_pull
+                                    && !st.tunnels.has_any_workers(tenant.as_str(), cur).await)
                             {
                                 should_promote = true;
                             } else {
-                                // Current deployment is healthy with live workers: refuse to
-                                // silently roll back; attach quietly to `existing_id`.
+                                // Current deployment is a push endpoint or a healthy pull
+                                // deployment with live workers: refuse to silently hijack or
+                                // roll back; attach quietly to `existing_id`.
                                 should_promote = false;
                                 break;
                             }
@@ -934,19 +985,33 @@ pub(super) async fn list_workers(
         missing = fanned.missing;
     }
 
-    // Compute `attachedToNonCurrent`: true iff this worker serves at least one service whose
-    // current revision is a *different* deployment that currently has 0 online workers.
+    // Compute `attachedToNonCurrent`: true iff we have a complete view (either cluster-wide
+    // with no missing peers, or a single-node cluster where local IS the whole cluster) and
+    // this worker serves at least one service whose current revision is a *different*
+    // `pull://` deployment that currently has 0 online workers.
     let online_deployments: BTreeSet<&str> =
         workers.iter().map(|w| w.deployment_id.as_str()).collect();
     let catalog = st.registry.snapshot();
+    let has_peers = st
+        .router
+        .routing
+        .snapshot()
+        .into_iter()
+        .any(|(_, leader)| Some(leader.node_id.as_str()) != st.router.node_id.as_deref());
+    let complete_view = missing.is_empty() && (cluster || !has_peers);
     let flags: Vec<bool> = workers
         .iter()
         .map(|w| {
-            w.services.iter().any(|svc| {
-                catalog
-                    .current_id(tenant.as_str(), svc)
-                    .is_some_and(|cur| cur != w.deployment_id && !online_deployments.contains(cur))
-            })
+            complete_view
+                && w.services.iter().any(|svc| {
+                    catalog.current_id(tenant.as_str(), svc).is_some_and(|cur| {
+                        cur != w.deployment_id
+                            && catalog
+                                .get(cur)
+                                .is_some_and(|d| tunnel::is_pull_endpoint(&d.endpoint))
+                            && !online_deployments.contains(cur)
+                    })
+                })
         })
         .collect();
     for (w, flag) in workers.iter_mut().zip(flags) {

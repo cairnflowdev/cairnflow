@@ -836,9 +836,9 @@ impl<S: RangeStore> Engine<S> {
             .await?;
         // Entry 0 input payload > 64 KiB bills `surplus(input_len)` here directly
         // (`Engine::create` does not go through `entry_units`), except for internal
-        // `ctx.call` / `ctx.send` child creations (`reply_to` or `drop_inbound` present),
-        // which were already billed on the caller's command entry.
-        if opts.reply_to.is_none() && opts.drop_inbound.is_none() {
+        // `ctx.call` / `ctx.send` child creations (`reply_to`, `sender`, or `drop_inbound`
+        // present), which were already billed on the caller's command entry.
+        if opts.reply_to.is_none() && opts.sender.is_none() && opts.drop_inbound.is_none() {
             let extra = cairn_store::units::surplus(input_len);
             if extra > 0 {
                 muts.meter_units(target.tenant.as_str(), extra);

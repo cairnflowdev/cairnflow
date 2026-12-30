@@ -257,7 +257,6 @@ async fn new_artifact_rows_count_by_size_once() {
 /// `reply_to` / `drop_inbound` are `None`) already billed payload surplus on the caller's
 /// command entry and must not bill `surplus(input_len)` a second time on child `create`.
 #[tokio::test]
-#[ignore = "red until Round 1B fixes"]
 async fn same_partition_one_way_send_does_not_double_bill_input_surplus() {
     let t = "units-oneway-send";
     let bucket = RangeBucket::new();

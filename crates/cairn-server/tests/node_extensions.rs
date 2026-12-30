@@ -776,7 +776,6 @@ async fn m2_4_extension_builder_exempt_audit_ingress_guard_and_registry_sync() -
 /// break in-process `/query` fetches of `sys_*` view tables (`RouterSource::get`) after
 /// the outer `POST /query` request has already passed the guard.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "red until Round 1B fixes"]
 async fn ingress_guard_does_not_break_query_sys_view_tables() -> Result<()> {
     struct RequireEdgeHeader;
     impl IngressGuard for RequireEdgeHeader {

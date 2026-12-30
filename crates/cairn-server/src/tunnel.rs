@@ -750,8 +750,8 @@ impl TunnelPool {
         if tat.len() >= WORKER_CONNECT_TAT_CAP && !tat.contains_key(tenant) {
             tat.retain(|_, v| *v > now_ms);
             if tat.len() >= WORKER_CONNECT_TAT_CAP {
-                if let Some(first) = tat.keys().next().cloned() {
-                    tat.remove(&first);
+                if let Some(oldest) = tat.iter().min_by_key(|(_, v)| **v).map(|(k, _)| k.clone()) {
+                    tat.remove(&oldest);
                 }
             }
         }
@@ -954,12 +954,16 @@ impl TunnelPool {
     }
 
     /// Returns `true` if `(tenant, deployment_id)` has at least one live worker locally or on
-    /// any cluster peer (refreshes peer map on local miss).
+    /// any cluster peer (force-refreshes the peer map on local miss so a recently connected
+    /// worker on another node is never missed due to the 2s `PEER_CACHE_TTL`).
     pub async fn has_any_workers(&self, tenant: &str, deployment_id: &str) -> bool {
         if self.worker_count(tenant, deployment_id) > 0 {
             return true;
         }
-        !self.find_peers_for(tenant, deployment_id).await.is_empty()
+        !self
+            .find_peers_for_inner(tenant, deployment_id, true)
+            .await
+            .is_empty()
     }
 
     /// Gracefully shuts down all connected pull workers and internal BIDI bridges, awaiting
@@ -1515,11 +1519,21 @@ impl TunnelPool {
     }
 
     async fn find_peers_for(&self, tenant: &str, deployment_id: &str) -> Vec<String> {
+        self.find_peers_for_inner(tenant, deployment_id, false)
+            .await
+    }
+
+    async fn find_peers_for_inner(
+        &self,
+        tenant: &str,
+        deployment_id: &str,
+        force_refresh: bool,
+    ) -> Vec<String> {
         let Some(cluster) = self.inner.cluster.read().unwrap().clone() else {
             return Vec::new();
         };
         let key = (tenant.to_string(), deployment_id.to_string());
-        {
+        if !force_refresh {
             let cache = cluster.cache.lock().unwrap();
             if cache
                 .fetched_at
@@ -1536,7 +1550,7 @@ impl TunnelPool {
 
         // Singleflight peer cache refresh so concurrent cache misses share one cluster poll.
         let _refresh_guard = cluster.refresh_lock.lock().await;
-        {
+        if !force_refresh {
             let cache = cluster.cache.lock().unwrap();
             if cache
                 .fetched_at

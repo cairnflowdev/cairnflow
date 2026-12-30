@@ -164,13 +164,15 @@ pub(super) async fn drive_one(
             // whole commit ending the turn — suspended until the reschedule
             // tick, VO lock kept, attempt count unchanged. The SDK is not called.
             lc::Then::Reply(lc::Reply::Throttled) => {
-                crate::metrics::invoke_throttled_by_reason("rate");
                 let retry_after_ms = asker
                     .view
                     .tenant_refused_ms
                     .unwrap_or(THROTTLE_RETRY_AFTER_MS);
                 return Ok(Ran::Settled {
-                    outcome: InvokeOutcome::Throttled { retry_after_ms },
+                    outcome: InvokeOutcome::Throttled {
+                        retry_after_ms,
+                        reason: "rate",
+                    },
                     plan,
                     asker: Box::new(asker),
                 });
@@ -1134,13 +1136,18 @@ impl StepMeterGuard {
     fn bump(&mut self) {
         self.steps += 1;
     }
+
+    fn flush(&mut self) {
+        if self.steps > 0 {
+            crate::metering::steps(self.tenant.as_str(), self.steps);
+            self.steps = 0;
+        }
+    }
 }
 
 impl Drop for StepMeterGuard {
     fn drop(&mut self) {
-        if self.steps > 0 {
-            crate::metering::steps(self.tenant.as_str(), self.steps);
-        }
+        self.flush();
     }
 }
 
@@ -1459,6 +1466,7 @@ pub(super) async fn drive_bidi(
                 break;
             }
         }
+        step_meter.flush();
 
         match settle_turn(&inv) {
             Step::Done(o) => return Ok(Step::Done(o)),

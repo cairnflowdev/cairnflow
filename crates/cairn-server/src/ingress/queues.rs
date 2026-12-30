@@ -1241,18 +1241,6 @@ async fn enqueue_tail(
         }
     }
 
-    // Enforce tenant-wide `max-queue-bytes=` BEFORE dispatching debounced or chunked paths
-    // so debounced queues cannot bypass the tenant byte quota.
-    if let Some(cap) = limits.max_queue_bytes {
-        if st.queue_bytes_in_use(tenant).saturating_add(raw_bytes) > cap {
-            return Err(ApiError::coded(
-                StatusCode::TOO_MANY_REQUESTS,
-                Code::QueueBytesLimit,
-                format!("tenant queue backlog bytes would exceed max-queue-bytes ({cap} bytes)"),
-            ));
-        }
-    }
-
     if is_debounced {
         let count = debounced_items.len() as u64;
         let mut expected_epoch = view.row.queue_epoch;

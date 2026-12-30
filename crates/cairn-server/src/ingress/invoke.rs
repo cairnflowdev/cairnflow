@@ -837,8 +837,12 @@ pub(super) async fn invoke_inner(
                 },
             )
         }
-        InvokeOutcome::Throttled { retry_after_ms } => {
+        InvokeOutcome::Throttled {
+            retry_after_ms,
+            reason,
+        } => {
             crate::metrics::Metrics::bump(&m.invoke_throttled);
+            crate::metrics::invoke_throttled_by_reason(reason);
             retry_after = Some(retry_after_ms);
             (
                 StatusCode::TOO_MANY_REQUESTS,

@@ -187,6 +187,7 @@ pub enum InvokeOutcome {
     /// ([`crate::ingress`]), and clients handle the two cases differently.
     Throttled {
         retry_after_ms: u64,
+        reason: &'static str,
     },
     Failed {
         code: u32,
