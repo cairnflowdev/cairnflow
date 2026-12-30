@@ -330,14 +330,20 @@ enum Pending {
     Scan {
         node: String,
         ranges: Vec<u32>,
-        /// Read budget reserved for this scan (`0` for `Serve::Local`).
+        /// Read budget reserved for this scan (`Serve::Far`) or units charged
+        /// live into `spent` (`Serve::Local`).
         grant: u64,
         /// `true` when [`cairn_query::remote::serve_shared`] already charged
         /// `spent` live during execution (`Serve::Local`).
         charged_live: bool,
-        /// Set when a `Serve::Far` scan ran with a sliced budget (`grant < total_unspent`)
-        /// so a `QueryError::Budget` can be retried once with the full recovered budget.
+        /// Set when a sliced `Serve::Far` or concurrent `Serve::Local` scan may
+        /// have hit `Budget` due to speculative `Serve::Far` reservations, so it
+        /// can be retried once exclusively once in-flight reservations settle.
         retry: Option<(usize, Scan)>,
+        /// For `Serve::Local` dispatched while `reserved == 0`, records
+        /// `far_reserve_gen` at dispatch so it only retries if a `Serve::Far`
+        /// reservation actually overlapped its execution.
+        local_start_gen: Option<u64>,
         r: Result<ScanResponse, QueryError>,
     },
     View(Result<serde_json::Value, QueryError>),
@@ -649,6 +655,7 @@ async fn converse(
     // grants so sliced local/far scans know whether an exclusive retry may recover unused
     // reservation once other in-flight scans settle.
     let mut reserved = 0u64;
+    let mut far_reserve_gen = 0u64;
     let mut inflight_far = 0usize;
     let mut inflight_local = 0usize;
     let mut exclusive_retry_id: Option<u64> = None;
@@ -694,6 +701,7 @@ async fn converse(
                     Serve::Far(remote) => {
                         spent.fetch_add(left, Ordering::Relaxed);
                         reserved = reserved.saturating_add(left);
+                        far_reserve_gen = far_reserve_gen.wrapping_add(1);
                         inflight_far += 1;
                         let req = ScanRequest {
                             v: WIRE_VERSION,
@@ -713,6 +721,7 @@ async fn converse(
                                     grant: left,
                                     charged_live: false,
                                     retry: None,
+                                    local_start_gen: None,
                                     r,
                                 },
                             )
@@ -745,6 +754,7 @@ async fn converse(
                                     grant: charged,
                                     charged_live: true,
                                     retry: None,
+                                    local_start_gen: None,
                                     r,
                                 },
                             )
@@ -800,6 +810,7 @@ async fn converse(
                 };
                 spent.fetch_add(grant, Ordering::Relaxed);
                 reserved = reserved.saturating_add(grant);
+                far_reserve_gen = far_reserve_gen.wrapping_add(1);
                 inflight_far += 1;
                 // The parent rebuilds the request: tenant, ranges, budget are the parent's.
                 let req = ScanRequest {
@@ -820,6 +831,7 @@ async fn converse(
                             grant,
                             charged_live: false,
                             retry,
+                            local_start_gen: None,
                             r,
                         },
                     )
@@ -877,9 +889,14 @@ async fn converse(
                     grant,
                     r: Err(QueryError::Budget(_)),
                     retry: Some((target, scan)),
+                    local_start_gen,
                     ..
                 } = done
                 {
+                    let overlapped_far = match local_start_gen {
+                        None => true,
+                        Some(start_gen) => reserved > 0 || far_reserve_gen != start_gen,
+                    };
                     // Check committed spend excluding still-in-flight reservations and
                     // this aborted sliced attempt's own charge (`grant` for `Serve::Far`,
                     // or `charged` live units for `Serve::Local`).
@@ -887,7 +904,7 @@ async fn converse(
                         .load(Ordering::Relaxed)
                         .saturating_sub(reserved)
                         .saturating_sub(grant);
-                    if !over_budget && committed_without_self < budget {
+                    if overlapped_far && !over_budget && committed_without_self < budget {
                         if grant > 0 {
                             spent.fetch_sub(grant, Ordering::Relaxed);
                         }
@@ -901,6 +918,7 @@ async fn converse(
                         grant: 0,
                         charged_live: false,
                         retry: None,
+                        local_start_gen: None,
                         r: Err(QueryError::Budget(format!(
                             "the query read more than {budget} units"
                         ))),
@@ -985,10 +1003,15 @@ async fn converse(
                                     retry_far.push_back((id, target as usize, req.scan));
                                     pump!();
                                 } else {
-                                    let retry = if reserved > 0 {
-                                        Some((target as usize, req.scan.clone()))
-                                    } else {
+                                    // Always attach `retry` so if a `Serve::Far` arrives
+                                    // after this local scan started and reserves the
+                                    // remaining budget (pushing `spent > budget`), this
+                                    // local scan can roll back and retry exclusively.
+                                    let retry = Some((target as usize, req.scan.clone()));
+                                    let local_start_gen = if reserved > 0 {
                                         None
+                                    } else {
+                                        Some(far_reserve_gen)
                                     };
                                     inflight_local += 1;
                                     let req = ScanRequest {
@@ -1016,6 +1039,7 @@ async fn converse(
                                                 grant: charged,
                                                 charged_live: true,
                                                 retry,
+                                                local_start_gen,
                                                 r,
                                             },
                                         )
