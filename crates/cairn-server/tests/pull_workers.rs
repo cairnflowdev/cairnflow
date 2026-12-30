@@ -1721,7 +1721,6 @@ async fn pull_worker_cap_and_reconnect_deploy_rate_isolation() -> Result<()> {
 /// current deployment is a push (`http://`/`https://`) endpoint (which naturally has zero
 /// pull workers). Only `activate=force` may replace a push deployment.
 #[tokio::test]
-#[ignore = "red until Round 1B fixes"]
 async fn pull_worker_auto_promote_does_not_hijack_push_deployment() -> Result<()> {
     within(
         Duration::from_secs(30),
@@ -1802,8 +1801,9 @@ async fn pull_worker_auto_promote_does_not_hijack_push_deployment() -> Result<()
                 .and_then(|s| s["deployment"].as_str())
                 .map(str::to_string);
             ensure!(
-                cur.as_deref() == Some(dp_push.as_str()),
-                "pull reconnect hijacked push deployment {dp_push} -> {cur:?} (pull={dp_pull:?})"
+                cur.as_deref() == Some(push_ep.url.as_str()),
+                "pull reconnect hijacked push deployment {} (id {dp_push}) -> {cur:?} (pull={dp_pull:?})",
+                push_ep.url
             );
 
             // 4. GET /workers must NOT report attachedToNonCurrent=true when current is push.

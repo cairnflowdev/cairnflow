@@ -242,6 +242,20 @@ impl DeploymentStore {
         Ok(out)
     }
 
+    /// Deployment ids of a single tenant `tenant` (LISTs only `deployments/<tenant>`).
+    pub async fn list_ids_for_tenant(&self, tenant: &TenantId) -> Result<Vec<String>> {
+        let prefix = Path::from(format!("{}/{}", self.deployments.as_ref(), tenant.as_str()));
+        let mut out = Vec::new();
+        for (parts, _) in self.list_under(&prefix).await? {
+            if let [id] = parts.as_slice() {
+                if check_id(id).is_ok() {
+                    out.push(id.clone());
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Tenants with a catalog, with the object's etag (if the store has one) — the refresh loop
     /// only GETs catalogs whose etag changed.
     pub async fn list_catalogs(&self) -> Result<Vec<(TenantId, Option<String>)>> {

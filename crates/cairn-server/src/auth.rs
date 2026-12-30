@@ -616,11 +616,13 @@ pub fn bearer_failure_limiter() -> Arc<crate::rate::KeyedLimiter<std::net::IpAdd
 }
 
 fn bearer_failures_capped(wait: std::time::Duration) -> Response {
+    let retry_after_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX).max(1);
     let mut r = (
         StatusCode::TOO_MANY_REQUESTS,
         Json(serde_json::json!({
             "error": "too many requests with an invalid API key from this address — retry after the Retry-After header",
             "code": "auth_failures_limited",
+            "retryAfterMs": retry_after_ms,
         })),
     )
         .into_response();
@@ -702,6 +704,20 @@ fn key_rate_limited(wait_ms: u64) -> Response {
     r
 }
 
+/// Marker extension attached by in-process `/query` view-table fetches (`RouterSource::get`)
+/// whose outer `POST /query` request has already passed `IngressGuard` checks.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct InternalViewCall;
+
+/// Live re-validation status for long-lived authenticated connections (e.g. pull workers).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LiveAuthStatus {
+    Valid,
+    KeyRevoked,
+    RegistryStale,
+    TenantForbidden,
+}
+
 impl Auth {
     /// The request's console session by cookie: the SSO cookie before the key cookie —
     /// the two kinds never open the same request together, whichever verifies first is
@@ -740,6 +756,35 @@ impl Auth {
             })
     }
 
+    /// Detailed live validity check for long-lived connections (e.g. pull-mode WebSocket
+    /// workers) so callers can distinguish permanent key revocation (`4401`) and tenant
+    /// suspension/deletion (`4403`) from transient key-registry staleness (`1001`).
+    pub(crate) fn check_live(
+        &self,
+        headers: &axum::http::HeaderMap,
+        ext: &axum::http::Extensions,
+    ) -> LiveAuthStatus {
+        if !self.required {
+            return LiveAuthStatus::Valid;
+        }
+        let (who, cookie) = match bearer(headers) {
+            Some(t) => (self.keys.authenticate(t), false),
+            None => (self.cookie_session(headers, ext).map(|(w, _)| w), true),
+        };
+        let Some(who) = who else {
+            return LiveAuthStatus::KeyRevoked;
+        };
+        if self.tenant_states.as_ref().is_some_and(|s| {
+            !who.may_pick_tenant() && s.snapshot().of(&who.tenant).state.refuses_access()
+        }) {
+            return LiveAuthStatus::TenantForbidden;
+        }
+        if self.stale_via(&who, cookie) {
+            return LiveAuthStatus::RegistryStale;
+        }
+        LiveAuthStatus::Valid
+    }
+
     /// Whether the request's identity (`headers`, `ext` captured at open) is **still**
     /// valid right now — for long-lived connections rechecking periodically: the key not
     /// revoked, the session not logged out, the registry still fresh, the tenant not
@@ -749,22 +794,7 @@ impl Auth {
         headers: &axum::http::HeaderMap,
         ext: &axum::http::Extensions,
     ) -> bool {
-        if !self.required {
-            return true;
-        }
-        let (who, cookie) = match bearer(headers) {
-            Some(t) => (self.keys.authenticate(t), false),
-            None => (self.cookie_session(headers, ext).map(|(w, _)| w), true),
-        };
-        let Some(who) = who else {
-            return false;
-        };
-        if self.stale_via(&who, cookie) {
-            return false;
-        }
-        !self.tenant_states.as_ref().is_some_and(|s| {
-            !who.may_pick_tenant() && s.snapshot().of(&who.tenant).state.refuses_access()
-        })
+        matches!(self.check_live(headers, ext), LiveAuthStatus::Valid)
     }
 
     /// Auth off, no key store — for hand-built routers in tests.
@@ -1011,9 +1041,13 @@ pub async fn authenticate(State(auth): State<Auth>, mut req: Request, next: Next
     }
     // Post-auth ingress guards (for example, edge-signed tenant assertions on shared
     // cells): run after authentication, capability checks, and tenant-state checks.
-    for guard in &auth.ingress_guards {
-        if let Err((status, msg)) = guard.check(req.headers(), req.extensions(), who.as_ref()) {
-            return deny(status, msg);
+    // Skipped for in-process `/query` view-table fetches (`InternalViewCall`), whose outer
+    // `POST /query` request has already passed every ingress guard.
+    if req.extensions().get::<InternalViewCall>().is_none() {
+        for guard in &auth.ingress_guards {
+            if let Err((status, msg)) = guard.check(req.headers(), req.extensions(), who.as_ref()) {
+                return deny(status, msg);
+            }
         }
     }
     if let Some(i) = who {
@@ -3169,7 +3203,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "red until Round 1B fixes"]
     async fn bearer_failures_capped_includes_retry_after_ms() {
         let resp = bearer_failures_capped(std::time::Duration::from_millis(2500));
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);

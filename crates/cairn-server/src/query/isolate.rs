@@ -690,33 +690,68 @@ async fn converse(
                     });
                     continue;
                 }
-                let Some((t, Serve::Far(remote))) = job.targets.get(target) else {
+                let Some((t, serve)) = job.targets.get(target) else {
                     continue;
                 };
-                reserved = reserved.saturating_add(left);
-                inflight_far += 1;
-                let req = ScanRequest {
-                    v: WIRE_VERSION,
-                    tenant: tenant.clone(),
-                    ranges: t.ranges.clone(),
-                    read_budget: left,
-                    scan,
-                };
-                let (node, ranges) = (t.node.clone(), t.ranges.clone());
-                inflight.push(Box::pin(async move {
-                    let r = remote.scan(req).await;
-                    (
-                        id,
-                        Pending::Scan {
-                            node,
-                            ranges,
-                            grant: left,
-                            charged_live: false,
-                            retry: None,
-                            r,
-                        },
-                    )
-                }));
+                match serve {
+                    Serve::Far(remote) => {
+                        reserved = reserved.saturating_add(left);
+                        inflight_far += 1;
+                        let req = ScanRequest {
+                            v: WIRE_VERSION,
+                            tenant: tenant.clone(),
+                            ranges: t.ranges.clone(),
+                            read_budget: left,
+                            scan,
+                        };
+                        let (node, ranges) = (t.node.clone(), t.ranges.clone());
+                        inflight.push(Box::pin(async move {
+                            let r = remote.scan(req).await;
+                            (
+                                id,
+                                Pending::Scan {
+                                    node,
+                                    ranges,
+                                    grant: left,
+                                    charged_live: false,
+                                    retry: None,
+                                    r,
+                                },
+                            )
+                        }));
+                    }
+                    Serve::Local(handles) => {
+                        let req = ScanRequest {
+                            v: WIRE_VERSION,
+                            tenant: tenant.clone(),
+                            ranges: t.ranges.clone(),
+                            read_budget: budget,
+                            scan,
+                        };
+                        let (node, ranges) = (t.node.clone(), t.ranges.clone());
+                        let shared = Arc::clone(spent);
+                        inflight.push(Box::pin(async move {
+                            let r = cairn_query::remote::serve_shared(
+                                handles.clone(),
+                                req,
+                                shared,
+                                budget,
+                            )
+                            .await;
+                            (
+                                id,
+                                Pending::Scan {
+                                    node,
+                                    ranges,
+                                    grant: 0,
+                                    charged_live: true,
+                                    retry: None,
+                                    r,
+                                },
+                            )
+                        }));
+                    }
+                }
                 // Only one exclusive retry runs at a time so it holds the full
                 // remaining budget without slicing again.
                 break;
@@ -802,12 +837,23 @@ async fn converse(
                     inflight_far = inflight_far.saturating_sub(1);
                 }
                 if let Pending::Scan {
+                    grant,
+                    charged_live,
                     r: Err(QueryError::Budget(_)),
                     retry: Some((target, scan)),
                     ..
                 } = done
                 {
-                    if !over_budget && spent.load(Ordering::Relaxed) < budget {
+                    // A sliced `Serve::Far` scan that hit `Budget` actually read `grant`
+                    // units on the peer before failing; charge them to `spent` before
+                    // deciding whether budget remains for an exclusive retry. (`Serve::Local`
+                    // already charged live via `serve_shared`.)
+                    let cur_spent = if !charged_live && grant > 0 {
+                        spent.fetch_add(grant, Ordering::Relaxed).saturating_add(grant)
+                    } else {
+                        spent.load(Ordering::Relaxed)
+                    };
+                    if !over_budget && cur_spent < budget {
                         retry_far.push_back((id, target, scan));
                         pump!();
                         continue;
@@ -874,7 +920,8 @@ async fn converse(
                         }
                         match serve {
                             Serve::Local(handles) => {
-                                if over_budget || spent.load(Ordering::Relaxed) >= budget {
+                                let cur_spent = spent.load(Ordering::Relaxed);
+                                if over_budget || cur_spent >= budget {
                                     over_budget = true;
                                     send(&ToWorker::Scan {
                                         id,
@@ -883,35 +930,48 @@ async fn converse(
                                         ))),
                                     });
                                 } else {
-                                    let req = ScanRequest {
-                                        v: WIRE_VERSION,
-                                        tenant: tenant.clone(),
-                                        ranges: t.ranges.clone(),
-                                        read_budget: budget,
-                                        scan: req.scan,
-                                    };
-                                    let (node, ranges) = (t.node.clone(), t.ranges.clone());
-                                    let shared = Arc::clone(spent);
-                                    inflight.push(Box::pin(async move {
-                                        let r = cairn_query::remote::serve_shared(
-                                            handles.clone(),
-                                            req,
-                                            shared,
-                                            budget,
-                                        )
-                                        .await;
-                                        (
-                                            id,
-                                            Pending::Scan {
-                                                node,
-                                                ranges,
-                                                grant: 0,
-                                                charged_live: true,
-                                                retry: None,
-                                                r,
-                                            },
-                                        )
-                                    }));
+                                    // Respect budget currently reserved for in-flight `Serve::Far`
+                                    // scans so `spent + reserved <= budget` always holds.
+                                    let local_cap = budget.saturating_sub(reserved);
+                                    if cur_spent >= local_cap {
+                                        retry_far.push_back((id, target as usize, req.scan));
+                                        pump!();
+                                    } else {
+                                        let retry = if local_cap < budget {
+                                            Some((target as usize, req.scan.clone()))
+                                        } else {
+                                            None
+                                        };
+                                        let req = ScanRequest {
+                                            v: WIRE_VERSION,
+                                            tenant: tenant.clone(),
+                                            ranges: t.ranges.clone(),
+                                            read_budget: local_cap,
+                                            scan: req.scan,
+                                        };
+                                        let (node, ranges) = (t.node.clone(), t.ranges.clone());
+                                        let shared = Arc::clone(spent);
+                                        inflight.push(Box::pin(async move {
+                                            let r = cairn_query::remote::serve_shared(
+                                                handles.clone(),
+                                                req,
+                                                shared,
+                                                local_cap,
+                                            )
+                                            .await;
+                                            (
+                                                id,
+                                                Pending::Scan {
+                                                    node,
+                                                    ranges,
+                                                    grant: 0,
+                                                    charged_live: true,
+                                                    retry,
+                                                    r,
+                                                },
+                                            )
+                                        }));
+                                    }
                                 }
                             }
                             Serve::Far(_) => {

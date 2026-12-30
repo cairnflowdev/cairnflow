@@ -114,6 +114,7 @@ impl ViewSource for RouterSource {
             req.extensions_mut()
                 .insert(crate::auth::RelayedForwarded(fwd.clone()));
         }
+        req.extensions_mut().insert(crate::auth::InternalViewCall);
         let resp = router
             .call(req)
             .await
