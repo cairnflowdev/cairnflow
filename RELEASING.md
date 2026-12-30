@@ -34,12 +34,12 @@ How a Cairnflow release is cut. Only maintainers release.
    breaking change has a migration note (see [`docs/compatibility.md`](docs/compatibility.md)).
    Update `CHANGELOG.md`.
 5. **Versions**: run `node scripts/bump-version.ts X.Y.Z` (or `X.Y.Z-rc.N` for a release
-   candidate). It updates and verifies all 13 synchronized files (`Cargo.toml`, `Cargo.lock`,
+   candidate). It updates and verifies all 14 synchronized files (`Cargo.toml`, `Cargo.lock`,
    `sdk/rust/Cargo.toml`, `sdk/rust/Cargo.lock`, `sdk/typescript/package.json`,
    `sdk/typescript/package-lock.json`, `sdk/python/pyproject.toml`,
    `sdk/python/src/cairnflow/__init__.py`, `sdk/go/README.md`, `deploy/helm/cairnflow/Chart.yaml`,
-   `deploy/helm/cairnflow/values.yaml`, `README.md`, `docs/quickstart.md`). Commit
-   `chore: release vX.Y.Z`.
+   `deploy/helm/cairnflow/values.yaml`, `README.md`, `docs/quickstart.md`, `docs/self-hosting.md`).
+   Commit `chore: release vX.Y.Z`.
 6. **Tag** `vX.Y.Z` (signed) and push the tag. The `release` workflow:
    - Checks version synchronization against the tag (`node scripts/bump-version.ts --check --tag`).
    - Builds the static binaries, generates `THIRD_PARTY_LICENSES`, builds the amd64/arm64 images,

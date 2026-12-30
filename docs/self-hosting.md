@@ -134,7 +134,9 @@ there is no flag to skip it (D12):
    ack a PUT that the sealer saw as empty — **data loss**. So with `s3://` or `gs://` and no
    `--wal-atomic-put`, a node only runs on a **verified** store, recognised at startup:
    - **AWS S3** — no custom endpoint (`AWS_ENDPOINT`, `AWS_ENDPOINT_URL`, `AWS_ENDPOINT_URL_S3` — read
-     from the client itself), or an endpoint `*.amazonaws.com`;
+     from the client itself), or a standard S3 endpoint `*.amazonaws.com` (excluding S3 Express
+     One Zone directory buckets `--x-s3` / `*.s3express-*.amazonaws.com`, which have not been
+     verified for S3-2 and require an explicit `--wal-atomic-put`);
    - **Tigris** — endpoint `t3.storage.dev` / `fly.storage.tigris.dev`;
    - **SeaweedFS** — the node GETs the endpoint's root (unsigned) and reads the `Server` header;
      SeaweedFS 4.40 answers `SeaweedFS 30GB 4.40`;
@@ -163,7 +165,7 @@ On S3, `object_store` uses etag-based `If-None-Match`/`If-Match` by default
 | SeaweedFS | ✓ | ✓ | ✓ by `Server` header (S3-2 measured: 0 torn) | **Recommended for self-hosting.** One-hour chaos runs with `kill -9` and live range split/merge: 0 lost, 0 wrong — on a **single-process** SeaweedFS; distributed mode (several filers/volumes) not measured yet |
 | MinIO (local, erasure coding) | ✓ | ✓ | ✗ — declare `--wal-atomic-put false` | Passes checks 1–2 but **tears lease objects in two** when a client is `kill -9`ed in the middle of a CAS — that partition never gets a leader again. Not recommended for a cluster |
 | Garage v1.0.1 | ✗ | — | — | Accepts a second conditional PUT and overwrites |
-| AWS S3 | not run here | not run here | ✓ by endpoint (documented by S3: never adds a partial object; `s3_2_…` not run on real S3) | S3 has had conditional writes since 2024; the checks will tell the truth at startup. AWS price/latency numbers: not measured yet |
+| AWS S3 | not run here | not run here | ✓ by endpoint (standard S3 only; S3 Express One Zone `--x-s3` / `*.s3express-*.amazonaws.com` excluded and requires explicit `--wal-atomic-put`) | S3 has had conditional writes since 2024; the checks will tell the truth at startup. S3 Express One Zone directory buckets are excluded from the verified list until S3-2 is measured on them |
 | Tigris | ✓ | ✓ | ✓ by endpoint (S3-2 measured on single-region `iad`: 0 torn) | **Only single-region buckets** (`iad`, …) or multi-region ones (`usa`/`eur`). A bucket created without a region is Global (Dual-region too): strongly consistent only within one region, eventually consistent across regions — a lease CAS reaching another region may be judged against an old version. Create: `aws s3api create-bucket --bucket B --create-bucket-configuration '{"LocationConstraint":"iad"}'`; check: `aws s3api get-bucket-location --bucket B` (Global answers `global`). The region cannot change after creation. Full `s3_store_contract` (`S3-1`–`S3-5`, including 12 single-PUT and 12 multipart `kill -9` mid-PUT runs on 32 MiB objects) passed on single-region `iad` with 0 mismatches and 0 torn objects |
 | Google Cloud Storage (`gs://`) | ✓ | ✓ | ✓ by endpoint (S3-2 measured on single-region `us-central1`: 0 torn) | Native GCS XML API (`x-goog-if-generation-match` CAS + ADC / GCE metadata auth — zero static keys on GCE). Use a **single-region** bucket co-located with your VMs for lowest latency and predictable strong consistency. Full `s3_store_contract` (`S3-1`–`S3-5`, including 1,000 consistency rounds, 12 single-PUT and 12 multipart `kill -9` mid-PUT runs on 32 MiB objects, 11/11 ordinary + versioned conditional PUT checks, and 200 cross-client conditional GET rounds) passed on single-region `us-central1` with 0 mismatches, 0 torn objects, and 0 stale 304s |
 
@@ -251,7 +253,7 @@ cairnflow --main-store s3://my-bucket/prod --partitions 8 \
 ## 5. Docker
 
 `Dockerfile` at the repository root: a multi-stage build, the image runs as user `cairnflow` (uid
-10001), with `cairnflow`, `cairn` and `cairn-ctl` — three binaries from the same build, hence the
+10001), with `cairnflow`, `cairn-query-worker`, `cairn` and `cairn-ctl` — four binaries from the same build, hence the
 same version (`--version` prints `data=` and `knows=`, section 7). Default: one node,
 `file:///var/lib/cairnflow`, listening on `0.0.0.0:8080`. Releases are published as
 `ghcr.io/cairnflowdev/cairnflow:<tag>` (multi-arch, section 9); the Dockerfile builds the same
@@ -393,6 +395,8 @@ Every flag is first read from its environment variable; the command line wins. T
 | `--wal-put-timeout-ms N` | — | `2000` | Cap on one WAL PUT; 3 failures in a row ⇒ the node fail-stops |
 | `--disk-cache-dir DIR` | — | off | The node's SST disk cache: copies of every range's SSTs under `DIR`, one budget for the whole node. WAL, manifests, leases never go there. **Holds customer data** — see §7 "Disk cache" |
 | `--disk-cache-bytes N` | — | `17179869184` (16 GiB) | Disk cache cap; the LRU evictor stays under it |
+| `--allow-saas-disk-cache` | — | off | Required to enable `--disk-cache-dir` under `--profile saas` (explicitly acknowledges that customer SSTs are cached on local disk) |
+| `--memory-budget auto\|off\|N` | `CAIRNFLOW_MEMORY_BUDGET` | `off` (`--profile saas`: `auto`) | Automatic memory budget sizing from cgroup/host RAM (splits ~32% SlateDB block cache, ~13% replay RAM budget, and scales `--query-worker-memory-mb` when those flags are unset) |
 | `--gc-retired-dbs` | `CAIRNFLOW_GC_RETIRED_DBS=1` | off | D-d: every 10 minutes, delete the DBs of retired ranges that no live range references any more. **Deletes data** — turn it on once chaos runs are clean on your store. Minimum delay ≈ the compactor's checkpoint age (10 minutes) |
 | — | `CAIRNFLOW_OTEL_ENDPOINT` (or `OTEL_EXPORTER_OTLP_ENDPOINT`) | — | Export OTLP/HTTP traces (`<endpoint>/v1/traces`) — only when the binary is built with `--features otel`. One trace per invocation (the trace id derived from the invocation id), a `cairnflow.run` span per run, `cairnflow.turn` per SDK turn. User spans (`ctx.trace.span`, the `$trace` stream) join that trace through a separate export stream, a channel capped at 4096 (full ⇒ dropped, `cairnflow_otel_user_spans_dropped_total`); the attributes `model`/`input_tokens`/`output_tokens`/… are mapped to `gen_ai.*` on export. `ctx.log` lines (the `$log` stream) are exported to `<endpoint>/v1/logs` under the same trace id, a channel capped at 4096 (full ⇒ dropped, `cairnflow_otel_user_logs_dropped_total`), with the same `gen_ai.*` mapping |
 | `--query-isolation auto\|process\|inline` | — | `auto` (`--profile saas`: `process`) | `/query` SQL runs in a `cairn-query-worker` child process (`process`), in the node (`inline`), or in a child process when the binary sits next to `cairnflow` (`auto`) — §8 "Isolating `/query`" |
@@ -428,10 +432,10 @@ Logs: stderr, filtered by `RUST_LOG` (default `info`), `CAIRNFLOW_LOG=json` for 
   `cairnflow_nodewal_floor_age_seconds{node}` — how long the GC floor of a node's log has been held at
   a pinned object — and `cairnflow_nodewal_floor_pinned{range}` = 1 for a range that pins it (has not
   flushed its frames to L0). A floor standing still for more than 10 minutes makes the node log a
-  `warn` naming the range. L0 per range: `cairnflow_range_l0_views{range}` (cap 8),
+  `warn` naming the range. L0 per range: `cairnflow_range_l0_views{range}` (cap 16),
   `cairnflow_range_l0_reject_ratio` (throttle level), `cairnflow_range_l0_shed_total{kind}`,
   `cairnflow_range_write_stall_seconds_total` and SlateDB's numbers (`cairnflow_range_slatedb_*`). L0
-  at 5 or more for a long time means compaction is not keeping up; the cluster is throttling new work
+  at 10 or more for a long time means compaction is not keeping up; the cluster is throttling new work
   with `429 range_overloaded`.
 - **Per-tenant metering:** each node process flushes `metering/<tenant>/<hour>/<node>.<boot>` every
   60 s and a last time on graceful shutdown (`<boot>` is random per start, so a restart with a fixed
@@ -1016,9 +1020,9 @@ every missing condition at once, before touching the bucket) when a condition is
 | | |
 |---|---|
 | Turns on | `--query-isolation process` (`/query` SQL runs in a `cairn-query-worker` child process; a missing binary ⇒ does not start), a non-dumpable node on Linux (`PR_SET_DUMPABLE 0`: processes of the same user — including `/query` children — cannot read `/proc/<node>/environ`, cannot `ptrace`, no core dumps), `--egress-deny-private`, `--egress-require-https` (only `https://` URIs accepted), `--ui-cookie-secure on`, `--no-user-otlp` (§6), `--deploy-require-identity`, `--deploy-https-request-response`, `--deploy-require-compression`; `--value-read-path auto` picks `direct` on an `s3://` store (segmented values read straight from the public store) |
-| Sets defaults | `--query-worker-memory-mb 256` when unset (sized for small machines, ~1 GB); `--max-turns-per-tenant` = ¼ of `--max-concurrent-turns` (floor 1) when unset; `--max-queue-inflight-bytes-per-tenant` = ¼ of `--max-queue-inflight-bytes` (floor 1) when unset; `--inactivity-timeout-max-ms` clamped at `900000` (15 minutes). **Absent** fields of the `tenants` registry (and absent tenants) take a default limit instead of "no limit": `max-live=1000`, `max-deployments=20`, `max-schedules=50`, `max-queues=50`, `max-queue-bytes=1 GiB`, `max-queue-batch-bytes=2 MiB`, `max-timers=1000`, `max-streams=64`, `max-state-keys=10000`, `max-artifact-bytes=1 GiB`, `max-journal-bytes=32 MiB`, `max-payload=1 MiB`, `max-value-bytes=64 MiB`, `max-journal=10000`; a present field wins, `GET /tenant` returns the effective limits. `--key-rate 1000/1` when unset |
+| Sets defaults | `--memory-budget auto` when unset (splits ~32% block cache, ~13% replay RAM, and scales query worker RAM from cgroup/host RAM); `--query-worker-memory-mb 256` when unset (sized for small machines, ~1 GB); `--max-turns-per-tenant` = ¼ of `--max-concurrent-turns` (floor 1) when unset; `--max-queue-inflight-bytes-per-tenant` = ¼ of `--max-queue-inflight-bytes` (floor 1) when unset; `--inactivity-timeout-max-ms` clamped at `900000` (15 minutes). **Absent** fields of the `tenants` registry (and absent tenants) take a default limit instead of "no limit": `max-live=1000`, `max-deployments=20`, `max-schedules=50`, `max-queues=50`, `max-queue-bytes=1 GiB`, `max-queue-batch-bytes=2 MiB`, `max-timers=1000`, `max-streams=64`, `max-state-keys=10000`, `max-artifact-bytes=1 GiB`, `max-journal-bytes=32 MiB`, `max-payload=1 MiB`, `max-value-bytes=64 MiB`, `max-journal=10000`; a present field wins, `GET /tenant` returns the effective limits. `--key-rate 1000/1` when unset |
 | Requires | `CAIRNFLOW_CLUSTER_SECRET` ≥ 32 bytes — the cluster secret never lives in the bucket (`auth/cluster-secret` is not created); `CAIRNFLOW_IDENTITY_MASTER` ≥ 32 bytes; at least one `--egress-deny-cidr` — the public IP/CIDR of the cluster's own ingress/load balancer, so clients cannot register endpoints pointing back into the cluster |
-| Refuses | `--query-isolation inline` (a tenant's SQL does not run inside the node process), `--no-auth`, `--ui-cookie-secure off`, `--inactivity-timeout-ms 0` (including `CAIRNFLOW_INACTIVITY_TIMEOUT_MS=0`) — with no SDK wait cap, a turn hanging at an edge would hold a turn slot forever |
+| Refuses | `--query-isolation inline` (a tenant's SQL does not run inside the node process), `--no-auth`, `--ui-cookie-secure off`, `--inactivity-timeout-ms 0` (including `CAIRNFLOW_INACTIVITY_TIMEOUT_MS=0`) — with no SDK wait cap, a turn hanging at an edge would hold a turn slot forever; `--disk-cache-dir` without `--allow-saas-disk-cache` |
 
 **Isolating `/query`.** The asker's SQL (`POST /query`, the console's SQL screen) runs in a
 `cairn-query-worker` child process per query, not in the node process: DataFusion's planning and
