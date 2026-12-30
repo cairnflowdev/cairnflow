@@ -640,13 +640,15 @@ impl Target {
             }
         }
         if let Some(ref lk) = opts.limit_key {
-            let v = HeaderValue::from_str(lk)
-                .map_err(|e| ClientError::Codec(format!("invalid x-cairn-limit-key header: {e}")))?;
+            let v = HeaderValue::from_str(lk).map_err(|e| {
+                ClientError::Codec(format!("invalid x-cairn-limit-key header: {e}"))
+            })?;
             h.insert("x-cairn-limit-key", v);
         }
         if let Some(ref ll) = opts.log_level {
-            let v = HeaderValue::from_str(ll)
-                .map_err(|e| ClientError::Codec(format!("invalid x-cairn-log-level header: {e}")))?;
+            let v = HeaderValue::from_str(ll).map_err(|e| {
+                ClientError::Codec(format!("invalid x-cairn-log-level header: {e}"))
+            })?;
             h.insert("x-cairn-log-level", v);
         }
         Ok((h, auto))
@@ -1080,13 +1082,9 @@ impl InvocationHandle {
                                     }
                                     "moved" => {
                                         if st.client.follow_leader {
-                                            if let Some(safe) = ev
-                                                .leader
-                                                .as_deref()
-                                                .and_then(|l| {
-                                                    safe_leader_url(&st.client.base_url, l)
-                                                })
-                                            {
+                                            if let Some(safe) = ev.leader.as_deref().and_then(|l| {
+                                                safe_leader_url(&st.client.base_url, l)
+                                            }) {
                                                 st.base = safe;
                                             } else {
                                                 st.base = st.client.base_url.clone();

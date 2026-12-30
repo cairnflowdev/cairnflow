@@ -2577,7 +2577,10 @@ fn invoke_path(scope: Option<&str>, service: &str, handler: &str, send: bool) ->
     let svc = encode_path_segment(service);
     let h = encode_path_segment(handler);
     match scope {
-        Some(sc) => format!("/scope/{}/invoke/{svc}/{h}{suffix}", encode_path_segment(sc)),
+        Some(sc) => format!(
+            "/scope/{}/invoke/{svc}/{h}{suffix}",
+            encode_path_segment(sc)
+        ),
         None => format!("/invoke/{svc}/{h}{suffix}"),
     }
 }

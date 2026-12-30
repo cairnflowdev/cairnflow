@@ -185,7 +185,9 @@ impl ArtifactStore {
         let dir_prefix = format!("{}/", dir.as_ref());
         self.store
             .list(Some(&dir))
-            .try_filter(move |m| futures::future::ready(m.location.as_ref().starts_with(&dir_prefix)))
+            .try_filter(move |m| {
+                futures::future::ready(m.location.as_ref().starts_with(&dir_prefix))
+            })
             .try_collect()
             .await
             .map_err(io)

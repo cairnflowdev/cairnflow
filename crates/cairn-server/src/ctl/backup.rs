@@ -727,7 +727,8 @@ impl Ctl {
             }
         }
         // Step 4, even on failure: remove what we set. On failure, let it expire.
-        let env_on = match cairn_store::migrate::read_cluster_version(main.store(), main.prefix()).await
+        let env_on = match cairn_store::migrate::read_cluster_version(main.store(), main.prefix())
+            .await
         {
             Ok(Some((cv, _))) => Some(cv.manifest_envelope_on()),
             Ok(None) => Some(false),

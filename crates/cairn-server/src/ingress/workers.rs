@@ -12,8 +12,7 @@ use {
         INTERNAL_PULL_PROXY_ERR_TOO_LARGE, INTERNAL_PULL_PROXY_ERR_TRANSPORT,
         MAX_WORKER_CONCURRENCY, PULL_SUBPROTOCOL, WS_CLOSE_CONFLICT, WS_CLOSE_DEPLOYMENT_DELETED,
         WS_CLOSE_GOING_AWAY, WS_CLOSE_KEY_REVOKED, WS_CLOSE_TENANT_FORBIDDEN, WS_MAX_FRAME_SIZE,
-        WS_MAX_MESSAGE_SIZE,
-        WS_MAX_WRITE_BUFFER_SIZE,
+        WS_MAX_MESSAGE_SIZE, WS_MAX_WRITE_BUFFER_SIZE,
     },
     axum::{
         extract::ws::{Message as WsMessage, WebSocketUpgrade},
@@ -590,7 +589,10 @@ async fn hydrate_pull_revisions_from_bucket(
     }
     // Hydrate only this tenant's deployments so older pull revisions of `pull://<pool>`
     // are visible on peers without listing other tenants in the cluster bucket.
-    let tenant_ids = store.list_ids_for_tenant(tenant).await.map_err(store_error)?;
+    let tenant_ids = store
+        .list_ids_for_tenant(tenant)
+        .await
+        .map_err(store_error)?;
     for id in tenant_ids {
         ids.insert(id);
     }
@@ -703,7 +705,9 @@ async fn register_or_reuse_pull_deployment(
                 let mut expected_current: std::collections::BTreeMap<String, Option<String>> =
                     std::collections::BTreeMap::new();
                 for s in &existing.services {
-                    let cur = snapshot.current_id(tenant.as_str(), &s.name).map(str::to_string);
+                    let cur = snapshot
+                        .current_id(tenant.as_str(), &s.name)
+                        .map(str::to_string);
                     expected_current.insert(s.name.clone(), cur.clone());
                     match cur.as_deref() {
                         None => {
@@ -746,7 +750,8 @@ async fn register_or_reuse_pull_deployment(
                         }),
                     )
                     .await?;
-                    let expected_ref = (activate == ActivateMode::Auto).then_some(&expected_current);
+                    let expected_ref =
+                        (activate == ActivateMode::Auto).then_some(&expected_current);
                     let res = run_with_registry_sync(
                         st,
                         promote_pull_services_checked(

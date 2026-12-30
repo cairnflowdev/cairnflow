@@ -102,9 +102,7 @@ fn is_s3_express_host(host: &str) -> bool {
     if labels.last() == Some(&"dualstack") {
         labels.pop();
     }
-    labels
-        .last()
-        .is_some_and(|l| l.starts_with("s3express-"))
+    labels.last().is_some_and(|l| l.starts_with("s3express-"))
 }
 
 /// Returns `true` when `uri` names an AWS S3 Express One Zone directory bucket

@@ -296,7 +296,8 @@ impl Inner {
                     if let Some(frames) = index.get(&seq) {
                         for (range, id) in frames {
                             if !verify_cache.contains_key(range) {
-                                verify_cache.insert(*range, stored_refs(&self.stores, *range).await?);
+                                verify_cache
+                                    .insert(*range, stored_refs(&self.stores, *range).await?);
                             }
                             if verify_cache[range].iter().any(|r| contains(r, *id)) {
                                 crate::failpoint!("nodewal::gc::delete_uncovered_frame");

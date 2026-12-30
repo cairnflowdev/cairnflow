@@ -788,7 +788,10 @@ async fn ingress_guard_does_not_break_query_sys_view_tables() -> Result<()> {
             if headers.get("x-edge-ok").and_then(|v| v.to_str().ok()) == Some("1") {
                 Ok(())
             } else {
-                Err((axum::http::StatusCode::FORBIDDEN, "missing x-edge-ok".into()))
+                Err((
+                    axum::http::StatusCode::FORBIDDEN,
+                    "missing x-edge-ok".into(),
+                ))
             }
         }
     }

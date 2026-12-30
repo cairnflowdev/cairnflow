@@ -1502,7 +1502,9 @@ async fn purge_objects_in_place_rejects_foreign_subject_path() -> Result<()> {
     let foreign = Path::from("p/artifacts/acme-2/00/obj");
     let outside = Path::from("other/artifacts/acme/00/obj");
     for obj in [&own, &foreign, &outside] {
-        store.put(obj, bytes::Bytes::from_static(b"keep").into()).await?;
+        store
+            .put(obj, bytes::Bytes::from_static(b"keep").into())
+            .await?;
     }
     let subject = Subject::TenantPrefix {
         tenant: TenantId::new("acme")?,
@@ -1531,7 +1533,11 @@ async fn purge_objects_in_place_rejects_foreign_subject_path() -> Result<()> {
 
     // Path outside trash root must also be rejected.
     let err2 = t
-        .purge_objects_in_place(&id, DeleteProof::assume(subject), std::slice::from_ref(&outside))
+        .purge_objects_in_place(
+            &id,
+            DeleteProof::assume(subject),
+            std::slice::from_ref(&outside),
+        )
         .await;
     ensure!(
         err2.is_err(),
@@ -1620,7 +1626,8 @@ async fn tenant_purge_objects_filters_whole_segment_prefix() -> Result<()> {
             &self,
             location: &Path,
             opts: PutMultipartOptions,
-        ) -> slatedb::object_store::Result<Box<dyn slatedb::object_store::MultipartUpload>> {
+        ) -> slatedb::object_store::Result<Box<dyn slatedb::object_store::MultipartUpload>>
+        {
             self.0.put_multipart_opts(location, opts).await
         }
         async fn get_opts(
@@ -1672,8 +1679,12 @@ async fn tenant_purge_objects_filters_whole_segment_prefix() -> Result<()> {
     let inner = Arc::new(InMemory::new());
     let own = Path::from("p/artifacts/acme/00/obj");
     let sibling = Path::from("p/artifacts/acme-2/00/obj");
-    inner.put(&own, bytes::Bytes::from_static(b"1").into()).await?;
-    inner.put(&sibling, bytes::Bytes::from_static(b"2").into()).await?;
+    inner
+        .put(&own, bytes::Bytes::from_static(b"1").into())
+        .await?;
+    inner
+        .put(&sibling, bytes::Bytes::from_static(b"2").into())
+        .await?;
     let store: Arc<dyn ObjectStore> = Arc::new(RawPrefixStore(inner));
     let listed = tenant_purge::objects(
         &store,

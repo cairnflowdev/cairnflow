@@ -1898,7 +1898,10 @@ mod tests {
         let warn = QueryCtx::new(j.tenant.clone(), Vec::new());
         let res = converse(stdin, stdout, &j, &spent, &warn).await;
         child.await.unwrap();
-        assert!(res.is_ok(), "2-way skewed query must succeed without false 422");
+        assert!(
+            res.is_ok(),
+            "2-way skewed query must succeed without false 422"
+        );
         assert_eq!(spent.load(Ordering::Relaxed), 60);
     }
 }
